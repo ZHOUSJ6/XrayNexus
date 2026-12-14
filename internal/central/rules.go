@@ -40,6 +40,11 @@ type Rules struct {
 	envDisabled bool
 	// updating guards single-flight GeoIP updates.
 	updating atomic.Bool
+	// backfilling guards single-flight historical GeoIP/category backfills.
+	backfilling atomic.Bool
+	// lastBackfill remembers the outcome of the most recent historical
+	// backfill; guarded by mu like the SHA fields.
+	lastBackfill *BackfillResult
 	// serviceCtx is the long-lived background context injected by
 	// RunGeoIPUpdater; HTTP-triggered updates fall back to context.Background
 	// so a 10-second request timeout never truncates a large download.

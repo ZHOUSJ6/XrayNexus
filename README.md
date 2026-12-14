@@ -1,6 +1,6 @@
 # Xray Nexus
 
-> **版本说明 · 2026-12-14**　旧版 `v0.2.0-preview.1` 节点包已停用（新安装脚本会在注册前自动拒绝其摘要），请使用 **`0.2.0-preview.4`**（或 `:latest`）中央端镜像与 **`v0.2.0-preview.3`** 节点包：中央端内置 [Loyalsoldier/geoip](https://github.com/Loyalsoldier/geoip) 与 [Loyalsoldier/v2ray-rules-dat](https://github.com/Loyalsoldier/v2ray-rules-dat)（`geosite.dat`）离线解析、PostgreSQL 持久化与安全自动更新，提供全站 IP 中文归属地标注及 GeoSite/GeoIP 智能兜底分类；节点包内嵌 `Xray-core v26.6.27`（兼容 mihomo 等第三方 REALITY 客户端），双端均基于 Go 1.27.5 且 `govulncheck` 零漏洞。详见[安全复核报告](docs/security-review.md)。
+> **版本说明 · 2026-12-15**　旧版 `v0.2.0-preview.1` 节点包已停用（新安装脚本会在注册前自动拒绝其摘要），请使用 **`0.2.0-preview.5`**（或 `:latest`）中央端镜像与 **`v0.2.0-preview.3`** 节点包：中央端内置 [Loyalsoldier/geoip](https://github.com/Loyalsoldier/geoip) 与 [Loyalsoldier/v2ray-rules-dat](https://github.com/Loyalsoldier/v2ray-rules-dat)（`geosite.dat`）离线解析、PostgreSQL 持久化与安全自动更新，提供全站 IP 中文归属地标注、GeoSite/GeoIP 智能兜底分类与管理员一键「补全历史」缺失归属/分类回填；节点包内嵌 `Xray-core v26.6.27`（兼容 mihomo 等第三方 REALITY 客户端），双端均基于 Go 1.27.5 且 `govulncheck` 零漏洞。详见[安全复核报告](docs/security-review.md)。
 
 面向自托管 Linux VPS 的 **Xray-core 节点管理、可视化配置与连接级流量分析平台**。
 

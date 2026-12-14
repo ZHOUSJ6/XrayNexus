@@ -477,25 +477,27 @@ func (r *Rules) geoIPCheck(ctx context.Context) time.Duration {
 // GeoIPStatus is the /api/v1/geoip payload: what is serving now plus the
 // persisted schedule, one block for the GeoIP database and one for geosite.
 type GeoIPStatus struct {
-	Mode             string     `json:"mode"`
-	Loaded           bool       `json:"loaded"`
-	Format           string     `json:"format"`
-	Entries          int        `json:"entries"`
-	SHA256           string     `json:"sha256"`
-	GeositeMode      string     `json:"geosite_mode"`
-	GeositeLoaded    bool       `json:"geosite_loaded"`
-	GeositeEntries   int        `json:"geosite_entries"`
-	GeositeSHA256    string     `json:"geosite_sha256"`
-	GeositeURL       string     `json:"geosite_url"`
-	GeositeUpdatedAt *time.Time `json:"geosite_updated_at"`
-	AutoUpdate       bool       `json:"auto_update"`
-	IntervalHours    int        `json:"interval_hours"`
-	SourceURL        string     `json:"source_url"`
-	UpdatedAt        *time.Time `json:"updated_at"`
-	LastCheckedAt    *time.Time `json:"last_checked_at"`
-	LastError        string     `json:"last_error"`
-	Updating         bool       `json:"updating"`
-	EnvDisabled      bool       `json:"env_disabled"`
+	Mode             string          `json:"mode"`
+	Loaded           bool            `json:"loaded"`
+	Format           string          `json:"format"`
+	Entries          int             `json:"entries"`
+	SHA256           string          `json:"sha256"`
+	GeositeMode      string          `json:"geosite_mode"`
+	GeositeLoaded    bool            `json:"geosite_loaded"`
+	GeositeEntries   int             `json:"geosite_entries"`
+	GeositeSHA256    string          `json:"geosite_sha256"`
+	GeositeURL       string          `json:"geosite_url"`
+	GeositeUpdatedAt *time.Time      `json:"geosite_updated_at"`
+	AutoUpdate       bool            `json:"auto_update"`
+	IntervalHours    int             `json:"interval_hours"`
+	SourceURL        string          `json:"source_url"`
+	UpdatedAt        *time.Time      `json:"updated_at"`
+	LastCheckedAt    *time.Time      `json:"last_checked_at"`
+	LastError        string          `json:"last_error"`
+	Updating         bool            `json:"updating"`
+	EnvDisabled      bool            `json:"env_disabled"`
+	Backfilling      bool            `json:"backfilling"`
+	LastBackfill     *BackfillResult `json:"last_backfill,omitempty"`
 }
 
 // geoipStatus merges the in-memory serving state with the persisted row.
@@ -521,6 +523,11 @@ func (s *Server) geoipStatus(ctx context.Context) (GeoIPStatus, error) {
 	s.rules.mu.Lock()
 	st.SHA256 = s.rules.geoSHA
 	st.GeositeSHA256 = s.rules.sitesSHA
+	st.Backfilling = s.rules.backfilling.Load()
+	if s.rules.lastBackfill != nil {
+		last := *s.rules.lastBackfill
+		st.LastBackfill = &last
+	}
 	s.rules.mu.Unlock()
 	err := s.db.QueryRow(ctx, "SELECT auto_update,interval_hours,source_url,updated_at,last_checked_at,last_error,geosite_url,geosite_updated_at FROM control.geoip WHERE singleton").Scan(&st.AutoUpdate, &st.IntervalHours, &st.SourceURL, &st.UpdatedAt, &st.LastCheckedAt, &st.LastError, &st.GeositeURL, &st.GeositeUpdatedAt)
 	return st, err
@@ -542,16 +549,17 @@ func (s *Server) geoip(w http.ResponseWriter, r *http.Request) {
 		IntervalHours int     `json:"interval_hours"`
 		SourceURL     string  `json:"source_url"`
 		GeositeURL    *string `json:"geosite_url"`
+		Confirm       bool    `json:"confirm"`
 	}
 	if !decodeLimit(w, r, &input, 64<<10) {
 		return
 	}
-	if s.rules.geo != "" && s.rules.sites != "" {
-		fail(w, 400, "已挂载本地规则库，不支持托管更新")
-		return
-	}
 	switch input.Action {
 	case "save":
+		if s.rules.geo != "" && s.rules.sites != "" {
+			fail(w, 400, "已挂载本地规则库，不支持托管更新")
+			return
+		}
 		if input.IntervalHours < 24 || input.IntervalHours > 720 {
 			fail(w, 400, "更新周期需为 24 到 720 小时")
 			return
@@ -582,6 +590,10 @@ func (s *Server) geoip(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	case "update":
+		if s.rules.geo != "" && s.rules.sites != "" {
+			fail(w, 400, "已挂载本地规则库，不支持托管更新")
+			return
+		}
 		// Claim the single-flight slot here so concurrent triggers cannot each
 		// spawn an update; the download runs on the long-lived service context
 		// with its own deadline, outside this request's 10-second budget.
@@ -594,6 +606,36 @@ func (s *Server) geoip(w http.ResponseWriter, r *http.Request) {
 			}()
 		}
 		for deadline := time.Now().Add(1500 * time.Millisecond); s.rules.updating.Load() && time.Now().Before(deadline); {
+			select {
+			case <-r.Context().Done():
+				return
+			case <-time.After(50 * time.Millisecond):
+			}
+		}
+	case "backfill":
+		// Historical backfill also serves deployments that mount local GeoIP/
+		// geosite files, so unlike save/update it never hits the local-mount
+		// interception. Rewriting history stays explicit: an admin must send
+		// confirm=true, a running rule update defers it, and the heavy work
+		// runs single-flight on the long-lived service context while this
+		// request waits up to three seconds for small libraries.
+		if !input.Confirm {
+			fail(w, 400, "请确认后再补全历史记录")
+			return
+		}
+		if s.rules.updating.Load() {
+			fail(w, 409, "规则库正在更新，请等待更新完成后再补全历史")
+			return
+		}
+		if s.rules.backfilling.CompareAndSwap(false, true) {
+			ctx, cancel := context.WithTimeout(s.rules.serviceContext(), 5*time.Minute)
+			go func() {
+				defer cancel()
+				defer s.rules.backfilling.Store(false)
+				s.rules.runBackfill(ctx)
+			}()
+		}
+		for deadline := time.Now().Add(3 * time.Second); s.rules.backfilling.Load() && time.Now().Before(deadline); {
 			select {
 			case <-r.Context().Done():
 				return

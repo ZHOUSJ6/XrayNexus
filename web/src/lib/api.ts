@@ -237,6 +237,15 @@ export interface ConfigDoc {
   summary: { inbounds: number; outbounds: number; clients: number; rules: number }
 }
 
+export interface BackfillResult {
+  scanned: number
+  updated: number
+  geo_filled: number
+  category_filled: number
+  error?: string
+  finished_at?: string | null
+}
+
 export interface GeoIPStatus {
   mode: 'local' | 'managed'
   loaded: boolean
@@ -250,6 +259,8 @@ export interface GeoIPStatus {
   last_checked_at: string | null
   last_error: string
   updating: boolean
+  backfilling: boolean
+  last_backfill?: BackfillResult | null
   env_disabled: boolean
   geosite_mode: 'local' | 'managed'
   geosite_loaded: boolean

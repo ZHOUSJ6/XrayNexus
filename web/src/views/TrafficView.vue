@@ -4,6 +4,7 @@ import {
   Activity,
   Download,
   Globe,
+  History,
   Pause,
   Play,
   Plus,
@@ -471,6 +472,8 @@ const geoErr = ref('')
 const geoNotice = ref('')
 const geoSaving = ref(false)
 const geoUpdating = ref(false)
+const geoBackfilling = ref(false)
+let backfillPending = false
 let geoTimer = 0
 
 const geoBadge = computed(() => {
@@ -501,7 +504,8 @@ function applyGeoStatus(geo: GeoIPStatus, resetForm = false) {
     geoUrl.value = geo.source_url
     geositeUrl.value = geo.geosite_url
   }
-  if (geo.updating) startGeoPolling()
+  if (geo.backfilling) backfillPending = true
+  if (geo.updating || geo.backfilling) startGeoPolling()
   else stopGeoPolling()
 }
 
@@ -521,12 +525,29 @@ async function pollGeoStatus() {
   try {
     const res = await api<GeoIPStatus>('geoip')
     applyGeoStatus(res)
-    if (!res.updating) {
-      if (res.last_error) geoErr.value = '归属地库更新失败：' + res.last_error
-      else geoNotice.value = '归属地库已更新为最新版本'
+    if (!res.updating && !res.backfilling) {
+      if (backfillPending) {
+        backfillPending = false
+        showBackfillResult(res)
+      } else if (res.last_error) {
+        geoErr.value = '归属地库更新失败：' + res.last_error
+      } else {
+        geoNotice.value = '归属地库已更新为最新版本'
+      }
     }
   } catch {
     /* 单次轮询失败不中断，等待下一周期 */
+  }
+}
+
+function showBackfillResult(res: GeoIPStatus) {
+  const r = res.last_backfill
+  if (r?.error) {
+    geoErr.value = '历史记录补全失败：' + r.error
+  } else if (r && r.updated > 0) {
+    geoNotice.value = `已补全 ${r.updated.toLocaleString()} 条历史记录（归属地 ${r.geo_filled.toLocaleString()} 条 · 业务分类 ${r.category_filled.toLocaleString()} 条）`
+  } else {
+    geoNotice.value = '当前没有需要补全的历史缺失记录'
   }
 }
 
@@ -568,6 +589,32 @@ async function updateGeoNow() {
     else geoErr.value = (e as Error).message
   } finally {
     geoUpdating.value = false
+  }
+}
+
+async function backfillHistory() {
+  if (
+    !window.confirm(
+      '将使用当前已加载的 GeoIP、GeoSite 与分类规则，仅补全历史记录中缺失的「国家/地区、运营商」和「未知」业务分类；已分类记录及所有流量字节总量保持不变。是否继续？',
+    )
+  )
+    return
+  geoBackfilling.value = true
+  geoErr.value = ''
+  geoNotice.value = ''
+  try {
+    const res = await api<GeoIPStatus>('geoip', { action: 'backfill', confirm: true })
+    applyGeoStatus(res)
+    if (!res.updating && !res.backfilling) {
+      backfillPending = false
+      showBackfillResult(res)
+    }
+  } catch (e) {
+    backfillPending = false
+    if (e instanceof ApiError && e.status === 401) emit('expired')
+    else geoErr.value = (e as Error).message
+  } finally {
+    geoBackfilling.value = false
   }
 }
 
@@ -1026,12 +1073,25 @@ onBeforeUnmount(() => {
             <Globe :size="16" />GeoIP &amp; GeoSite 离线规则库
             <span v-if="geoip" class="tag" :class="geoBadgeClass">{{ geoBadge }}</span>
           </h2>
-          <p class="card-sub">默认来源 Loyalsoldier/geoip 与 v2ray-rules-dat · 仅影响新入账流量，不回溯历史</p>
+          <p class="card-sub">默认来源 Loyalsoldier/geoip 与 v2ray-rules-dat · 默认仅影响新入账流量，可点「补全历史」回填缺失项</p>
         </div>
-        <div v-if="geoip?.mode === 'managed' || geoip?.geosite_mode === 'managed'" class="toolbar">
-          <button class="btn btn-sm" :disabled="geoSaving" @click="saveGeo">保存设置</button>
-          <button class="btn-primary btn-sm" :disabled="geoUpdating || !!geoip?.updating" @click="updateGeoNow">
-            <RefreshCw :size="14" :class="{ spin: geoip?.updating }" />{{ geoip?.updating ? '更新中…' : '立即更新' }}
+        <div v-if="geoip" class="toolbar">
+          <template v-if="geoip.mode === 'managed' || geoip.geosite_mode === 'managed'">
+            <button class="btn btn-sm" :disabled="geoSaving" @click="saveGeo">保存设置</button>
+            <button
+              class="btn-primary btn-sm"
+              :disabled="geoUpdating || !!geoip.updating || geoBackfilling || !!geoip.backfilling"
+              @click="updateGeoNow"
+            >
+              <RefreshCw :size="14" :class="{ spin: geoip.updating }" />{{ geoip.updating ? '更新中…' : '立即更新' }}
+            </button>
+          </template>
+          <button
+            class="btn btn-sm"
+            :disabled="geoUpdating || geoip.updating || geoBackfilling || geoip.backfilling"
+            @click="backfillHistory"
+          >
+            <History :size="14" :class="{ spin: geoBackfilling || geoip.backfilling }" />{{ geoBackfilling || geoip.backfilling ? '补全中…' : '补全历史' }}
           </button>
         </div>
       </div>
