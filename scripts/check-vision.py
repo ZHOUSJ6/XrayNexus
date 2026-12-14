@@ -362,13 +362,24 @@ def verify():
 
         def reconcile(closed):
             end = time.monotonic() + 7
+            ended = {}
+            actual = {}
             while time.monotonic() < end:
                 data = json.loads(server.events.get(timeout=5))
-                actual = {s["source_ip"]: s for s in data["flows"]}
-                if len(actual) != 2:
-                    continue
-                assert len(data["flows"]) == 2
-                if not all(bool(s.get("ended_ms")) == closed for s in actual.values()):
+                if closed:
+                    for s in data["flows"]:
+                        assert s["source_ip"] in endpoints
+                        if s.get("ended_ms"):
+                            ended[s["source_ip"]] = s
+                    actual = ended
+                else:
+                    actual = {s["source_ip"]: s for s in data["flows"]}
+                    if len(actual) != 2:
+                        continue
+                    assert len(data["flows"]) == 2
+                    if any(s.get("ended_ms") for s in actual.values()):
+                        continue
+                if len(actual) != len(endpoints):
                     continue
                 for source, (endpoint, path) in endpoints.items():
                     flow = actual[source]

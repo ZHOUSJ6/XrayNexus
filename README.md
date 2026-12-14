@@ -1,12 +1,12 @@
 # Xray Nexus
 
-> **安全提示 · 2026-12-14**　旧版 `v0.2.0-preview.1` 节点包已停用（新安装脚本会在注册前自动拒绝其摘要），请使用 **`0.2.0-preview.2`** 中央端镜像与 **`v0.2.0-preview.2`** 节点包（已升级 Go 1.27.5、修复内嵌核心依赖、固定 PostgreSQL 18.7 摘要并完成全部安全加固）。详见[安全复核报告](docs/security-review.md)。
+> **版本说明 · 2026-12-14**　旧版 `v0.2.0-preview.1` 节点包已停用（新安装脚本会在注册前自动拒绝其摘要），请使用 **`0.2.0-preview.2`**（或 `:latest`）中央端镜像与 **`v0.2.0-preview.3`** 节点包（节点内嵌核心已切换为 `Xray-core v26.6.27` 以兼容 mihomo 等第三方 REALITY 客户端，同时保持 Go 1.27.5、`govulncheck` 零漏洞依赖及 Vision/VMess 关键上游修复回移）。详见[安全复核报告](docs/security-review.md)。
 
 面向自托管 Linux VPS 的 **Xray-core 节点管理、可视化配置与连接级流量分析平台**。
 
 核心目标是在连接尚未结束时，就能把同一用户从不同来源 IP 访问不同目标域名、服务和出口的真实上下行流量精确拆分清楚，并把配置版本加密托管、节点一键接入、套餐账期预测与运维告警收拢到一套轻量的自托管控制台中。
 
-- **技术栈**：Go 1.27.5+ · Vue 3 + TypeScript + Vite · ECharts · PostgreSQL 18 / SQLite · Xray-core `v26.11.9`
+- **技术栈**：Go 1.27.5+ · Vue 3 + TypeScript + Vite · ECharts · PostgreSQL 18 / SQLite · Xray-core `v26.6.27`
 - **目标平台**：Linux `amd64` / `arm64`
 - **两种部署形态**：中央控制台 + 多节点（Docker Compose + PostgreSQL），或独立单机单文件（内嵌 SQLite + Web + Xray-core，约 23 MiB，零数据库依赖）
 
@@ -15,7 +15,7 @@
 ## 核心特性
 
 ### 连接级流量计量与多维分析
-- **内核级精确观测**：通过 Go overlay 在 [Xray-core v26.11.9](https://github.com/XTLS/Xray-core/releases/tag/v26.11.9) 的分发与 Linux `splice` 路径植入计量观测点（[corepatch/](corepatch/)），支持活跃连接实时增量、关闭终值与本地持久化离线队列（`0600` 同步落盘，队列容量内补报，按代次和序号去重，未持久化窗口仍有丢失风险）。
+- **内核级精确观测**：通过 Go overlay 在 [Xray-core v26.6.27](https://github.com/XTLS/Xray-core/releases/tag/v26.6.27) 的分发与 Linux `splice` 路径植入计量观测点（[corepatch/](corepatch/)），支持活跃连接实时增量、关闭终值与本地持久化离线队列（`0600` 同步落盘，队列容量内补报，按代次和序号去重，未持久化窗口仍有丢失风险）。
 - **实时连接与选择性断连**：查看每个节点的活跃逻辑流、瞬时速率、来源/目标归属地与业务分类，支持针对单条 TCP 连接下发精准断开指令。
 - **多维交叉分析与导出**：支持按节点、来源 IP、用户身份别名、域名、目标 IP、业务分类、服务、入站、出站等 20+ 维度交叉下钻与趋势图点击联动，支持 CSV 及脱敏 CSV 导出与分层保留压缩（分钟 / 小时 / 日）。
 - **多节点流量归属口径**：按节点角色（纯入口 `entry` / 纯中转 `relay` / 未设定 `unknown`）按时间生效拆分全网流量，不回溯改写历史账目，避免入口与中转重复计费。
@@ -227,7 +227,7 @@ sudo systemctl enable --now xray-nexus.service
 │   ├── agent/          # 节点端二进制（supervise / agent / standalone panel）
 │   ├── migrate/        # 既有 Xray 离线预检与可恢复切换工具
 │   └── update/         # 主机端 Ed25519 签名校验与两阶段崩溃恢复更新工具
-├── corepatch/          # Xray-core v26.11.9 计量与 splice 观测点 Go overlay
+├── corepatch/          # Xray-core v26.6.27 计量、splice 观测点与 Go 1.27.5 兼容补丁 Go overlay
 ├── internal/           # 中央存储/接口、计量、队列、托管、Xray 配置、账期、告警、分类、备份
 ├── web/                # Vue 3 + TypeScript 控制台前端与 Playwright 三视口回归套件
 ├── deploy/             # Docker Compose 模板、加固 systemd 单元与第三方声明

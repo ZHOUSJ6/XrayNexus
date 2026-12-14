@@ -50,7 +50,7 @@ jobs:
       - name: Build on the native runner
         run: |
           test "$(go env GOHOSTARCH)" = "$GOARCH"
-          git clone --depth 1 --branch v26.11.9 https://github.com/XTLS/Xray-core.git "$XRAY_SOURCE"
+          git clone --depth 1 --branch v26.6.27 https://github.com/XTLS/Xray-core.git "$XRAY_SOURCE"
           scripts/build-core.sh
           scripts/build-node.sh
           scripts/build-standalone.sh "$PWD/bin/xray-nexus-linux-$GOARCH"
