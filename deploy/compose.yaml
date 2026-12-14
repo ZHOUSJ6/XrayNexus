@@ -20,7 +20,7 @@ services:
       retries: 12
       start_period: 10s
   server:
-    image: ${NEXUS_IMAGE:-zhousj6/xray-nexus:0.2.0-preview.2}
+    image: ${NEXUS_IMAGE:-zhousj6/xray-nexus:0.2.0-preview.3}
     restart: unless-stopped
     depends_on:
       postgres:
@@ -41,6 +41,8 @@ services:
       NEXUS_ADMIN_DENY: ${NEXUS_ADMIN_DENY:-}
       NEXUS_CONFIG_KEY: ${NEXUS_CONFIG_KEY:-}
       NEXUS_SECURE_COOKIE: ${NEXUS_SECURE_COOKIE:-false}
+      NEXUS_GEOIP_AUTO: ${NEXUS_GEOIP_AUTO:-true}
+      NEXUS_GEOIP_URL: ${NEXUS_GEOIP_URL:-}
       NEXUS_INSTALL_REPO: ${NEXUS_INSTALL_REPO:-zhousj6/XrayNexus}
       NEXUS_INSTALL_REF: ${NEXUS_INSTALL_REF:-main}
     ports:

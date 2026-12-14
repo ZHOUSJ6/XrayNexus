@@ -3,9 +3,11 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
   Activity,
   Download,
+  Globe,
   Pause,
   Play,
   Plus,
+  RefreshCw,
   Search,
   Shield,
   SlidersHorizontal,
@@ -25,6 +27,7 @@ import {
   total,
   type AnalysisReport,
   type AnalysisRow,
+  type GeoIPStatus,
   type LiveFlow,
   type LiveNode,
   type NodeInfo,
@@ -424,18 +427,129 @@ const retNotice = ref('')
 const retErr = ref('')
 const retBusy = ref(false)
 
+const geoip = ref<GeoIPStatus>()
+const geoAuto = ref(false)
+const geoInterval = ref(168)
+const geoUrl = ref('')
+const geoErr = ref('')
+const geoNotice = ref('')
+const geoSaving = ref(false)
+const geoUpdating = ref(false)
+let geoTimer = 0
+
+const geoBadge = computed(() => {
+  const g = geoip.value
+  if (!g) return ''
+  if (g.updating) return '更新中…'
+  if (g.loaded) return `已加载 · ${g.entries.toLocaleString()} 条网段`
+  return '未加载'
+})
+
+const geoBadgeClass = computed(() => {
+  const g = geoip.value
+  if (!g) return ''
+  if (g.updating) return 'accent'
+  return g.loaded ? 'ok' : ''
+})
+
+const geoFormat = computed(() => {
+  const f = geoip.value?.format
+  if (!f) return '—'
+  return f === 'csv' ? 'CSV' : f
+})
+
+function applyGeoStatus(geo: GeoIPStatus, resetForm = false) {
+  geoip.value = geo
+  hasGeo.value = geo.loaded
+  if (resetForm) {
+    geoAuto.value = geo.auto_update
+    geoInterval.value = geo.interval_hours
+    geoUrl.value = geo.source_url
+  }
+  if (geo.updating) startGeoPolling()
+  else stopGeoPolling()
+}
+
+function startGeoPolling() {
+  if (geoTimer) return
+  geoTimer = window.setInterval(pollGeoStatus, 1500)
+}
+
+function stopGeoPolling() {
+  if (geoTimer) {
+    clearInterval(geoTimer)
+    geoTimer = 0
+  }
+}
+
+async function pollGeoStatus() {
+  try {
+    const res = await api<GeoIPStatus>('geoip')
+    applyGeoStatus(res)
+    if (!res.updating) {
+      if (res.last_error) geoErr.value = '归属地库更新失败：' + res.last_error
+      else geoNotice.value = '归属地库已更新为最新版本'
+    }
+  } catch {
+    /* 单次轮询失败不中断，等待下一周期 */
+  }
+}
+
+async function saveGeo() {
+  geoSaving.value = true
+  geoErr.value = ''
+  geoNotice.value = ''
+  try {
+    const res = await api<GeoIPStatus>('geoip', {
+      action: 'save',
+      auto_update: geoAuto.value,
+      interval_hours: geoInterval.value,
+      source_url: geoUrl.value.trim(),
+    })
+    applyGeoStatus(res, true)
+    geoNotice.value = 'GeoIP 自动更新设置已保存'
+  } catch (e) {
+    if (e instanceof ApiError && e.status === 401) emit('expired')
+    else geoErr.value = (e as Error).message
+  } finally {
+    geoSaving.value = false
+  }
+}
+
+async function updateGeoNow() {
+  geoUpdating.value = true
+  geoErr.value = ''
+  geoNotice.value = ''
+  try {
+    const res = await api<GeoIPStatus>('geoip', { action: 'update' })
+    applyGeoStatus(res)
+    if (!res.updating) {
+      if (res.last_error) geoErr.value = '归属地库更新失败：' + res.last_error
+      else geoNotice.value = '归属地库已更新为最新版本'
+    }
+  } catch (e) {
+    if (e instanceof ApiError && e.status === 401) emit('expired')
+    else geoErr.value = (e as Error).message
+  } finally {
+    geoUpdating.value = false
+  }
+}
+
 async function loadRulesAndRetention() {
   if (props.standalone) return
+  const geoTask = api<GeoIPStatus>('geoip').catch(() => undefined)
   try {
-    const [cls, ret] = await Promise.all([
+    const [cls, ret, geo] = await Promise.all([
       api<{ version: string; rules: RuleItem[]; geosite: boolean; geo: boolean }>('classification'),
       api<{ minute_days: number; hour_days: number; receipt_days: number; last_run: string | null }>('retention'),
+      geoTask,
     ])
     rules.value = cls.rules || []
     ruleVersion.value = cls.version
     hasGeosite.value = cls.geosite
     hasGeo.value = cls.geo
     retention.value = ret
+    if (geo) applyGeoStatus(geo, true)
   } catch (e) {
     if (e instanceof ApiError && e.status === 401) emit('expired')
   }
@@ -491,6 +605,7 @@ async function saveRetention() {
 }
 
 watch(tab, (t) => {
+  stopGeoPolling()
   if (t === 'analysis') {
     loadAnalysis()
     loadTrend()
@@ -515,6 +630,7 @@ onMounted(() => {
 onBeforeUnmount(() => {
   clearInterval(liveTimer)
   clearTimeout(searchTimer)
+  stopGeoPolling()
 })
 </script>
 
@@ -863,6 +979,85 @@ onBeforeUnmount(() => {
 
   <!-- ==================== RULES & RETENTION ==================== -->
   <template v-else-if="tab === 'rules' && !standalone">
+    <!-- GeoIP offline database -->
+    <section class="card">
+      <div class="card-head">
+        <div class="geo-head">
+          <h2 class="card-title geo-title">
+            <Globe :size="16" />GeoIP 离线归属地库
+            <span v-if="geoip" class="tag" :class="geoBadgeClass">{{ geoBadge }}</span>
+          </h2>
+          <p class="card-sub">默认来源 Loyalsoldier/geoip · 归属信息仅影响新入账流量，不回溯历史</p>
+        </div>
+        <div v-if="geoip?.mode === 'managed'" class="toolbar">
+          <button class="btn btn-sm" :disabled="geoSaving" @click="saveGeo">保存设置</button>
+          <button class="btn-primary btn-sm" :disabled="geoUpdating || !!geoip?.updating" @click="updateGeoNow">
+            <RefreshCw :size="14" :class="{ spin: geoip?.updating }" />{{ geoip?.updating ? '更新中…' : '立即更新' }}
+          </button>
+        </div>
+      </div>
+
+      <div v-if="geoErr || (!geoip?.updating && geoip?.last_error)" class="banner danger geo-break" style="margin-bottom: 12px">
+        {{ geoErr || geoip?.last_error }}
+      </div>
+      <div v-if="geoNotice" class="banner ok" style="margin-bottom: 12px">{{ geoNotice }}</div>
+      <div v-if="geoip?.env_disabled" class="banner warn" style="margin-bottom: 12px">
+        环境变量已禁用后台自动更新（仍可点击立即更新）
+      </div>
+      <div v-if="geoip?.mode === 'local'" class="banner" style="margin-bottom: 12px">
+        当前使用本地挂载归属库（NEXUS_LOCATIONS），在线自动更新已停用
+      </div>
+
+      <div class="geo-grid">
+        <div class="geo-cell">
+          <span class="field-label">库格式</span>
+          <span class="geo-val mono">{{ geoFormat }}</span>
+        </div>
+        <div class="geo-cell">
+          <span class="field-label">SHA-256 前 12 位</span>
+          <span class="geo-val mono">{{ geoip?.sha256 ? geoip.sha256.slice(0, 12) : '—' }}</span>
+        </div>
+        <div class="geo-cell">
+          <span class="field-label">上次更新</span>
+          <span class="geo-val">{{ geoip?.updated_at ? dateTime(geoip.updated_at) : '尚未更新' }}</span>
+        </div>
+        <div class="geo-cell">
+          <span class="field-label">上次检查</span>
+          <span class="geo-val">{{ geoip?.last_checked_at ? dateTime(geoip.last_checked_at) : '尚未检查' }}</span>
+        </div>
+      </div>
+
+      <div v-if="geoip?.mode === 'managed'" class="geo-form">
+        <label class="field geo-check">
+          <span class="field-label">后台自动更新</span>
+          <span class="geo-check-row">
+            <input v-model="geoAuto" type="checkbox" />
+            <span>启用后台自动更新</span>
+          </span>
+        </label>
+        <label class="field">
+          <span class="field-label">更新周期</span>
+          <select v-model.number="geoInterval" class="select" aria-label="更新周期">
+            <option :value="24">24（每天）</option>
+            <option :value="72">72（每 3 天）</option>
+            <option :value="168">168（每周，推荐）</option>
+            <option :value="336">336（每两周）</option>
+            <option :value="720">720（每 30 天）</option>
+          </select>
+        </label>
+        <label class="field geo-span">
+          <span class="field-label">数据源 URL</span>
+          <input
+            v-model.trim="geoUrl"
+            class="input mono"
+            placeholder="https://github.com/Loyalsoldier/geoip/releases/latest/download/geoip.dat"
+            aria-label="数据源 URL"
+          />
+          <span class="field-hint">支持留空恢复默认，或填写 HTTPS 加速镜像；更新时自动校验 .sha256sum</span>
+        </label>
+      </div>
+    </section>
+
     <section class="card">
       <div class="card-head">
         <div>
@@ -943,6 +1138,75 @@ onBeforeUnmount(() => {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 12px;
+}
+.geo-head {
+  min-width: 0;
+}
+.geo-title {
+  flex-wrap: wrap;
+  min-width: 0;
+  row-gap: 4px;
+}
+.geo-break {
+  word-break: break-word;
+}
+.geo-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+}
+.geo-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+  max-width: 100%;
+}
+.geo-val {
+  font-size: 13px;
+  font-weight: 550;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+.geo-form {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 12px;
+  margin-top: 14px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border);
+}
+.geo-span {
+  grid-column: 1 / -1;
+}
+.geo-check-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  min-width: 0;
+}
+.geo-check-row input[type='checkbox'] {
+  width: 15px;
+  height: 15px;
+  flex: none;
+  accent-color: var(--accent);
+  margin: 0;
+}
+@media (max-width: 780px) {
+  .geo-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@media (max-width: 560px) {
+  .geo-grid,
+  .geo-form {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .geo-span {
+    grid-column: auto;
+  }
 }
 @media (max-width: 780px) {
   .rule-row {

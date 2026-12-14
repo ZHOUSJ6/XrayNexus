@@ -236,6 +236,22 @@ export interface ConfigDoc {
   summary: { inbounds: number; outbounds: number; clients: number; rules: number }
 }
 
+export interface GeoIPStatus {
+  mode: 'local' | 'managed'
+  loaded: boolean
+  format: string
+  entries: number
+  sha256: string
+  auto_update: boolean
+  interval_hours: number
+  source_url: string
+  updated_at: string | null
+  last_checked_at: string | null
+  last_error: string
+  updating: boolean
+  env_disabled: boolean
+}
+
 export type Edit = { op: 'add' | 'set' | 'remove'; path: string[]; value?: unknown }
 export type SubjectLink = { node: string; kind: 'user' | 'ip'; subject: string }
 export type RangeHandoff = { node?: string; start?: string; end?: string; group?: string; note?: string }

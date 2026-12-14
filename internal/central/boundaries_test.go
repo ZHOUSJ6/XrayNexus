@@ -21,7 +21,7 @@ func TestMappedPrefixPolicy(t *testing.T) {
 func TestManagementRoutesRequireSession(t *testing.T) {
 	h := Handler(nil, fstest.MapFS{}, "test", "unused-test-password", true, nil, PanelAccess{}, nil, nil)
 	const node = "nodes/774bbd50-0391-46bb-96bf-c1891b8f32d0/"
-	for _, endpoint := range []string{"overview", "analysis", "systems", "security", "classification", "certificate", "alerts", "enrollments", "retention", "live", node + "configs", node + "subscriptions", node + "manager", node + "access"} {
+	for _, endpoint := range []string{"overview", "analysis", "systems", "security", "classification", "geoip", "certificate", "alerts", "enrollments", "retention", "live", node + "configs", node + "subscriptions", node + "manager", node + "access"} {
 		for _, verb := range []string{"GET", "HEAD"} {
 			r := httptest.NewRequest(verb, "https://panel.test/api/v1/"+endpoint, nil)
 			r.AddCookie(&http.Cookie{Name: "nexus_session", Value: "expired-fixture"})
@@ -32,7 +32,7 @@ func TestManagementRoutesRequireSession(t *testing.T) {
 			}
 		}
 	}
-	for _, endpoint := range []string{"logout", "nodes", "security", "enrollments", "alerts", "certificate", "classification", "retention", node + "configs", node + "subscriptions", node + "manager", node + "access", node + "disconnect", node + "plan", node + "fleet", node + "rotate", node + "revoke"} {
+	for _, endpoint := range []string{"logout", "nodes", "security", "enrollments", "alerts", "certificate", "classification", "geoip", "retention", node + "configs", node + "subscriptions", node + "manager", node + "access", node + "disconnect", node + "plan", node + "fleet", node + "rotate", node + "revoke"} {
 		for _, tc := range []struct {
 			origin, header, mime string
 			want                 int

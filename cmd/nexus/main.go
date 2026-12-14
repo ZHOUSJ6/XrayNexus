@@ -181,8 +181,15 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	geoAuto := os.Getenv("NEXUS_GEOIP_AUTO")
+	if geoAuto != "" && geoAuto != "true" && geoAuto != "false" {
+		return errors.New("NEXUS_GEOIP_AUTO must be true or false")
+	}
 	rules, err := central.LoadRules(boot, db, os.Getenv("NEXUS_GEOSITE"), os.Getenv("NEXUS_LOCATIONS"))
 	if err != nil {
+		return err
+	}
+	if err = rules.ConfigureGeoIP(boot, geoAuto == "false", os.Getenv("NEXUS_GEOIP_URL")); err != nil {
 		return err
 	}
 	vault, err := central.OpenVault(boot, db, configKey)
@@ -205,6 +212,7 @@ func run() error {
 	server := http.Server{Addr: listen, TLSConfig: certificates.Config, Handler: central.Handler(db, web, version, password, secure == "true" || certificates.Config != nil, vault, panel, rules, certificates), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 20 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 32 << 10}
 	go central.RunMaintenance(ctx, db)
 	go central.RunAlerts(ctx, db, certificates)
+	go rules.RunGeoIPUpdater(ctx, db)
 	stopped := make(chan error, 1)
 	log.Printf("Xray Nexus %s central server listening on %s", version, listen)
 	go func() {

@@ -31,9 +31,25 @@ func Defaults() []Rule {
 	for _, v := range [][3]string{
 		{"chatgpt.com", "AI 服务", "OpenAI"}, {"openai.com", "AI 服务", "OpenAI"},
 		{"anthropic.com", "AI 服务", "Anthropic"}, {"claude.ai", "AI 服务", "Anthropic"},
+		{"gemini.google.com", "AI 服务", "Google Gemini"}, {"generativelanguage.googleapis.com", "AI 服务", "Google Gemini"},
+		{"perplexity.ai", "AI 服务", "Perplexity"}, {"x.ai", "AI 服务", "xAI"}, {"grok.com", "AI 服务", "xAI"},
+		{"deepseek.com", "AI 服务", "DeepSeek"}, {"cursor.sh", "AI 服务", "Cursor"}, {"cursor.com", "AI 服务", "Cursor"},
+		{"copilot.github.com", "AI 服务", "GitHub Copilot"}, {"githubcopilot.com", "AI 服务", "GitHub Copilot"},
 		{"youtube.com", "视频媒体", "YouTube"}, {"googlevideo.com", "视频媒体", "YouTube"},
 		{"netflix.com", "视频媒体", "Netflix"}, {"nflxvideo.net", "视频媒体", "Netflix"},
-		{"telegram.org", "社交媒体", "Telegram"}, {"discord.com", "社交媒体", "Discord"},
+		{"twitch.tv", "视频媒体", "Twitch"}, {"spotify.com", "视频媒体", "Spotify"}, {"ytimg.com", "视频媒体", "YouTube"},
+		{"telegram.org", "社交媒体", "Telegram"}, {"discord.com", "社交媒体", "Discord"}, {"t.me", "社交媒体", "Telegram"},
+		{"discordapp.com", "社交媒体", "Discord"}, {"x.com", "社交媒体", "X"}, {"twitter.com", "社交媒体", "X"}, {"twimg.com", "社交媒体", "X"},
+		{"instagram.com", "社交媒体", "Meta"}, {"facebook.com", "社交媒体", "Meta"}, {"fbcdn.net", "社交媒体", "Meta"}, {"whatsapp.net", "社交媒体", "Meta"},
+		{"reddit.com", "社交媒体", "Reddit"}, {"redd.it", "社交媒体", "Reddit"},
+		{"github.com", "开发与云", "GitHub"}, {"githubusercontent.com", "开发与云", "GitHub"}, {"githubassets.com", "开发与云", "GitHub"},
+		{"cloudflare.com", "开发与云", "Cloudflare"}, {"npmjs.org", "开发与云", "npm"}, {"npmjs.com", "开发与云", "npm"},
+		{"docker.io", "开发与云", "Docker"}, {"docker.com", "开发与云", "Docker"}, {"pypi.org", "开发与云", "PyPI"},
+		{"google.com", "综合与办公", "Google"}, {"googleapis.com", "综合与办公", "Google"},
+		{"gstatic.com", "综合与办公", "Google"}, {"googleusercontent.com", "综合与办公", "Google"},
+		{"microsoft.com", "综合与办公", "Microsoft"}, {"office.com", "综合与办公", "Microsoft"},
+		{"live.com", "综合与办公", "Microsoft"}, {"msn.com", "综合与办公", "Microsoft"},
+		{"apple.com", "综合与办公", "Apple"}, {"icloud.com", "综合与办公", "Apple"}, {"mzstatic.com", "综合与办公", "Apple"},
 	} {
 		rules = append(rules, Rule{v[0], "suffix", v[0], 0, v[1], v[2]})
 	}
@@ -62,7 +78,23 @@ type Set struct {
 	Version   string
 	Rules     []Rule
 	ordered   []matcher
-	locations regions
+	locations locationIndex
+}
+
+// LocationCount reports how many CIDR entries the offline location index holds.
+func (s *Set) LocationCount() int {
+	if s == nil {
+		return 0
+	}
+	return s.locations.total
+}
+
+// LocationFormat returns "" (no data), "csv" or "geoip.dat".
+func (s *Set) LocationFormat() string {
+	if s == nil {
+		return ""
+	}
+	return s.locations.format
 }
 
 func Compile(rules []Rule, sites, geo []byte) (*Set, error) {

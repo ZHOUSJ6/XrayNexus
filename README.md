@@ -1,6 +1,6 @@
 # Xray Nexus
 
-> **版本说明 · 2026-12-14**　旧版 `v0.2.0-preview.1` 节点包已停用（新安装脚本会在注册前自动拒绝其摘要），请使用 **`0.2.0-preview.2`**（或 `:latest`）中央端镜像与 **`v0.2.0-preview.3`** 节点包（节点内嵌核心已切换为 `Xray-core v26.6.27` 以兼容 mihomo 等第三方 REALITY 客户端，同时保持 Go 1.27.5、`govulncheck` 零漏洞依赖及 Vision/VMess 关键上游修复回移）。详见[安全复核报告](docs/security-review.md)。
+> **版本说明 · 2026-12-14**　旧版 `v0.2.0-preview.1` 节点包已停用（新安装脚本会在注册前自动拒绝其摘要），请使用 **`0.2.0-preview.3`**（或 `:latest`）中央端镜像与 **`v0.2.0-preview.3`** 节点包：中央端内置 [Loyalsoldier/geoip](https://github.com/Loyalsoldier/geoip) 离线解析、PostgreSQL 持久化与定时/手动安全自动更新（默认每周校验 `.sha256sum` 后热加载，支持自定义镜像源），并扩充常用业务分类规则；节点包内嵌 `Xray-core v26.6.27`（兼容 mihomo 等第三方 REALITY 客户端），双端均基于 Go 1.27.5 且 `govulncheck` 零漏洞。详见[安全复核报告](docs/security-review.md)。
 
 面向自托管 Linux VPS 的 **Xray-core 节点管理、可视化配置与连接级流量分析平台**。
 
@@ -17,7 +17,7 @@
 ### 连接级流量计量与多维分析
 - **内核级精确观测**：通过 Go overlay 在 [Xray-core v26.6.27](https://github.com/XTLS/Xray-core/releases/tag/v26.6.27) 的分发与 Linux `splice` 路径植入计量观测点（[corepatch/](corepatch/)），支持活跃连接实时增量、关闭终值与本地持久化离线队列（`0600` 同步落盘，队列容量内补报，按代次和序号去重，未持久化窗口仍有丢失风险）。
 - **实时连接与选择性断连**：查看每个节点的活跃逻辑流、瞬时速率、来源/目标归属地与业务分类，支持针对单条 TCP 连接下发精准断开指令。
-- **多维交叉分析与导出**：支持按节点、来源 IP、用户身份别名、域名、目标 IP、业务分类、服务、入站、出站等 20+ 维度交叉下钻与趋势图点击联动，支持 CSV 及脱敏 CSV 导出与分层保留压缩（分钟 / 小时 / 日）。
+- **多维交叉分析与离线 GeoIP**：支持按节点、来源 IP、用户身份别名、域名、目标 IP、国家/地区、运营商/组织、业务分类、服务、入站、出站等 20+ 维度交叉下钻与趋势图点击联动，支持 CSV 及脱敏 CSV 导出与分层保留压缩（分钟 / 小时 / 日）。内置原生 `geoip.dat`（默认 [Loyalsoldier/geoip](https://github.com/Loyalsoldier/geoip)，兼容自定义 CSV）紧凑零指针前缀索引，自动校验 `.sha256sum` 持久化入库并热更新，适配只读根文件系统容器。
 - **多节点流量归属口径**：按节点角色（纯入口 `entry` / 纯中转 `relay` / 未设定 `unknown`）按时间生效拆分全网流量，不回溯改写历史账目，避免入口与中转重复计费。
 
 ### Xray 可视化配置与安全托管

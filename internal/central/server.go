@@ -80,6 +80,8 @@ func Handler(db *pgxpool.Pool, files fs.FS, version, adminPassword string, secur
 	mux.HandleFunc("POST /api/v1/retention", s.auth(s.retention))
 	mux.HandleFunc("GET /api/v1/classification", s.auth(s.classification))
 	mux.HandleFunc("POST /api/v1/classification", s.auth(s.classification))
+	mux.HandleFunc("GET /api/v1/geoip", s.auth(s.geoip))
+	mux.HandleFunc("POST /api/v1/geoip", s.auth(s.geoip))
 	mux.HandleFunc("POST /api/v1/security", s.auth(s.security))
 	mux.HandleFunc("GET /api/v1/analysis", s.auth(s.analysis))
 	mux.HandleFunc("GET /api/v1/live", s.auth(s.live))

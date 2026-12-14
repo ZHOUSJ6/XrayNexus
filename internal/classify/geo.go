@@ -2,12 +2,14 @@ package classify
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/csv"
 	"errors"
 	"fmt"
 	"io"
 	"net/netip"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"unicode"
@@ -22,66 +24,377 @@ type Location struct {
 	ISP     string `json:"isp"`
 	ASN     string `json:"asn"`
 }
-type regions map[netip.Prefix]Location
 
-func parseLocations(src []byte) (regions, error) {
-	out := regions{}
-	if len(src) == 0 {
-		return out, nil
+// v4Prefix/v6Prefix are pure value records: sorting and dedup never leave
+// GC pointers behind, and ~1M Loyalsoldier CIDRs stay a few dozen MB.
+type v4Prefix struct {
+	addr uint32
+	loc  uint32
+}
+type v6Prefix struct {
+	hi  uint64
+	lo  uint64
+	loc uint32
+}
+
+// prefixTable groups CIDRs by prefix length; each bucket is sorted by network
+// address so lookup binary-searches. The masks mark which lengths exist so a
+// query only visits buckets that can actually match.
+type prefixTable struct {
+	v4     [33][]v4Prefix
+	v6     [129][]v6Prefix
+	v4Mask uint64
+	v6Mask [3]uint64
+	count  int
+}
+
+func mask4(a uint32, bits int) uint32 {
+	if bits == 0 {
+		return 0
 	}
+	if bits == 32 {
+		return a
+	}
+	return a & (^uint32(0) << uint(32-bits))
+}
+func mask6(hi, lo uint64, bits int) (uint64, uint64) {
+	switch {
+	case bits == 0:
+		return 0, 0
+	case bits == 128:
+		return hi, lo
+	case bits == 64:
+		return hi, 0
+	case bits < 64:
+		return hi & (^uint64(0) << uint(64-bits)), 0
+	default:
+		return hi, lo & (^uint64(0) << uint(128-bits))
+	}
+}
+func (t *prefixTable) add4(a uint32, bits int, loc uint32) {
+	t.v4[bits] = append(t.v4[bits], v4Prefix{mask4(a, bits), loc})
+	t.v4Mask |= uint64(1) << uint(bits)
+}
+func (t *prefixTable) add6(hi, lo uint64, bits int, loc uint32) {
+	hi, lo = mask6(hi, lo, bits)
+	t.v6[bits] = append(t.v6[bits], v6Prefix{hi, lo, loc})
+	t.v6Mask[bits/64] |= uint64(1) << uint(bits%64)
+}
+
+// finalize sorts every bucket and drops repeated networks keeping the first
+// record (CSV rejects duplicates earlier; geoip.dat entries may repeat).
+func (t *prefixTable) finalize() {
+	t.count = 0
+	for bits := range t.v4 {
+		arr := t.v4[bits]
+		if len(arr) == 0 {
+			continue
+		}
+		sort.SliceStable(arr, func(i, j int) bool { return arr[i].addr < arr[j].addr })
+		w := 0
+		for _, p := range arr {
+			if w > 0 && arr[w-1].addr == p.addr {
+				continue
+			}
+			arr[w] = p
+			w++
+		}
+		t.v4[bits] = arr[:w]
+		t.count += w
+	}
+	for bits := range t.v6 {
+		arr := t.v6[bits]
+		if len(arr) == 0 {
+			continue
+		}
+		sort.SliceStable(arr, func(i, j int) bool {
+			if arr[i].hi != arr[j].hi {
+				return arr[i].hi < arr[j].hi
+			}
+			return arr[i].lo < arr[j].lo
+		})
+		w := 0
+		for _, p := range arr {
+			if w > 0 && arr[w-1].hi == p.hi && arr[w-1].lo == p.lo {
+				continue
+			}
+			arr[w] = p
+			w++
+		}
+		t.v6[bits] = arr[:w]
+		t.count += w
+	}
+}
+
+// lookup walks prefix lengths from longest to shortest and returns the palette
+// slot of the first matching network; slot 0 is the reserved zero Location.
+func (t *prefixTable) lookup(addr netip.Addr) uint32 {
+	addr = addr.Unmap()
+	if addr.Is4() {
+		b := addr.As4()
+		a := binary.BigEndian.Uint32(b[:])
+		for bits := 32; bits >= 0; bits-- {
+			if t.v4Mask&(uint64(1)<<uint(bits)) == 0 {
+				continue
+			}
+			net := mask4(a, bits)
+			arr := t.v4[bits]
+			if i := sort.Search(len(arr), func(j int) bool { return arr[j].addr >= net }); i < len(arr) && arr[i].addr == net {
+				return arr[i].loc
+			}
+		}
+		return 0
+	}
+	if !addr.Is6() {
+		return 0
+	}
+	b := addr.As16()
+	hi, lo := binary.BigEndian.Uint64(b[:8]), binary.BigEndian.Uint64(b[8:])
+	for bits := 128; bits >= 0; bits-- {
+		if t.v6Mask[bits/64]&(uint64(1)<<uint(bits%64)) == 0 {
+			continue
+		}
+		nh, nl := mask6(hi, lo, bits)
+		arr := t.v6[bits]
+		i := sort.Search(len(arr), func(j int) bool {
+			if arr[j].hi != nh {
+				return arr[j].hi > nh
+			}
+			return arr[j].lo >= nl
+		})
+		if i < len(arr) && arr[i].hi == nh && arr[i].lo == nl {
+			return arr[i].loc
+		}
+	}
+	return 0
+}
+
+// paletteBuilder assigns one uint32 slot per distinct Location, slot 0 reserved.
+type paletteBuilder struct {
+	locs  []Location
+	index map[Location]uint32
+}
+
+func newPalette() paletteBuilder {
+	return paletteBuilder{locs: []Location{{}}}
+}
+func (p *paletteBuilder) put(loc Location) uint32 {
+	if i, ok := p.index[loc]; ok {
+		return i
+	}
+	if p.index == nil {
+		p.index = make(map[Location]uint32)
+	}
+	i := uint32(len(p.locs))
+	p.locs = append(p.locs, loc)
+	p.index[loc] = i
+	return i
+}
+
+// locationIndex keeps CSV rows in primary; geoip.dat is split so that real
+// two-letter country codes (primary) never lose to PRIVATE (fallback) and
+// organization entries (org) only ever fill ISP.
+type locationIndex struct {
+	format   string
+	palette  []Location
+	primary  prefixTable
+	fallback prefixTable
+	org      prefixTable
+	total    int
+}
+
+const csvHeader = "cidr,country,region,isp,asn"
+
+var (
+	csvHeaderTail   = []byte(csvHeader)
+	csvHeaderLF     = []byte(csvHeader + "\n")
+	csvHeaderCRLF   = []byte(csvHeader + "\r\n")
+	badGeoIP        = errors.New("geoip.dat 数据无效")
+	maxCSVLocations = 2000000
+	maxGeoIPCidrs   = 2500000
+	geoIPMaxCode    = 64
+)
+
+func parseLocations(src []byte) (locationIndex, error) {
+	if len(src) == 0 {
+		return locationIndex{}, nil
+	}
+	if bytes.Equal(src, csvHeaderTail) || bytes.HasPrefix(src, csvHeaderLF) || bytes.HasPrefix(src, csvHeaderCRLF) {
+		return parseCSVLocations(src)
+	}
+	return parseGeoIPLocations(src)
+}
+
+func parseCSVLocations(src []byte) (locationIndex, error) {
+	idx := locationIndex{format: "csv"}
+	pb := newPalette()
 	r := csv.NewReader(bytes.NewReader(src))
 	r.FieldsPerRecord = 5
 	header, err := r.Read()
-	if err != nil || strings.Join(header, ",") != "cidr,country,region,isp,asn" {
-		return nil, errors.New("归属地文件列名不匹配")
+	if err != nil || strings.Join(header, ",") != csvHeader {
+		return locationIndex{}, errors.New("归属地文件列名不匹配")
 	}
+	seen := map[netip.Prefix]bool{}
+	rows := 0
 	for row := 2; ; row++ {
 		v, e := r.Read()
 		if e == io.EOF {
-			return out, nil
+			idx.palette = pb.locs
+			idx.primary.finalize()
+			idx.total = idx.primary.count
+			return idx, nil
 		}
 		bad := fmt.Errorf("归属地文件第 %d 行无效或网段重复", row)
-		if e != nil || len(out) >= 2000000 {
-			return nil, bad
+		if e != nil || rows >= maxCSVLocations {
+			return locationIndex{}, bad
 		}
 		prefix, e := netip.ParsePrefix(v[0])
 		if e != nil || prefix != prefix.Masked() {
-			return nil, bad
+			return locationIndex{}, bad
 		}
-		if _, ok := out[prefix]; ok {
-			return nil, bad
+		addr := prefix.Addr().Unmap()
+		bits := prefix.Bits()
+		if addr.BitLen() < bits {
+			return locationIndex{}, bad
 		}
+		if seen[prefix] {
+			return locationIndex{}, bad
+		}
+		seen[prefix] = true
 		for _, field := range v {
 			if len(field) > 120 || !utf8.ValidString(field) || strings.IndexFunc(field, unicode.IsControl) >= 0 {
-				return nil, bad
+				return locationIndex{}, bad
 			}
 		}
 		asn := strings.TrimPrefix(v[4], "AS")
 		if asn != "" {
 			n, err := strconv.ParseUint(asn, 10, 32)
 			if err != nil || n == 0 {
-				return nil, bad
+				return locationIndex{}, bad
 			}
 			asn = fmt.Sprintf("AS%d", n)
 		}
-		out[prefix] = Location{v[1], v[2], v[3], asn}
+		slot := pb.put(Location{v[1], v[2], v[3], asn})
+		if addr.Is4() {
+			b := addr.As4()
+			idx.primary.add4(binary.BigEndian.Uint32(b[:]), bits, slot)
+		} else {
+			b := addr.As16()
+			idx.primary.add6(binary.BigEndian.Uint64(b[:8]), binary.BigEndian.Uint64(b[8:]), bits, slot)
+		}
+		rows++
 	}
 }
-func (s *Set) Locate(ip string) Location {
-	if len(s.locations) == 0 {
-		return Location{}
-	}
-	addr, err := netip.ParseAddr(ip)
-	if err != nil {
-		return Location{}
-	}
-	for i := addr.BitLen(); i >= 0; i-- {
-		network := netip.PrefixFrom(addr, i).Masked()
-		if loc, ok := s.locations[network]; ok {
-			return loc
+
+// parseGeoIPLocations reads an Xray GeoIPList offline: GeoIPList{entry=1},
+// GeoIP{country_code=1, cidr=2, inverse_match=3}, CIDR{ip=1, prefix=2}.
+func parseGeoIPLocations(src []byte) (locationIndex, error) {
+	idx := locationIndex{format: "geoip.dat"}
+	pb := newPalette()
+	cidrs := 0
+	if err := fields(src, func(n protowire.Number, b []byte, _ uint64) error {
+		if n != 1 {
+			return nil
 		}
+		return readGeoIPEntry(b, &pb, &idx, &cidrs)
+	}); err != nil {
+		return locationIndex{}, err
 	}
-	return Location{}
+	if cidrs == 0 {
+		return locationIndex{}, badGeoIP
+	}
+	idx.palette = pb.locs
+	idx.primary.finalize()
+	idx.fallback.finalize()
+	idx.org.finalize()
+	idx.total = idx.primary.count + idx.fallback.count + idx.org.count
+	return idx, nil
+}
+
+func readGeoIPEntry(b []byte, pb *paletteBuilder, idx *locationIndex, cidrs *int) error {
+	var raw string
+	if err := fields(b, func(k protowire.Number, v []byte, _ uint64) error {
+		if k == 1 {
+			raw = string(v)
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	code := strings.ToUpper(strings.TrimSpace(raw))
+	if code == "" || len(code) > geoIPMaxCode || !utf8.ValidString(code) || strings.IndexFunc(code, unicode.IsControl) >= 0 {
+		return badGeoIP
+	}
+	var t *prefixTable
+	var loc Location
+	switch {
+	case code == "CN-WITHOUT-BGP":
+		return nil
+	case len(code) == 2 && 'A' <= code[0] && code[0] <= 'Z' && 'A' <= code[1] && code[1] <= 'Z':
+		t, loc = &idx.primary, Location{Country: code}
+	case code == "PRIVATE":
+		t, loc = &idx.fallback, Location{Country: "PRIVATE"}
+	default:
+		t, loc = &idx.org, Location{ISP: code}
+	}
+	slot := pb.put(loc)
+	return fields(b, func(k protowire.Number, v []byte, _ uint64) error {
+		if k != 2 {
+			return nil
+		}
+		var ip []byte
+		var prefix uint64
+		if err := fields(v, func(i protowire.Number, data []byte, num uint64) error {
+			switch i {
+			case 1:
+				ip = data
+			case 2:
+				prefix = num
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+		if *cidrs >= maxGeoIPCidrs {
+			return badGeoIP
+		}
+		switch len(ip) {
+		case 4:
+			if prefix > 32 {
+				return badGeoIP
+			}
+			t.add4(binary.BigEndian.Uint32(ip), int(prefix), slot)
+		case 16:
+			if prefix > 128 {
+				return badGeoIP
+			}
+			t.add6(binary.BigEndian.Uint64(ip[:8]), binary.BigEndian.Uint64(ip[8:]), int(prefix), slot)
+		default:
+			return badGeoIP
+		}
+		*cidrs++
+		return nil
+	})
+}
+
+func (s *Set) Locate(ip string) Location {
+	addr, err := netip.ParseAddr(ip)
+	if err != nil || s.locations.format == "" {
+		return Location{}
+	}
+	if s.locations.format == "csv" {
+		return s.locations.palette[s.locations.primary.lookup(addr)]
+	}
+	var loc Location
+	if i := s.locations.primary.lookup(addr); i != 0 {
+		loc.Country = s.locations.palette[i].Country
+	} else if i := s.locations.fallback.lookup(addr); i != 0 {
+		loc.Country = s.locations.palette[i].Country
+	}
+	if i := s.locations.org.lookup(addr); i != 0 {
+		loc.ISP = s.locations.palette[i].ISP
+	}
+	return loc
 }
 
 type site struct {

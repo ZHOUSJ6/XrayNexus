@@ -1,0 +1,264 @@
+package central
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"crypto/tls"
+	"encoding/hex"
+	"errors"
+	"maps"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"slices"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"google.golang.org/protobuf/encoding/protowire"
+	"xraynexus/internal/classify"
+)
+
+// buildGeoIPDat encodes country→CIDR entries as an Xray geoip.dat protobuf
+// (GeoIPList: repeated GeoIP entry=1 {country_code=1, repeated CIDR cidr=2
+// {ip=1, prefix=2}}), the layout Loyalsoldier/geoip publishes.
+func buildGeoIPDat(t *testing.T, entries map[string][]string) []byte {
+	t.Helper()
+	var list []byte
+	for _, country := range slices.Sorted(maps.Keys(entries)) {
+		var geo []byte
+		geo = protowire.AppendTag(geo, 1, protowire.BytesType)
+		geo = protowire.AppendString(geo, country)
+		for _, cidr := range entries[country] {
+			addr := netip.MustParsePrefix(cidr).Addr()
+			var raw []byte
+			if addr.Is4() {
+				b := addr.As4()
+				raw = b[:]
+			} else {
+				b := addr.As16()
+				raw = b[:]
+			}
+			var row []byte
+			row = protowire.AppendTag(row, 1, protowire.BytesType)
+			row = protowire.AppendBytes(row, raw)
+			row = protowire.AppendTag(row, 2, protowire.VarintType)
+			row = protowire.AppendVarint(row, uint64(netip.MustParsePrefix(cidr).Bits()))
+			geo = protowire.AppendTag(geo, 2, protowire.BytesType)
+			geo = protowire.AppendBytes(geo, row)
+		}
+		list = protowire.AppendTag(list, 1, protowire.BytesType)
+		list = protowire.AppendBytes(list, geo)
+	}
+	return list
+}
+
+// geoIPFixture serves a .dat payload and its checksum over a local TLS server
+// and counts how many times the database itself was downloaded.
+type geoIPFixture struct {
+	server    *httptest.Server
+	checksum  string
+	downloads atomic.Int32
+}
+
+func newGeoIPFixture(t *testing.T, body []byte, checksumLine string) *geoIPFixture {
+	t.Helper()
+	f := &geoIPFixture{checksum: checksumLine}
+	if f.checksum == "" {
+		sum := sha256.Sum256(body)
+		f.checksum = hex.EncodeToString(sum[:]) + "  geoip.dat\n"
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /geoip.dat.sha256sum", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(f.checksum))
+	})
+	mux.HandleFunc("GET /geoip.dat", func(w http.ResponseWriter, _ *http.Request) {
+		f.downloads.Add(1)
+		_, _ = w.Write(body)
+	})
+	mux.HandleFunc("GET /downgrade.dat.sha256sum", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(f.checksum))
+	})
+	mux.HandleFunc("GET /downgrade.dat", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "http://127.0.0.1:9/geoip.dat", http.StatusFound)
+	})
+	f.server = httptest.NewTLSServer(mux)
+	t.Cleanup(f.server.Close)
+	return f
+}
+
+// geoIPTestClient grafts the SSRF-guarded dialer and redirect policy onto the
+// fixture's client, which already trusts the test certificate.
+func geoIPTestClient(f *geoIPFixture) (*http.Client, error) {
+	tr, ok := f.server.Client().Transport.(*http.Transport)
+	if !ok {
+		return nil, errors.New("unexpected test transport")
+	}
+	tr = tr.Clone()
+	tr.DialContext = geoIPDialContext(true)
+	if tr.TLSClientConfig == nil {
+		tr.TLSClientConfig = &tls.Config{}
+	}
+	tr.TLSClientConfig.MinVersion = tls.VersionTLS12
+	return &http.Client{Transport: tr, Timeout: 30 * time.Second, CheckRedirect: geoIPCheckRedirect}, nil
+}
+
+func TestValidateGeoIPURL(t *testing.T) {
+	for _, raw := range []string{DefaultGeoIPURL, "https://mirror.example.com/files/geoip.dat"} {
+		got, err := validateGeoIPURL(raw, false)
+		if err != nil || got != raw {
+			t.Errorf("validateGeoIPURL(%q) = %q, %v; want accepted unchanged", raw, got, err)
+		}
+	}
+	for _, raw := range []string{
+		"",
+		"http://example.com/geoip.dat",
+		"https://user:pass@example.com/geoip.dat",
+		"https://user@example.com/geoip.dat",
+		"https://example.com/geoip.dat?x=1",
+		"https://example.com/geoip.dat#frag",
+		"https://example.com/geoip.csv",
+		"https://example.com/",
+		"https:///geoip.dat",
+		"https://" + strings.Repeat("host", 130) + "/geoip.dat",
+		"https://10.0.0.5/geoip.dat",
+		"https://172.16.0.9/geoip.dat",
+		"https://192.168.1.2/geoip.dat",
+		"https://100.100.1.5/geoip.dat",
+		"https://169.254.3.4/geoip.dat",
+		"https://0.0.0.0/geoip.dat",
+		"https://224.0.0.1/geoip.dat",
+		"https://[fe80::1]/geoip.dat",
+		"https://[fd00::1]/geoip.dat",
+		"https://[::ffff:10.0.0.5]/geoip.dat",
+	} {
+		if _, err := validateGeoIPURL(raw, false); err == nil {
+			t.Errorf("validateGeoIPURL(%q) accepted", raw)
+		}
+	}
+	if _, err := validateGeoIPURL("https://127.0.0.1/geoip.dat", false); err == nil {
+		t.Error("loopback accepted without the test flag")
+	}
+	if _, err := validateGeoIPURL("https://127.0.0.1:8443/geoip.dat", true); err != nil {
+		t.Errorf("loopback rejected with the test flag: %v", err)
+	}
+	if _, err := validateGeoIPURL("https://[::ffff:10.0.0.5]/geoip.dat", true); err == nil {
+		t.Error("IPv4-mapped private address accepted with the test flag")
+	}
+}
+
+func TestParseSHA256Sum(t *testing.T) {
+	sum := strings.Repeat("ab", 32)
+	for _, tc := range []struct {
+		in   string
+		want string
+	}{
+		{sum + "  geoip.dat\n", sum},
+		{sum + "\tgeoip.dat", sum},
+		{sum, sum},
+		{"  " + sum + "\n", sum},
+		{strings.ToUpper(sum) + "  geoip.dat\n", sum},
+	} {
+		got, err := parseSHA256Sum([]byte(tc.in))
+		if err != nil || got != tc.want {
+			t.Errorf("parseSHA256Sum(%q) = %q, %v; want %q", tc.in, got, err, tc.want)
+		}
+	}
+	for _, bad := range []string{
+		"",
+		"\n",
+		"   \n",
+		strings.Repeat("a", 63),
+		strings.Repeat("a", 65),
+		strings.Repeat("g", 64),
+		sum[:32] + strings.Repeat("G", 32),
+	} {
+		if got, err := parseSHA256Sum([]byte(bad)); err == nil {
+			t.Errorf("parseSHA256Sum(%q) = %q; want rejected", bad, got)
+		}
+	}
+}
+
+func TestFetchAndCompileGeoIP(t *testing.T) {
+	dat := buildGeoIPDat(t, map[string][]string{
+		"CN": {"1.0.1.0/24"},
+		"US": {"8.8.8.0/24"},
+	})
+	sum := sha256.Sum256(dat)
+	want := hex.EncodeToString(sum[:])
+	rules := classify.Defaults()
+
+	f := newGeoIPFixture(t, dat, "")
+	client, err := geoIPTestClient(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := f.server.URL + "/geoip.dat"
+
+	data, sha, set, unchanged, err := fetchAndCompileGeoIP(context.Background(), client, source, "", false, true, rules, nil)
+	if err != nil || unchanged {
+		t.Fatalf("first fetch: unchanged=%v err=%v", unchanged, err)
+	}
+	if !bytes.Equal(data, dat) || sha != want || set == nil {
+		t.Fatalf("first fetch returned the wrong payload: sha=%q len=%d", sha, len(data))
+	}
+	if set.LocationCount() < 2 || set.LocationFormat() != "geoip.dat" {
+		t.Fatalf("compiled set: entries=%d format=%q", set.LocationCount(), set.LocationFormat())
+	}
+	if loc := set.Locate("1.0.1.55"); loc.Country != "CN" {
+		t.Fatalf("Locate(1.0.1.55) = %+v, want CN", loc)
+	}
+	if loc := set.Locate("8.8.8.8"); loc.Country != "US" {
+		t.Fatalf("Locate(8.8.8.8) = %+v, want US", loc)
+	}
+	if f.downloads.Load() != 1 {
+		t.Fatalf("database downloaded %d times, want 1", f.downloads.Load())
+	}
+
+	// A matching checksum with the copy already loaded skips the download.
+	_, _, set, unchanged, err = fetchAndCompileGeoIP(context.Background(), client, source, want, true, true, rules, nil)
+	if err != nil || !unchanged || set != nil {
+		t.Fatalf("cached fetch: unchanged=%v set=%v err=%v", unchanged, set, err)
+	}
+	if f.downloads.Load() != 1 {
+		t.Fatalf("cached fetch re-downloaded the database (%d times)", f.downloads.Load())
+	}
+
+	// Without a loaded copy even a matching checksum downloads and compiles.
+	data, sha, set, unchanged, err = fetchAndCompileGeoIP(context.Background(), client, source, want, false, true, rules, nil)
+	if err != nil || unchanged || !bytes.Equal(data, dat) || sha != want || set == nil {
+		t.Fatalf("cold fetch: unchanged=%v err=%v", unchanged, err)
+	}
+	if f.downloads.Load() != 2 {
+		t.Fatalf("cold fetch downloaded %d times, want 2", f.downloads.Load())
+	}
+
+	// A checksum that does not match the payload is rejected.
+	f.checksum = strings.Repeat("a", 64) + "  geoip.dat\n"
+	if _, _, _, _, err = fetchAndCompileGeoIP(context.Background(), client, source, "", false, true, rules, nil); err == nil {
+		t.Fatal("checksum mismatch accepted")
+	}
+
+	// A corrupted payload with a self-consistent checksum cannot compile.
+	corrupt := newGeoIPFixture(t, []byte("this is not a geoip database\n"), "")
+	corruptClient, err := geoIPTestClient(corrupt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, _, err = fetchAndCompileGeoIP(context.Background(), corruptClient, corrupt.server.URL+"/geoip.dat", "", false, true, rules, nil); err == nil {
+		t.Fatal("corrupted database accepted")
+	}
+
+	// A redirect that downgrades to plain HTTP is refused by the redirect
+	// policy before any request is made.
+	downgrade := newGeoIPFixture(t, dat, "")
+	downgradeClient, err := geoIPTestClient(downgrade)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, _, err = fetchAndCompileGeoIP(context.Background(), downgradeClient, downgrade.server.URL+"/downgrade.dat", "", false, true, rules, nil); err == nil {
+		t.Fatal("downgrading redirect accepted")
+	}
+}
