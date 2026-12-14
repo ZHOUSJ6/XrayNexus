@@ -63,7 +63,9 @@
 
 ### 方式一：部署中央控制台（Docker Compose）
 
-需要 Docker 与 Docker Compose 2.23.1+。镜像已发布至 Docker Hub（[`zhousj6/xray-nexus:0.2.0-preview.2`](https://hub.docker.com/r/zhousj6/xray-nexus/tags)，支持 `linux/amd64` 与 `linux/arm64`），直接拉取即可完成首次初始化：
+需要 Docker 与 Docker Compose 2.23.1+。镜像已发布至 Docker Hub（[`zhousj6/xray-nexus:latest`](https://hub.docker.com/r/zhousj6/xray-nexus/tags)，当前指向 `0.2.0-preview.2`，支持 `linux/amd64` 与 `linux/arm64`）。
+
+#### 方式 A：一行命令自动初始化（推荐，自动生成 4 组强随机密钥）
 
 ```sh
 (
@@ -71,15 +73,109 @@
   umask 077
   mkdir xray-nexus
   cd xray-nexus
-  image=zhousj6/xray-nexus:0.2.0-preview.2
+  image=zhousj6/xray-nexus:latest
   docker pull "$image"
   docker run --rm --network none "$image" compose > compose.yaml
   docker run --rm --network none "$image" init-env > .env
+  printf 'NEXUS_IMAGE=%s\n' "$image" >> .env
   docker compose up -d --wait
 )
 ```
 
-浏览器访问 `http://127.0.0.1:8080/`，使用 `xray-nexus/.env` 中的 `NEXUS_ADMIN_PASSWORD` 登录。如需自行从源码构建，可执行 `docker build -t xray-nexus:local .` 并在 `.env` 中设置 `NEXUS_IMAGE=xray-nexus:local`。反向代理、HTTPS、外部 PostgreSQL 与加密备份详见 [docs/docker.md](docs/docker.md)。
+#### 方式 B：标准 `docker-compose.yml`（习惯手改配置）
+
+新建目录后创建以下两个文件，然后执行 `docker compose up -d` 即可：
+
+**1. `.env`（请将 4 个占位符替换为独立随机强密钥，可用 `openssl rand -hex 32` 生成，`chmod 600 .env`）：**
+
+```env
+POSTGRES_PASSWORD=请替换为随机强密码
+NEXUS_DB_PASSWORD=请替换为随机强密码
+NEXUS_ADMIN_PASSWORD=请替换为控制台登录密码
+NEXUS_CONFIG_KEY=请替换为64位十六进制密钥_openssl_rand_hex_32
+NEXUS_PORT=8080
+# 如经 HTTPS 反向代理访问，建议设为 true
+NEXUS_SECURE_COOKIE=false
+```
+
+**2. `docker-compose.yml`：**
+
+```yaml
+name: xray-nexus
+services:
+  postgres:
+    image: ${NEXUS_POSTGRES_IMAGE:-postgres:18-alpine@sha256:160c9d77c84f677c94b26bd4756374f9e5a482a2d225b727776e4d8ad864bf58}
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_DB: nexus
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      NEXUS_DB_PASSWORD: ${NEXUS_DB_PASSWORD:?Set NEXUS_DB_PASSWORD in .env}
+    configs:
+      - source: init-role
+        target: /docker-entrypoint-initdb.d/01-nexus.sql
+    volumes:
+      - postgres-data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD", "pg_isready", "-q", "-h", "127.0.0.1", "-U", "postgres", "-d", "nexus"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 10s
+  server:
+    image: ${NEXUS_IMAGE:-zhousj6/xray-nexus:latest}
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      PGHOST: postgres
+      PGPORT: '5432'
+      PGUSER: nexus
+      PGDATABASE: nexus
+      PGPASSWORD: ${NEXUS_DB_PASSWORD:?Set NEXUS_DB_PASSWORD in .env}
+      PGSSLMODE: disable
+      NEXUS_ADMIN_PASSWORD: ${NEXUS_ADMIN_PASSWORD:?Set NEXUS_ADMIN_PASSWORD in .env}
+      NEXUS_CONFIG_KEY: ${NEXUS_CONFIG_KEY:-}
+      NEXUS_SECURE_COOKIE: ${NEXUS_SECURE_COOKIE:-false}
+      NEXUS_TLS_MODE: ${NEXUS_TLS_MODE:-off}
+      NEXUS_TLS_DOMAIN: ${NEXUS_TLS_DOMAIN:-}
+      NEXUS_ACME_EMAIL: ${NEXUS_ACME_EMAIL:-}
+      NEXUS_ACME_ACCEPT_TOS: ${NEXUS_ACME_ACCEPT_TOS:-false}
+      NEXUS_ADMIN_ALLOW: ${NEXUS_ADMIN_ALLOW:-}
+      NEXUS_ADMIN_DENY: ${NEXUS_ADMIN_DENY:-}
+      NEXUS_INSTALL_REPO: ${NEXUS_INSTALL_REPO:-zhousj6/XrayNexus}
+      NEXUS_INSTALL_REF: ${NEXUS_INSTALL_REF:-main}
+    ports:
+      - "127.0.0.1:${NEXUS_PORT:-8080}:8080"
+    read_only: true
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    pids_limit: 128
+    stop_grace_period: 20s
+volumes:
+  postgres-data:
+configs:
+  init-role:
+    content: |
+      \set ON_ERROR_STOP on
+      \getenv dbpass NEXUS_DB_PASSWORD
+      BEGIN;
+      CREATE ROLE nexus LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD :'dbpass';
+      REVOKE CONNECT ON DATABASE nexus FROM PUBLIC;
+      GRANT CONNECT, CREATE ON DATABASE nexus TO nexus;
+      COMMIT;
+```
+
+启动与日常更新：
+
+```sh
+docker compose up -d
+# 后续拉取最新镜像升级
+docker compose pull && docker compose up -d
+```
+
+浏览器访问 `http://127.0.0.1:8080/`，使用 `.env` 中的 `NEXUS_ADMIN_PASSWORD` 登录。反向代理、HTTPS、外部 PostgreSQL 与加密备份详见 [docs/docker.md](docs/docker.md)。
 
 ### 方式二：一键接入 Linux 节点（自动发现上线）
 
