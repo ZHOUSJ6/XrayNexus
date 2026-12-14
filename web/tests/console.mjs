@@ -32,6 +32,7 @@ try {
       if (process.env.NEXUS_TEST_SHOTS)
         await page.screenshot({
           path: process.env.NEXUS_TEST_SHOTS + '/' + stage + '-' + width + '.png',
+          mask: [page.locator('.cmd-box, input[type="password"], code, textarea')],
           fullPage: true,
         })
     }
@@ -186,10 +187,14 @@ try {
     await page.getByLabel('初始角色').selectOption('entry')
     await page.getByRole('button', { name: '生成接入密钥与一键命令' }).click()
     const cmdText = await page.locator('.cmd-box').innerText()
-    assert.ok(cmdText.includes('curl -fsSL https://raw.githubusercontent.com/'), 'missing github raw url: ' + cmdText)
-    assert.ok(cmdText.includes(`NEXUS_CENTRAL='${origin}'`), 'missing central origin: ' + cmdText)
-    const keyMatch = cmdText.match(/NEXUS_ENROLL_KEY='(ne_[0-9A-Za-z_-]{43})'/)
-    assert.ok(keyMatch, 'missing enroll key in command: ' + cmdText)
+    assert.ok(cmdText.includes('https://raw.githubusercontent.com/'), 'missing GitHub script URL')
+    assert.ok(cmdText.includes(origin), 'missing central origin')
+    const keyMatch = cmdText.match(/\b(ne_[0-9A-Za-z_-]{43})/)
+    assert.ok(keyMatch, 'missing enroll key in command')
+    assert.ok(!/sudo[^|\n]*NEXUS_ENROLL_KEY=/.test(cmdText), 'key exposed in sudo arguments')
+    assert.ok(!await page.evaluate((key) =>
+      [localStorage, sessionStorage].some((store) => Object.values(store).some((v) => v.includes(key))),
+      keyMatch[1]), 'enrollment credential persisted in browser storage')
     await page.getByText(/等待节点执行脚本接入/).waitFor()
     await fits('enroll-command')
 

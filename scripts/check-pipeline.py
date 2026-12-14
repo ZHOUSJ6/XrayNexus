@@ -39,6 +39,8 @@ def request(path, data=None, token=None, status=200, version=None):
             headers["If-Match"] = '"' + str(version) + '"'
         if token:
             headers["Authorization"] = "Bearer " + token
+            if path.startswith("/api/v1/") and token.startswith("na_"):
+                headers["X-Nexus-Request"] = "console"
         else:
             headers["Cookie"] = cookie
             headers["X-Nexus-Request"] = "console"
@@ -50,7 +52,7 @@ def request(path, data=None, token=None, status=200, version=None):
         )
         response = conn.getresponse()
         body = response.read()
-        assert response.status == status, (path, response.status, status, body[:120])
+        assert response.status == status, (path, response.status, status)
         if path.endswith("/login") and response.status == 200:
             return response.getheader("Set-Cookie").split(";")[0]
         if response.getheader("Content-Type", "").startswith("text/csv"):
@@ -917,6 +919,10 @@ def verify_auth():
     read = edit("new_key", name="analysis", scope="traffic", days=3)["token"]
     request("/api/v1/live", token=read)
     request("/api/v1/analysis", token=read)
+    for token in (key, read):
+        request("/api/v1/enrollments", token=token, status=403)
+        request("/api/v1/enrollments", {"action":"create"}, token, 403)
+        request("/api/v1/security", {"action":"begin","password":admin}, token, 403)
     request("/api/v1/nodes/" + str(uuid.uuid4()) + "/configs", token=read, status=403)
     keys = request(uri)["tokens"]
     assert read not in json.dumps(keys) and key not in json.dumps(keys)
@@ -932,19 +938,46 @@ def verify_auth():
             (int.from_bytes(mac[index : index + 4], "big") & 0x7FFFFFFF) % 1000000
         )
 
+    login = "/api/v1/login"
+    first_session = cookie
+    cookie = ""
+    cookie = request(login, {"password": admin})
     code = otp()
     recovery = edit("enable_totp", secret=secret, code=code)["recovery"]
     assert request(uri)["totp"]
-    login = "/api/v1/login"
+    current_session = cookie
+    cookie = first_session
+    request(uri, status=401)
+    cookie = current_session
+    # An ordinary session must present a fresh factor to remove MFA.
+    for invalid in ("", code):
+        request(uri, {"action":"disable_totp","password":admin,"code":invalid},status=400)
+    assert request(uri)["totp"]
     request(login, {"password": admin}, status=401)
     request(login, {"password": admin, "code": code}, status=401)
     next_code = otp(1)
+    cookie = ""
     cookie = request(login, {"password": admin, "code": next_code})
     request(login, {"password": admin, "code": next_code}, status=401)
+    cookie = ""
     cookie = request(login, {"password": admin, "code": recovery})
+    recovered = cookie
+    cookie = current_session
+    request(uri, {"action":"disable_totp","password":admin},status=400)
+    cookie = recovered
     request(login, {"password": admin, "code": recovery}, status=401)
     edit("disable_totp")
     assert not request(uri)["totp"]
+    assert request(uri)["events"][0]["action"] == "disable_totp_recovery"
+    cookie = current_session
+    request(uri, status=401)
+    cookie = recovered
+    secret = edit("begin")["secret"]
+    edit("enable_totp", secret=secret, code=otp())
+    request(uri, {"action":"disable_totp","password":admin},status=400)
+    edit("disable_totp", code=otp(1))
+    assert not request(uri)["totp"]
+    assert request(uri)["events"][0]["action"] == "disable_totp"
     print(
         "PASS independent API permissions, key revocation, TOTP and one-use recovery replay guards"
     )

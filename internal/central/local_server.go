@@ -24,6 +24,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/google/uuid"
@@ -133,35 +134,111 @@ func localCipher(encoded string) (cipher.AEAD, error) {
 	return cipher.NewGCMWithRandomNonce(block)
 }
 
+// localFileOwned requires a regular, singly linked file owned by the running
+// user: a state file must never alias another inode or redirect access
+// through a link.
+func localFileOwned(info os.FileInfo) bool {
+	if !info.Mode().IsRegular() {
+		return false
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	return ok && st.Nlink == 1 && st.Uid == uint32(os.Geteuid())
+}
+
+// verifyLocalFile rejects an existing state file that is a symbolic link, not
+// a regular file, multiply linked, or owned by someone else. A missing file is
+// accepted; the caller creates it privately with O_NOFOLLOW.
+func verifyLocalFile(path string) error {
+	info, err := os.Lstat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return errors.New("cannot inspect " + filepath.Base(path))
+	}
+	if !localFileOwned(info) {
+		return errors.New(filepath.Base(path) + " must be a singly linked regular file owned by the running user")
+	}
+	return nil
+}
+
+// verifyLocalState requires an absolute, private, self-owned real directory.
+// Every state file is opened in place, so a symlinked directory or one another
+// account can read or write would let a local user plant or redirect state.
+// '?' is refused because the SQLite driver treats it as the start of DSN
+// options and would silently open a truncated path; an absolute path also
+// rules out the driver's "file:" URI handling.
+func verifyLocalState(state string) error {
+	if !filepath.IsAbs(state) {
+		return errors.New("the state directory must be an absolute path")
+	}
+	if strings.ContainsRune(state, '?') {
+		return errors.New("the state directory must not contain '?'")
+	}
+	info, err := os.Lstat(state)
+	if err != nil {
+		return errors.New("cannot read the state directory")
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return errors.New("the state directory must be a real directory, not a symbolic link")
+	}
+	if info.Mode().Perm()&0077 != 0 {
+		return errors.New("the state directory must be private (no group or world access)")
+	}
+	if st, ok := info.Sys().(*syscall.Stat_t); !ok || st.Uid != uint32(os.Geteuid()) {
+		return errors.New("the state directory must be owned by the running user")
+	}
+	return nil
+}
+
 // openLocalDB keeps a private database file, exactly one connection, WAL
 // journalling with FULL synchronous writes, foreign keys on, and a bounded
 // lock wait. The single connection serializes panel reads with report writes.
+// The pragmas ride on the connection DSN, so a connection database/sql opens
+// later — after retiring a broken one — is configured identically before its
+// first statement; the queries below only verify that.
 func openLocalDB(ctx context.Context, state string) (*sql.DB, error) {
+	for _, name := range []string{"nexus.db", "nexus.db-wal", "nexus.db-shm", "nexus.db-journal"} {
+		if err := verifyLocalFile(filepath.Join(state, name)); err != nil {
+			return nil, err
+		}
+	}
 	path := filepath.Join(state, "nexus.db")
-	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0600)
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|syscall.O_NOFOLLOW, 0600)
 	if err != nil {
 		return nil, errors.New("cannot create the local database")
 	}
-	err = f.Chmod(0600)
-	if e := f.Close(); err == nil {
-		err = e
-	}
-	if err != nil {
+	// Re-check on the open descriptor: nothing may have swapped the path back
+	// to a link or an aliased inode between Lstat and open.
+	info, statErr := f.Stat()
+	if statErr != nil || !localFileOwned(info) {
+		_ = f.Close()
 		return nil, errors.New("cannot keep the local database private")
 	}
-	db, err := sql.Open("sqlite", path)
+	if err = f.Chmod(0600); err != nil {
+		_ = f.Close()
+		return nil, errors.New("cannot keep the local database private")
+	}
+	if err = f.Close(); err != nil {
+		return nil, errors.New("cannot keep the local database private")
+	}
+	db, err := sql.Open("sqlite", path+"?_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)&_pragma=journal_mode(WAL)&_pragma=synchronous(FULL)")
 	if err != nil {
 		return nil, errors.New("cannot open the local database")
 	}
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
 	var mode string
-	if err = db.QueryRowContext(ctx, "PRAGMA journal_mode=WAL").Scan(&mode); err != nil || mode != "wal" {
+	if err = db.QueryRowContext(ctx, "PRAGMA journal_mode").Scan(&mode); err != nil || mode != "wal" {
 		db.Close()
 		return nil, errors.New("cannot enable WAL journalling")
 	}
-	for _, pragma := range []string{"PRAGMA busy_timeout=5000", "PRAGMA synchronous=FULL", "PRAGMA foreign_keys=ON"} {
-		if _, err = db.ExecContext(ctx, pragma); err != nil {
+	var setting int
+	for _, check := range []struct {
+		pragma string
+		want   int
+	}{{"PRAGMA foreign_keys", 1}, {"PRAGMA synchronous", 2}, {"PRAGMA busy_timeout", 5000}} {
+		if err = db.QueryRowContext(ctx, check.pragma).Scan(&setting); err != nil || setting != check.want {
 			db.Close()
 			return nil, errors.New("cannot configure the local database")
 		}
@@ -192,10 +269,25 @@ func (s *localServer) initVault(ctx context.Context) error {
 }
 
 // localIdentity pins one UUID to this machine across restarts and database
-// rebuilds, persisted as a private file next to the database.
+// rebuilds, persisted as a private, singly linked file owned by the running
+// user next to the database. An existing file is read through O_NOFOLLOW and
+// re-verified on the open descriptor, so a planted link can neither redirect
+// the read outside the state directory nor alias another file.
 func localIdentity(state string) (uuid.UUID, error) {
 	path := filepath.Join(state, "node-id")
-	if raw, err := os.ReadFile(path); err == nil {
+	if err := verifyLocalFile(path); err != nil {
+		return uuid.Nil, err
+	}
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err == nil {
+		info, statErr := f.Stat()
+		raw, readErr := io.ReadAll(io.LimitReader(f, 1024))
+		if e := f.Close(); readErr == nil {
+			readErr = e
+		}
+		if statErr != nil || readErr != nil || !localFileOwned(info) {
+			return uuid.Nil, errors.New("cannot read the local node identity")
+		}
 		id, err := uuid.Parse(strings.TrimSpace(string(raw)))
 		if err != nil {
 			return uuid.Nil, errors.New("the state node-id file is not a valid UUID")
@@ -208,11 +300,14 @@ func localIdentity(state string) (uuid.UUID, error) {
 	if err != nil {
 		return uuid.Nil, err
 	}
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	f, err = os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0600)
 	if err != nil {
 		return uuid.Nil, errors.New("cannot create the local node identity")
 	}
 	_, err = f.WriteString(id.String() + "\n")
+	if e := f.Chmod(0600); err == nil {
+		err = e
+	}
 	if e := f.Sync(); err == nil {
 		err = e
 	}
@@ -228,9 +323,11 @@ func localIdentity(state string) (uuid.UUID, error) {
 // NewLocalServer opens the single-machine storage, verifies the configuration
 // key against the stored vault challenge, initializes the local schema owned
 // by initTraffic and initControl, and compiles the default classification
-// rules against optional local rule library files. Authentication material is
-// derived before any of that, so a missing or failed setup never leaves the
-// panel serving requests without authentication.
+// rules against optional local rule library files. The state directory is
+// verified first — absolute, private, self-owned, no links on any state file —
+// so a non-conforming setup refuses to start instead of writing through it.
+// Authentication material is derived before any of that, so a missing or
+// failed setup never leaves the panel serving requests without authentication.
 func NewLocalServer(ctx context.Context, opts LocalServerOptions) (*localServer, error) {
 	if opts.State == "" || opts.Files == nil {
 		return nil, errors.New("the standalone panel requires a state directory and console assets")
@@ -244,6 +341,9 @@ func NewLocalServer(ctx context.Context, opts LocalServerOptions) (*localServer,
 	}
 	if len(opts.NodeToken) != 46 || !strings.HasPrefix(opts.NodeToken, "nx_") || len(opts.ControlToken) != 46 || !strings.HasPrefix(opts.ControlToken, "nc_") {
 		return nil, errors.New("node and control tokens must follow the central format")
+	}
+	if err := verifyLocalState(opts.State); err != nil {
+		return nil, err
 	}
 	db, err := openLocalDB(ctx, opts.State)
 	if err != nil {

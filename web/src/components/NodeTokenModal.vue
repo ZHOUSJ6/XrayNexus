@@ -121,11 +121,28 @@ function writeStore(key: string, value: string) {
   }
 }
 
-function shellSafe(v: string): boolean {
-  return v.length > 0 && !/['\s]/.test(v)
+/* 与 scripts/install.sh 的校验保持一致：https 任意主机（含 [::1]），明文 http
+   仅限数字回环地址；字符集保证单引号包裹与 node.env 写出均安全。 */
+const CENTRAL_HTTPS_HOST = /^([A-Za-z0-9._~-]+|\[::1\])(:[0-9]{1,5})?$/
+const CENTRAL_LOOPBACK_HTTP = /^http:\/\/(127\.0\.0\.1|\[::1\])(:[0-9]{1,5})?$/
+
+function centralOk(raw: string): boolean {
+  if (!raw.length || /['\\\s]/.test(raw)) return false
+  try {
+    const url = new URL(raw)
+    if (!url.hostname || url.port === '0') return false
+  } catch {
+    return false
+  }
+  if (raw.startsWith('https://')) {
+    const hostPort = raw.slice('https://'.length).replace(/\/+$/, '')
+    return CENTRAL_HTTPS_HOST.test(hostPort)
+  }
+  if (raw.startsWith('http://')) return CENTRAL_LOOPBACK_HTTP.test(raw.replace(/\/+$/, ''))
+  return false
 }
 
-const centralValid = computed(() => shellSafe(central.value) && /^https?:\/\//.test(central.value))
+const centralValid = computed(() => centralOk(central.value))
 const repoValid = computed(() => /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/.test(installRepo.value))
 const refValid = computed(
   () =>
@@ -136,13 +153,23 @@ const refValid = computed(
     /^[A-Za-z0-9._/-]+$/.test(installRef.value),
 )
 
+const keySafe = (t: string) => /^ne_[A-Za-z0-9_-]{43}$/.test(t)
+
+/* 密钥通过 stdin 进入 sudo 之后的脚本，绝不作为 sudo 的命令行参数或环境变量
+   出现；printf 是 shell 内建命令，密钥不会出现在子进程列表里。 */
 const installCommand = computed(() => {
   const c = created.value
   if (!c) return ''
+  if (!centralValid.value || !repoValid.value || !refValid.value || !keySafe(c.token)) return ''
   const centralClean = central.value.replace(/\/+$/, '')
-  const envs = [`NEXUS_CENTRAL='${centralClean}'`, `NEXUS_ENROLL_KEY='${c.token}'`]
-  if (installRepo.value !== DEFAULT_REPO) envs.push(`NEXUS_REPO='${installRepo.value}'`)
-  return `curl -fsSL https://raw.githubusercontent.com/${installRepo.value}/${installRef.value}/scripts/install.sh | sudo ${envs.join(' ')} sh`
+  const scriptUrl = `https://raw.githubusercontent.com/${installRepo.value}/${installRef.value}/scripts/install.sh`
+  return [
+    '(set -eu',
+    'install_sh="$(mktemp)"',
+    `trap 'rm -f "$install_sh"' EXIT`,
+    `curl -q -fsSL --proto '=https' --tlsv1.2 --connect-timeout 10 --max-time 60 '${scriptUrl}' -o "$install_sh"`,
+    `printf '%s\\n' '${c.token}' | sudo sh "$install_sh" --central '${centralClean}' --repo '${installRepo.value}' --key-stdin)`,
+  ].join('\n')
 })
 
 let pollTimer: ReturnType<typeof setInterval> | null = null
@@ -198,7 +225,7 @@ function detectDiscovered(list: EnrollmentList) {
 
 async function createEnrollment() {
   if (!centralValid.value || !repoValid.value || !refValid.value) {
-    enrollError.value = '服务地址、仓库或分支不能为空，且不能包含空格或单引号'
+    enrollError.value = '服务地址必须是 https:// 或数字回环 http://127.0.0.1[:端口] / http://[::1][:端口]，仓库为 owner/repo，分支/标签不得包含空格或引号'
     return
   }
   enrollBusy.value = true
@@ -232,6 +259,7 @@ function regenerate() {
 }
 
 async function copyInstallCommand() {
+  if (!installCommand.value) return
   try {
     await navigator.clipboard.writeText(installCommand.value)
     cmdCopied.value = true
@@ -299,7 +327,7 @@ onBeforeUnmount(stopWatching)
   <ModalDrawer :title="titleMap[action]" :subtitle="node?.name" @close="emit('close')">
     <!-- 令牌结果：rotate / revoke / create-手动模式，保持原实现 -->
     <template v-if="token && (action !== 'create' || createMode === 'manual')">
-      <div class="banner warn">此令牌仅展示一次，请妥善保存到节点的私密凭据文件。</div>
+      <div class="banner warn">此令牌仅展示一次，请妥善保存到节点的私密凭据文件；复制后请及时清空剪贴板。</div>
       <div class="token-box mono">{{ token }}</div>
       <div v-if="heartbeat" class="banner ok">{{ heartbeat }}</div>
       <div v-if="error" class="banner danger">{{ error }}</div>
@@ -346,6 +374,9 @@ onBeforeUnmount(stopWatching)
             <span>等待节点执行脚本接入，完成后管理端将自动发现并上线…</span>
           </div>
           <div class="cmd-box mono">{{ installCommand }}</div>
+          <div class="banner warn" style="margin-top: 8px">
+            命令含接入密钥，可能留在剪贴板和终端历史中。请使用短期单次密钥，确认脚本来源后执行。不要转发命令，怀疑泄漏时立即撤销密钥并检查已接入节点。
+          </div>
           <div class="cmd-actions">
             <button class="btn-primary" @click="copyInstallCommand">
               <Check v-if="cmdCopied" :size="14" /><Copy v-else :size="14" />
@@ -400,7 +431,7 @@ onBeforeUnmount(stopWatching)
               <span class="field-label">中央服务地址</span>
               <input v-model.trim="central" class="input" placeholder="https://central.example.com" />
               <span v-if="central && !centralValid" class="field-hint" style="color: var(--danger)">
-                地址不能为空，且不能包含空格或单引号
+                必须是 https:// 地址，或 http://127.0.0.1[:端口] / http://[::1][:端口] 回环地址，且不含空格或引号
               </span>
             </label>
           </div>

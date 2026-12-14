@@ -37,11 +37,14 @@ jobs:
       - name: Build web assets
         run: |
           npm --prefix web ci
+          npm --prefix web audit --audit-level=high
           npm --prefix web run build
+          python3 scripts/check-assets.py
       - name: Verify dependencies and unit tests
         run: |
           go mod verify
           go vet ./...
+          go vet -tags standalone ./internal/central
           go test -race -count=1 ./...
           go test -race -count=1 -tags standalone ./internal/central
       - name: Build on the native runner
@@ -53,6 +56,14 @@ jobs:
           scripts/build-standalone.sh "$PWD/bin/xray-nexus-linux-$GOARCH"
           CGO_ENABLED=0 go build -trimpath -o "bin/nexus-update-linux-$GOARCH" ./cmd/update
           sha256sum bin/*
+      - name: Scan application and the separate embedded core
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
+          govulncheck ./...
+          govulncheck -tags standalone ./internal/central
+          govulncheck -mode=binary "bin/xray-linux-$GOARCH"
+          govulncheck -mode=binary "bin/nexus-node-linux-$GOARCH"
+          govulncheck -mode=binary "bin/xray-nexus-linux-$GOARCH"
       - name: Test accounting, recovery and operator workflows
         run: |
           scripts/test-splice.sh

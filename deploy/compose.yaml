@@ -1,7 +1,7 @@
 name: xray-nexus
 services:
   postgres:
-    image: postgres:18-alpine
+    image: ${NEXUS_POSTGRES_IMAGE:-postgres:18-alpine@sha256:160c9d77c84f677c94b26bd4756374f9e5a482a2d225b727776e4d8ad864bf58}
     restart: unless-stopped
     environment:
       POSTGRES_USER: postgres
@@ -20,7 +20,7 @@ services:
       retries: 12
       start_period: 10s
   server:
-    image: ${NEXUS_IMAGE:-zhousj6/xray-nexus:0.2.0-preview.1}
+    image: ${NEXUS_IMAGE:-zhousj6/xray-nexus:0.2.0-preview.2}
     restart: unless-stopped
     depends_on:
       postgres:
@@ -48,12 +48,17 @@ services:
     read_only: true
     security_opt: ["no-new-privileges:true"]
     cap_drop: [ALL]
+    pids_limit: 128
     stop_grace_period: 20s
 volumes:
   postgres-data:
 configs:
   init-role:
     content: |
+      \set ON_ERROR_STOP on
       \getenv dbpass NEXUS_DB_PASSWORD
+      BEGIN;
       CREATE ROLE nexus LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD :'dbpass';
+      REVOKE CONNECT ON DATABASE nexus FROM PUBLIC;
       GRANT CONNECT, CREATE ON DATABASE nexus TO nexus;
+      COMMIT;

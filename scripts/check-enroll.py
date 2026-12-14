@@ -38,7 +38,7 @@ def api(method, path, payload=None, token=None, status=200):
         conn.request(method, path, body, headers)
         res = conn.getresponse()
         raw = res.read()
-        assert res.status == status, (method, path, res.status, status, raw)
+        assert res.status == status, (method, path, res.status, status)
         if path == "/api/v1/login":
             return res.getheader("Set-Cookie").split(";")[0]
         return json.loads(raw) if raw else None
@@ -57,6 +57,11 @@ def start_mock_release_server(binary_bytes):
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
+            if self.path == "/redirect":
+                self.send_response(302)
+                self.send_header("Location", "/nexus-node-linux-amd64")
+                self.end_headers()
+                return
             data = files.get(self.path)
             if data is None:
                 self.send_response(404)
@@ -98,7 +103,7 @@ created = api(
     {"action": "create", "label": "东京一键节点", "role": "entry", "ttl_minutes": 30, "max_uses": 1},
 )
 key = created["token"]
-assert re.fullmatch(r"ne_[0-9A-Za-z_-]{43}", key), key
+assert re.fullmatch(r"ne_[0-9A-Za-z_-]{43}", key)
 assert created["repo"] and created["ref"]
 
 fixture_bin = b"#!/bin/sh\necho fixture-nexus-node\n"
@@ -120,6 +125,26 @@ try:
             "NEXUS_CHECKSUMS_URL": mock_url + "/SHA256SUMS",
         }
 
+        # A custom download must not silently skip the integrity check.
+        missing = run_piped_install({**base_env, "NEXUS_CHECKSUMS_URL": ""})
+        assert missing.returncode != 0 and not (dest / "opt").exists()
+        assert key.encode() not in (missing.stdout + missing.stderr)
+        for bad_options in (
+            {"NEXUS_QUEUE_MIB": "1"},
+            {"NEXUS_QUEUE_MIB": "4097"},
+            {"NEXUS_BINARY_URL": mock_url + "/redirect"},
+        ):
+            refused = run_piped_install({**base_env, **bad_options})
+            assert refused.returncode != 0 and not (dest / "opt").exists()
+            assert key.encode() not in refused.stdout + refused.stderr
+        # Do not follow a pre-existing installation-directory symlink.
+        untouched = dest / "other-directory"
+        untouched.mkdir(mode=0o700)
+        link = dest / "etc/xray-nexus"
+        link.symlink_to(untouched, target_is_directory=True)
+        refused = run_piped_install(base_env)
+        assert refused.returncode != 0 and not list(untouched.iterdir())
+        link.unlink()
         # 2. Tampered SHA256SUMS must fail BEFORE consuming the enrollment key
         bad = run_piped_install({**base_env, "NEXUS_CHECKSUMS_URL": mock_url + "/SHA256SUMS.bad"})
         assert bad.returncode != 0
@@ -257,7 +282,7 @@ try:
             outcomes = list(pool.map(try_enroll, range(5)))
         ok_rows = [body for code, body in outcomes if code == 200]
         fail_codes = [code for code, _ in outcomes if code != 200]
-        assert len(ok_rows) == 2 and all(c == 401 for c in fail_codes), outcomes
+        assert len(ok_rows) == 2 and all(c == 401 for c in fail_codes), fail_codes
         names = {r["name"] for r in ok_rows}
         assert len(names) == 2 and "debian" in names, names
         assert all(r["role"] == "relay" for r in ok_rows)
@@ -270,6 +295,32 @@ try:
         )
         api("POST", "/api/v1/enrollments", {"action": "revoke", "id": rev["id"]}, status=204)
         api("POST", "/api/v2/enroll", {"hostname": "revoked-box"}, token=rev["token"], status=401)
+
+        # Exercise the same key channels as the console and unattended installs.
+        with tempfile.TemporaryDirectory() as protected:
+            env = {**base_env, "PATH": os.environ["PATH"]}
+            del env["NEXUS_ENROLL_KEY"]
+            for source in ("stdin", "file"):
+                token = api("POST", "/api/v1/enrollments", {
+                    "action":"create","label":"private-"+source, "role":"unknown",
+                    "ttl_minutes":30,"max_uses":1})["token"]
+                target = Path(protected)/source
+                target.mkdir(mode=0o700)
+                env["DESTDIR"]=str(target)
+                args=["/bin/sh",str(root/"scripts/install.sh")]
+                incoming=None
+                if source=="stdin":
+                    args.append("--key-stdin")
+                    incoming=(token+"\n").encode()
+                else:
+                    path=Path(protected)/"credential"
+                    path.write_text(token+"\n")
+                    path.chmod(0o600)
+                    args.extend(["--key-file",str(path)])
+                run=subprocess.run(args,env=env,input=incoming,capture_output=True,timeout=25)
+                assert token.encode() not in run.stdout+run.stderr
+                assert run.returncode==0, ("private enrollment",source,run.returncode)
+                assert (target/"opt/xray-nexus/nexus-node").read_bytes()==fixture_bin
 finally:
     srv.shutdown()
 

@@ -265,6 +265,13 @@ func cleanNodeName(s string, maxRunes int) string {
 	return b.String()
 }
 
+// enrollLimitPrefix keeps enrollment attempts in their own rate bucket. The
+// buckets share s.limits with the login counters, keyed per source IP, so the
+// boundary stays the same; the prefix only prevents a successful — and
+// unauthenticated — enrollment from resetting the login failure count for the
+// same address.
+const enrollLimitPrefix = "enroll:"
+
 // enroll is the unauthenticated machine endpoint behind the one-click install
 // script. Every rejection stays nondescript: it must not reveal what the
 // service is, that a credential was close to valid, or that a key expired
@@ -275,7 +282,7 @@ func (s *Server) enroll(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		ip = r.RemoteAddr
 	}
-	if !s.allow(ip) {
+	if !s.allow(enrollLimitPrefix + ip) {
 		fail(w, 429, "请求过多，请稍后重试")
 		return
 	}
@@ -300,11 +307,19 @@ func (s *Server) enroll(w http.ResponseWriter, r *http.Request) {
 		var enrollmentID uuid.UUID
 		var label string
 		var maxUses, used int
-		var expired bool
-		if err := tx.QueryRow(ctx, `SELECT id,label,role,max_uses,used,expires_at <= now() FROM control.enrollments WHERE token_sha=$1 FOR UPDATE`, sum[:]).Scan(&enrollmentID, &label, &role, &maxUses, &used, &expired); err != nil {
+		// Lock the key first: a concurrent enrollment that consumes the last
+		// use has committed or rolled back once this statement returns.
+		if err := tx.QueryRow(ctx, `SELECT id,label,role,max_uses,used FROM control.enrollments WHERE token_sha=$1 FOR UPDATE`, sum[:]).Scan(&enrollmentID, &label, &role, &maxUses, &used); err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return errToken
 			}
+			return err
+		}
+		// Expiry is judged with clock_timestamp() — the statement's own time,
+		// not the transaction start this transaction may have waited behind
+		// for the lock — so a key that expired while waiting is rejected.
+		var expired bool
+		if err := tx.QueryRow(ctx, `SELECT expires_at <= clock_timestamp() FROM control.enrollments WHERE id=$1`, enrollmentID).Scan(&expired); err != nil {
 			return err
 		}
 		if expired || used >= maxUses {
@@ -391,7 +406,7 @@ func (s *Server) enroll(w http.ResponseWriter, r *http.Request) {
 		fail(w, 503, "暂时无法处理，请稍后重试")
 	default:
 		s.mu.Lock()
-		delete(s.limits, ip)
+		delete(s.limits, enrollLimitPrefix+ip)
 		s.mu.Unlock()
 		reply(w, 200, struct {
 			NodeID          uuid.UUID `json:"node_id"`

@@ -3,13 +3,19 @@ package central
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
-	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5/pgxpool"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"regexp"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgxpool"
+
 	"xraynexus/internal/meter"
 )
 
@@ -87,4 +93,91 @@ func TestDisposableLedger(t *testing.T) {
 	if _, err = s.storeBatch(ctx, digest, b); !errors.Is(err, errConflict) {
 		t.Fatal("unexpected replay acceptance", err)
 	}
+	t.Run("enrollment expiry while locked", func(t *testing.T) {
+		server := &Server{db: db, limits: make(map[string]attempts)}
+		key := "ne_" + randomKey()
+		hash := sha256.Sum256([]byte(key))
+		grant := uuid.New()
+		if _, err := db.Exec(ctx, "INSERT INTO control.enrollments(id,expires_at,token_sha) VALUES ($1,clock_timestamp()+interval '700 milliseconds',$2)", grant, hash[:]); err != nil {
+			t.Fatal(err)
+		}
+		tx, err := db.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback(ctx)
+		if _, err = tx.Exec(ctx, "SELECT id FROM control.enrollments WHERE id=$1 FOR UPDATE", grant); err != nil {
+			t.Fatal(err)
+		}
+		response := make(chan int, 1)
+		go func() {
+			req := httptest.NewRequest("POST", "http://localhost/api/v2/enroll", strings.NewReader("{}")).WithContext(ctx)
+			req.Header.Set("Authorization", "Bearer "+key)
+			rec := httptest.NewRecorder()
+			server.enroll(rec, req)
+			response <- rec.Code
+		}()
+		var waiting bool
+		for range 50 {
+			if err := db.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND query LIKE '%control.enrollments%' AND xact_start < (SELECT expires_at FROM control.enrollments WHERE id=$1))", grant).Scan(&waiting); err != nil {
+				t.Fatal(err)
+			}
+			if waiting {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if !waiting {
+			t.Fatal("fixture did not reach row lock before expiry")
+		}
+		if _, err := tx.Exec(ctx, "SELECT pg_sleep(0.75)"); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.Commit(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if got := <-response; got != http.StatusUnauthorized {
+			t.Fatalf("expired grant returned %d", got)
+		}
+		var used int
+		if err := db.QueryRow(ctx, "SELECT used FROM control.enrollments WHERE id=$1", grant).Scan(&used); err != nil || used != 0 {
+			t.Fatal("expired grant consumed")
+		}
+	})
+	t.Run("auth atomicity", func(t *testing.T) {
+		vault, err := openCipher(strings.Repeat("ab", 32))
+		if err != nil {
+			t.Fatal(err)
+		}
+		const password = "fixture-password"
+		secret := []byte("01234567890123456789")
+		sealed := vault.Seal(nil, nil, secret, otpLabel)
+		if _, err = db.Exec(ctx, "UPDATE control.auth SET otp=$1", sealed); err != nil {
+			t.Fatal(err)
+		}
+		now := time.Now()
+		s := &Server{db: db, vault: vault, salt: secret, password: derive(password, secret),
+			loginSlots: make(chan struct{}, 2), limits: make(map[string]attempts),
+			sessions: map[string]time.Time{"fixture": now.Add(time.Hour)}, recoveryAt: map[string]time.Time{"fixture": now.Add(-time.Second)}}
+		disable := func(code string, want int) {
+			t.Helper()
+			payload, _ := json.Marshal(map[string]string{"action": "disable_totp", "password": password, "code": code})
+			r := httptest.NewRequest("POST", "http://localhost/api/v1/security", strings.NewReader(string(payload))).WithContext(ctx)
+			r.AddCookie(&http.Cookie{Name: "nexus_session", Value: "fixture"})
+			w := httptest.NewRecorder()
+			s.auth(s.security)(w, r)
+			if w.Code != want {
+				t.Fatalf("disable: status %d want %d", w.Code, want)
+			}
+		}
+		disable("", 400)
+		exec("ALTER TABLE control.security_events ADD CONSTRAINT fixture_no_audit CHECK(false) NOT VALID")
+		disable(totp(secret, time.Now().Unix()/30), 503)
+		var enabled bool
+		if err = db.QueryRow(ctx, "SELECT otp IS NOT NULL FROM control.auth").Scan(&enabled); err != nil || !enabled {
+			t.Fatal("failed audit must leave TOTP enabled")
+		}
+		exec("ALTER TABLE control.security_events DROP CONSTRAINT fixture_no_audit")
+		disable(totp(secret, time.Now().Unix()/30), 200)
+	})
 }

@@ -1,10 +1,12 @@
 # Xray Nexus
 
+> **安全提示 · 2026-12-14**　旧版 `v0.2.0-preview.1` 节点包已停用（新安装脚本会在注册前自动拒绝其摘要），请使用 **`0.2.0-preview.2`** 中央端镜像与 **`v0.2.0-preview.2`** 节点包（已升级 Go 1.27.5、修复内嵌核心依赖、固定 PostgreSQL 18.7 摘要并完成全部安全加固）。详见[安全复核报告](docs/security-review.md)。
+
 面向自托管 Linux VPS 的 **Xray-core 节点管理、可视化配置与连接级流量分析平台**。
 
 核心目标是在连接尚未结束时，就能把同一用户从不同来源 IP 访问不同目标域名、服务和出口的真实上下行流量精确拆分清楚，并把配置版本加密托管、节点一键接入、套餐账期预测与运维告警收拢到一套轻量的自托管控制台中。
 
-- **技术栈**：Go 1.27 · Vue 3 + TypeScript + Vite · ECharts · PostgreSQL 18 / SQLite · Xray-core `v26.11.9`
+- **技术栈**：Go 1.27.5+ · Vue 3 + TypeScript + Vite · ECharts · PostgreSQL 18 / SQLite · Xray-core `v26.11.9`
 - **目标平台**：Linux `amd64` / `arm64`
 - **两种部署形态**：中央控制台 + 多节点（Docker Compose + PostgreSQL），或独立单机单文件（内嵌 SQLite + Web + Xray-core，约 23 MiB，零数据库依赖）
 
@@ -13,7 +15,7 @@
 ## 核心特性
 
 ### 连接级流量计量与多维分析
-- **内核级精确观测**：通过 Go overlay 在 [Xray-core v26.11.9](https://github.com/XTLS/Xray-core/releases/tag/v26.11.9) 的分发与 Linux `splice` 路径植入计量观测点（[corepatch/](corepatch/)），支持活跃连接实时增量、关闭终值与本地持久化离线队列（`0600` 同步落盘，断网不丢账、重启不重复入账）。
+- **内核级精确观测**：通过 Go overlay 在 [Xray-core v26.11.9](https://github.com/XTLS/Xray-core/releases/tag/v26.11.9) 的分发与 Linux `splice` 路径植入计量观测点（[corepatch/](corepatch/)），支持活跃连接实时增量、关闭终值与本地持久化离线队列（`0600` 同步落盘，队列容量内补报，按代次和序号去重，未持久化窗口仍有丢失风险）。
 - **实时连接与选择性断连**：查看每个节点的活跃逻辑流、瞬时速率、来源/目标归属地与业务分类，支持针对单条 TCP 连接下发精准断开指令。
 - **多维交叉分析与导出**：支持按节点、来源 IP、用户身份别名、域名、目标 IP、业务分类、服务、入站、出站等 20+ 维度交叉下钻与趋势图点击联动，支持 CSV 及脱敏 CSV 导出与分层保留压缩（分钟 / 小时 / 日）。
 - **多节点流量归属口径**：按节点角色（纯入口 `entry` / 纯中转 `relay` / 未设定 `unknown`）按时间生效拆分全网流量，不回溯改写历史账目，避免入口与中转重复计费。
@@ -61,7 +63,7 @@
 
 ### 方式一：部署中央控制台（Docker Compose）
 
-需要 Docker 与 Docker Compose 2.23.1+。镜像已发布至 Docker Hub（[`zhousj6/xray-nexus:0.2.0-preview.1`](https://hub.docker.com/r/zhousj6/xray-nexus/tags)，支持 `linux/amd64` 与 `linux/arm64`），直接拉取即可完成首次初始化：
+需要 Docker 与 Docker Compose 2.23.1+。镜像已发布至 Docker Hub（[`zhousj6/xray-nexus:0.2.0-preview.2`](https://hub.docker.com/r/zhousj6/xray-nexus/tags)，支持 `linux/amd64` 与 `linux/arm64`），直接拉取即可完成首次初始化：
 
 ```sh
 (
@@ -69,7 +71,7 @@
   umask 077
   mkdir xray-nexus
   cd xray-nexus
-  image=zhousj6/xray-nexus:0.2.0-preview.1
+  image=zhousj6/xray-nexus:0.2.0-preview.2
   docker pull "$image"
   docker run --rm --network none "$image" compose > compose.yaml
   docker run --rm --network none "$image" init-env > .env
@@ -82,16 +84,28 @@
 ### 方式二：一键接入 Linux 节点（自动发现上线）
 
 1. 在管理控制台点击 **添加节点 → 一键脚本接入**，按需填写名称备注、初始角色与有效期，点击 **生成接入密钥与一键命令**。
-2. 点击 **一键复制安装命令**，在目标 Linux（`amd64` / `arm64`，systemd）服务器上执行：
+2. 点击 **一键复制安装命令**，在目标 Linux（`amd64` / `arm64`，systemd）服务器上执行（密钥通过 `printf` 标准输入传递，不进入 `sudo` 进程参数）：
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/ZHOUSJ6/XrayNexus/main/scripts/install.sh \
-  | sudo NEXUS_CENTRAL='https://your-panel.example.com' NEXUS_ENROLL_KEY='ne_...' sh
+(set -eu
+install_sh="$(mktemp)"
+trap 'rm -f "$install_sh"' EXIT
+curl -q -fsSL --proto '=https' --tlsv1.2 --connect-timeout 10 --max-time 60 \
+  'https://raw.githubusercontent.com/ZHOUSJ6/XrayNexus/main/scripts/install.sh' -o "$install_sh"
+printf '%s\n' '<ne_...>' | sudo sh "$install_sh" --central 'https://your-panel.example.com' --repo 'ZHOUSJ6/XrayNexus' --key-stdin)
 ```
 
-3. 安装脚本自动校验节点二进制的 `SHA256SUMS`、完成注册、写入 `0600` 凭据并启动 `xray-nexus.service`。控制台弹窗会在数秒内自动发现新节点并显示 **在线**，随后即可在 **配置 → Xray 配置** 中可视化编排并下发配置。
+3. 自动化或离线场景推荐将短期密钥放入权限为 `0600` 的文件，并配合独立核对的 SHA-256 摘要执行：
 
-离线或自定义镜像源可使用 `--binary /path/to/nexus-node`、`--binary-url`、`--version` 等选项（运行 `scripts/install.sh --help` 查看全部参数）。
+```sh
+sudo sh ./install.sh --central https://your-panel.example.com \
+  --key-file ./enrollment.key --binary ./nexus-node-linux-amd64 \
+  --sha256 '<已核对的 64 位小写十六进制摘要>'
+```
+
+4. 安装脚本自动校验 `SHA256SUMS`（并拒绝已停用的旧包摘要）、完成注册、写入 `0600` 凭据并启动 `xray-nexus.service`。控制台弹窗会在数秒内自动发现新节点并显示 **在线**，随后即可在 **配置 → Xray 配置** 中可视化编排并下发配置。
+
+如使用 `--binary-url` 指定远程镜像，必须同时提供 `--sha256` 或 `--checksums-url`。复制的安装命令仍含限时密钥，应防止剪贴板和终端历史泄漏。
 
 ### 方式三：独立单机单文件（零 PostgreSQL / 零 Docker）
 
@@ -130,7 +144,7 @@ sudo systemctl enable --now xray-nexus.service
 
 ## 本地构建与验证
 
-依赖工具：Go 1.27、Node 24、Python 3.10+、Docker Compose。
+依赖工具：Go 1.27.5+、Node 24、Python 3.10+、Docker Compose。
 
 ```sh
 # 单元测试（含竞态检测与单机 SQLite 模式）

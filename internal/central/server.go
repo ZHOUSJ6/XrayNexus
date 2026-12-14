@@ -27,6 +27,11 @@ import (
 
 const sessionTTL = 12 * time.Hour
 
+// A session created by a recovery-code login may disable TOTP with the admin
+// password alone for this long, once. This keeps the panel reachable when the
+// authenticator is lost.
+const recoveryDisableWindow = 5 * time.Minute
+
 type attempts struct {
 	until time.Time
 	count int
@@ -40,8 +45,10 @@ type Server struct {
 	secure         bool
 	salt, password []byte
 	loginSlots     chan struct{}
+	authState      sync.Mutex // Login and security changes acquire this before mu.
 	mu             sync.Mutex
 	sessions       map[string]time.Time
+	recoveryAt     map[string]time.Time
 	limits         map[string]attempts
 }
 
@@ -57,7 +64,7 @@ func derive(secret string, salt []byte) []byte {
 
 func Handler(db *pgxpool.Pool, files fs.FS, version, adminPassword string, secure bool, vault cipher.AEAD, panel PanelAccess, rules *Rules, certificates *TLSManager) http.Handler {
 	salt := []byte(randomKey())
-	s := &Server{db: db, certificates: certificates, rules: rules, vault: vault, version: version, secure: secure, salt: salt, password: derive(adminPassword, salt), loginSlots: make(chan struct{}, 2), sessions: make(map[string]time.Time), limits: make(map[string]attempts)}
+	s := &Server{db: db, certificates: certificates, rules: rules, vault: vault, version: version, secure: secure, salt: salt, password: derive(adminPassword, salt), loginSlots: make(chan struct{}, 2), sessions: make(map[string]time.Time), recoveryAt: make(map[string]time.Time), limits: make(map[string]attempts)}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.health)
 	mux.HandleFunc("POST /api/v1/login", s.login)
@@ -226,7 +233,10 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		fail(w, 401, "密码不正确")
 		return
 	}
-	if err := s.verifyOTP(r.Context(), strings.TrimSpace(input.Code)); err != nil {
+	s.authState.Lock()
+	defer s.authState.Unlock()
+	recovery, err := s.verifyOTP(r.Context(), strings.TrimSpace(input.Code))
+	if err != nil {
 		if errors.Is(err, errOTP) {
 			fail(w, 401, "验证码无效")
 		} else {
@@ -243,8 +253,14 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 			delete(s.sessions, k)
 		}
 	}
+	for k, until := range s.recoveryAt {
+		if !now.Before(until) {
+			delete(s.recoveryAt, k)
+		}
+	}
 	if old, e := r.Cookie("nexus_session"); e == nil {
 		delete(s.sessions, old.Value)
+		delete(s.recoveryAt, old.Value)
 	}
 	if len(s.sessions) >= 128 {
 		s.mu.Unlock()
@@ -252,6 +268,9 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.sessions[token] = now.Add(sessionTTL)
+	if recovery {
+		s.recoveryAt[token] = now.Add(recoveryDisableWindow)
+	}
 	s.mu.Unlock()
 	s.cookie(w, token, int(sessionTTL.Seconds()))
 	reply(w, 200, map[string]bool{"ok": true})
@@ -265,6 +284,18 @@ func (s *Server) hasSession(r *http.Request) bool {
 	until := s.sessions[c.Value]
 	s.mu.Unlock()
 	return time.Now().Before(until)
+}
+
+// recoveryGrant reports whether this exact session logged in with a recovery
+// code recently enough to disable TOTP with the password alone.
+func (s *Server) recoveryGrant(token string) bool {
+	if token == "" {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	until, ok := s.recoveryAt[token]
+	return ok && time.Now().Before(until)
 }
 func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -283,6 +314,7 @@ func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
 	c, _ := r.Cookie("nexus_session")
 	s.mu.Lock()
 	delete(s.sessions, c.Value)
+	delete(s.recoveryAt, c.Value)
 	s.mu.Unlock()
 	s.cookie(w, "", -1)
 	w.WriteHeader(204)

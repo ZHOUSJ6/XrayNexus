@@ -2,6 +2,11 @@
 # release assets that scripts/install.sh bootstraps nodes from:
 #   dist/nexus-node-linux-<arch> and dist/SHA256SUMS (relative paths inside dist/).
 # Tag-triggered runs publish the pushed tag; manual runs take an existing tag.
+# Defensive rules: least-privilege permissions (contents write only in the
+# release job), strict version-tag validation, builds pin the exact commit the
+# tag points at, and publishing re-verifies the live tag before attaching
+# assets. Existing releases are never overwritten, tags are never created
+# implicitly (--verify-tag + --target fail closed), and --clobber is not used.
 name: Nexus node release
 
 on:
@@ -15,14 +20,52 @@ on:
         required: false
         type: string
 
-permissions:
-  contents: write
+permissions: {}
+
+concurrency:
+  group: release-${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
+  cancel-in-progress: false
 
 jobs:
+  resolve:
+    name: Validate tag and resolve commit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      commit: ${{ steps.tag.outputs.commit }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Validate version tag and resolve its commit
+        id: tag
+        env:
+          RAW_TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
+        run: |
+          tag=${RAW_TAG:-}
+          if ! [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Expected a version tag vMAJOR.MINOR.PATCH with an optional suffix" >&2
+            exit 1
+          fi
+          commit=$(git rev-parse "refs/tags/$tag^{commit}") || {
+            echo "Tag $tag does not exist in this repository" >&2
+            exit 1
+          }
+          echo "Publishing tag $tag at commit $commit"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+
   build:
     name: Build linux ${{ matrix.arch }}
+    needs: resolve
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 55
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -38,6 +81,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          ref: ${{ needs.resolve.outputs.commit }}
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
@@ -49,7 +93,9 @@ jobs:
         run: |
           scripts/build-core.sh
           scripts/build-node.sh "$PWD/dist/nexus-node-linux-$GOARCH"
-          ls -l dist
+          go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
+          govulncheck -mode=binary "bin/xray-linux-$GOARCH"
+          govulncheck -mode=binary "dist/nexus-node-linux-$GOARCH"
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
@@ -60,13 +106,19 @@ jobs:
 
   release:
     name: Publish GitHub release
-    needs: build
+    needs: [resolve, build]
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
     env:
-      GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
-      TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
+      TAG: ${{ needs.resolve.outputs.tag }}
+      EXPECTED: ${{ needs.resolve.outputs.commit }}
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Download build artifacts
         uses: actions/download-artifact@v4
         with:
@@ -78,14 +130,19 @@ jobs:
           sha256sum nexus-node-linux-* > SHA256SUMS
           cat SHA256SUMS
       - name: Publish release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          if [ -z "$TAG" ]; then
-            echo "No tag resolved: push a v* tag or pass the tag input" >&2
+          # Read the live tag without embedding credentials in process arguments.
+          git -c credential.helper='!gh auth git-credential' fetch --quiet --no-tags origin "refs/tags/$TAG"
+          actual=$(git rev-parse "FETCH_HEAD^{commit}")
+          if [ "$actual" != "$EXPECTED" ]; then
+            echo "Tag ${TAG} moved: built ${EXPECTED}, remote now ${actual}; refusing to publish" >&2
             exit 1
           fi
           if gh release view "$TAG" >/dev/null 2>&1; then
-            echo "Release $TAG already exists; uploading assets with --clobber"
-          else
-            gh release create "$TAG" --generate-notes
+            echo "Release ${TAG} already exists; refusing to overwrite" >&2
+            exit 1
           fi
-          gh release upload "$TAG" --clobber dist/nexus-node-linux-* dist/SHA256SUMS
+          gh release create "$TAG" --verify-tag --target "$EXPECTED" --generate-notes \
+            dist/nexus-node-linux-* dist/SHA256SUMS

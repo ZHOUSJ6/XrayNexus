@@ -7,7 +7,7 @@ umask 077
 work=$(mktemp -d)
 project=nexus-test-$(openssl rand -hex 8)
 cd "$work"
-unset NEXUS_TLS_MODE NEXUS_TLS_DOMAIN NEXUS_ACME_EMAIL NEXUS_ACME_ACCEPT_TOS NEXUS_ADMIN_ALLOW NEXUS_ADMIN_DENY NEXUS_CONFIG_KEY POSTGRES_PASSWORD NEXUS_DB_PASSWORD NEXUS_ADMIN_PASSWORD NEXUS_SECURE_COOKIE
+unset NEXUS_TLS_MODE NEXUS_TLS_DOMAIN NEXUS_ACME_EMAIL NEXUS_ACME_ACCEPT_TOS NEXUS_ADMIN_ALLOW NEXUS_ADMIN_DENY NEXUS_CONFIG_KEY POSTGRES_PASSWORD NEXUS_DB_PASSWORD NEXUS_ADMIN_PASSWORD NEXUS_SECURE_COOKIE NEXUS_POSTGRES_IMAGE
 export NEXUS_IMAGE="$image" NEXUS_PORT=0
 stack() {
     docker compose --env-file .env -f compose.yaml -p "$project" "$@"
@@ -28,6 +28,11 @@ if [ -n "${NEXUS_TEST_UPGRADE_FROM:-}" ]; then
     export NEXUS_IMAGE="$NEXUS_TEST_UPGRADE_FROM"
 fi
 stack up --wait --wait-timeout 90
+if grep -q 'REVOKE CONNECT ON DATABASE nexus' compose.yaml; then
+    acl=$(stack exec -T postgres psql -XAtq -v ON_ERROR_STOP=1 -U postgres -d nexus -c "SELECT rolsuper,rolcreatedb,rolcreaterole,has_database_privilege('nexus','nexus','CONNECT'),has_database_privilege('nexus','nexus','CREATE'),has_database_privilege('public','nexus','CONNECT') FROM pg_roles WHERE rolname='nexus'")
+    test "$acl" = 'f|f|f|t|t|f'
+    echo "PASS database grants, non-superuser and private connectivity"
+fi
 python3 "$root/scripts/check-api.py" "$(stack port server 8080)" init
 if [ -n "${NEXUS_TEST_UPGRADE_FROM:-}" ]; then
     stack exec -T postgres psql -XAtq -v ON_ERROR_STOP=1 -U postgres -d nexus -c 'SELECT max(version) FROM control.nexus_migrations' | grep -x 1

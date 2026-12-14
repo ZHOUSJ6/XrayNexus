@@ -1,4 +1,10 @@
-# Xray Nexus 中央端预览版
+# Xray Nexus 中央端部署
+
+当前公开版本是 `0.2.0-preview.1`，发布后的加固变更见[安全复核](security-review.md)。使用本地修复时需从工作区构建镜像，并从该镜像导出 Compose，将 `NEXUS_IMAGE` 设为本地标签。新模板默认固定 PostgreSQL 18.7 的多架构摘要，可通过 `NEXUS_POSTGRES_IMAGE` 显式覆盖。旧卷不会重跑首装授权。更新前应备份并在隔离环境恢复演练，勿覆盖现有 `.env` 和配置密钥。
+
+## 0.1.0-preview.1 历史部署和兼容接口
+
+以下说明保留用于旧版升级检查。新部署请使用 [README](../README.md) 与[节点指南](node.md)。
 
 [Docker Hub 发布页](https://hub.docker.com/r/zhousj6/xray-nexus/tags) · `zhousj6/xray-nexus:0.1.0-preview.1` · Linux AMD64 / ARM64
 

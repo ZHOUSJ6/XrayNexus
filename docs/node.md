@@ -2,11 +2,11 @@
 
 ## 当前范围
 
-以下命令只用于开发验证。公开镜像 `0.1.0-preview.1` 只接收 `/api/v1/reports` 的汇总增量。连接分析需使用当前源码构建的中央端、Agent 和带观测点的 Xray。原版核心没有此接口。既有 VPS 保留原服务，切换前须独立验证配置和回退。
+[安全复核](security-review.md)涵盖 0.2.0-preview.1 发布包和工作区修复。下列实验命令只用于开发验证。历史镜像 `0.1.0-preview.1` 只接收 `/api/v1/reports` 的汇总增量。连接分析需使用当前源码构建的中央端、Agent 和带观测点的 Xray。原版核心没有此接口。既有 VPS 保留原服务，切换前须独立验证配置和回退。
 
 ## 构建与测试
 
-工具为 Go 1.27、Git、Python 3.10+、Docker Compose、Node 24 和 npm。下例使用构建机架构，可显式指定 `GOARCH=amd64` 或 `GOARCH=arm64`。Linux 代理核心固定为 [Xray-core v26.11.9](https://github.com/XTLS/Xray-core/tree/676eaf66f8f05d4d558ee7a74b4736623d3feeb9)。脚本校验干净提交，以 Go overlay 加入观测点，退出时移除临时目录。可设置 `XRAY_SOURCE` 为指定提交的干净检出目录。该构建未发布，对外分发时须附带许可证和对应源码等合规材料。
+工具为 Go 1.27.5 或更高版本、Git、Python 3.10+、Docker Compose、Node 24 和 npm。下例使用构建机架构，可显式指定 `GOARCH=amd64` 或 `GOARCH=arm64`。Linux 代理核心固定为 [Xray-core v26.11.9](https://github.com/XTLS/Xray-core/tree/676eaf66f8f05d4d558ee7a74b4736623d3feeb9)。脚本校验干净提交，以 Go overlay 加入观测点，使用 [xray.mod](../corepatch/xray.mod) 和 [xray.sum](../corepatch/xray.sum) 固定本地依赖补丁版本，退出时移除临时目录。可设置 `XRAY_SOURCE` 为指定提交的干净检出目录。该构建未发布，对外分发时须附带许可证和对应源码等合规材料。
 
 ```sh
 set -eu
@@ -65,14 +65,9 @@ NEXUS_METER_SOCKET="$PWD/state/meter.sock" NEXUS_USER_KEY_FILE="$PWD/user.key" \
 4. 「核心配置」支持导入单文件 JSON/JSONC、按原文或字段编辑、加密保存、读取历史版本和申请应用。保存不会修改运行服务。应用前请妥善保存原有配置、证书、规则文件和服务启动方式，首次测试选用独立端口。当前一律用受控重启，存量连接将中断。托管进程先执行同版核心校验，写入加密恢复记录，再启动并核对常规数字端口的进程归属。失败恢复上一份已确认配置。配置从标准输入传给子进程，默认运行目录为 `/var/lib/xray-nexus/core`，如需本地资产可设置 `NEXUS_WORKDIR`。多文件迁移、复杂端口的完整探测、热更新和外部转发探活未验收。
 5. 控制台撤销节点令牌会同时取消托管准入。无法保证已取走的任务被撤回。离线时仍按本地加密状态维持最后一次确认的运行或停止意图。请保护 `current.enc` 和同目录下的本节点密钥，备份时分别安全保管。远程服务无法替代节点本地系统管理权限。原始核心日志默认不透传，避免泄露配置。
 
-6. **一键脚本安装与自动发现**：将仓库托管到 GitHub 并通过 [release-node.yml](../.github/workflows/release-node.yml) 随 `v*` 标签发布 `nexus-node-linux-amd64`、`nexus-node-linux-arm64` 与 `SHA256SUMS` 后，可在中央端环境变量中配置 `NEXUS_INSTALL_REPO`（默认 `zhousj6/XrayNexus`）与 `NEXUS_INSTALL_REF`（默认 `main`），或在控制台「添加节点 → 一键脚本接入」中直接设置仓库并生成限时接入密钥（`ne_...`，仅存 SHA-256 哈希，支持单次或限次、预设初始角色及撤销）与一键复制命令：
+6. **一键安装与自动发现**。在「添加节点」设置短期密钥及预期角色，优先选单次使用。发布工作流只接受已存在的版本标签。确认仓库、脚本与发布文件来源后再使用远程安装。当前已发布节点包的风险和离线方式见[安全复核](security-review.md)和[安装示例](../README.md)。在反代同步放行 `POST /api/v2/enroll`，不要记录请求头或响应体。
 
-```sh
-curl -fsSL https://raw.githubusercontent.com/<owner>/<repo>/main/scripts/install.sh \
-  | sudo NEXUS_CENTRAL='https://central.example.com' NEXUS_ENROLL_KEY='ne_...' sh
-```
-
-[install.sh](../scripts/install.sh) 在消耗接入密钥前先完成已有安装保护（绝不覆盖已有文件或触碰原 `xray.service`）、架构检测（`amd64`/`arm64`）、从 GitHub Releases（或 `--binary`/`--binary-url`）获取节点二进制及强校验 `SHA256SUMS`；随后通过 `0600` 临时配置文件调用 `POST /api/v2/enroll`（密钥与签发令牌均不出现在命令行参数或输出中），由服务端自动创建节点、同时签发 `reporter.token`（`nx_`）与 `controller.token`（`nc_`），落盘加固 systemd 单元并执行 `systemctl enable --now xray-nexus.service`。节点服务启动并上报首份主机指标后，管理端自动发现新节点并显示在线与可托管状态。使用反代时须同步放行 `POST /api/v2/enroll`。
+[安装脚本](../scripts/install.sh)支持 `--key-stdin` 与 `--key-file`。命令中的密钥仍可能留在终端历史和剪贴板。专用文件应只允许本人读取。仅数字回环允许明文 HTTP。自定义镜像必须提供摘要或摘要清单。与二进制同源的摘要只能检查一致性，不能替代独立来源校验。安装或网络中断后，先在「节点」确认注册结果，再决定是否重新签发。撤销接入密钥不会撤销已经签发的节点凭据。
 
 ## 准入、分类和管理端安全
 
@@ -80,7 +75,7 @@ curl -fsSL https://raw.githubusercontent.com/<owner>/<repo>/main/scripts/install
 - IP 黑白名单只用于可核对来源且非共享的代理连接。白名单只要有一项，就会拒绝其余可辨认的来源。只保存了策略还不能证明代理已执行，页面依据核心采集到的策略摘要标记状态。托管离线时仍保留最近的本地策略。来源策略与管理端 IP 访问控制相互独立。
 - 在「流量分析 → 分类规则」设置完整域名、后缀、正则、IP/CIDR 或 GeoSite 整组。优先级越大越先匹配，同级依次比较完整域名、后缀、GeoSite、正则、IP，再按更长的前后缀和规则 ID 排序。规则只影响新入账的数据，已入账的分类和规则指纹保持不变。未命中保留未知。分类不触发网络解析，也不参与路由。
 - 规则数据可选。将本地文件以只读卷挂到中央服务，并在 server.environment 中设置 `NEXUS_GEOSITE` 为容器内 GeoSite 数据路径、`NEXUS_LOCATIONS` 为归属地 CSV 路径。CSV 首行固定为 `cidr,country,region,isp,asn`，每行一个规范化网段，可放 IPv4 或 IPv6。重叠时选择最长前缀。数据源及授权由部署者提供。保存分类时会重新加载这些文件，校验失败保留运行中的上一版。库文件单个最大 128 MiB。字段为空或未安装规则库时相应维度为未知。
-- 「安全管理」可绑定 [TOTP](https://www.rfc-editor.org/rfc/rfc6238) 验证器，采用 6 位码、30 秒时间步，允许相邻时间步的偏差。启用时保存一次性恢复码。使用恢复码仍需要正确的管理密码。请保护时钟同步、配置密钥和会话。API 凭据与节点令牌分开，`summary` 只读概览和主机，`traffic` 增加实时连接及流量分析，均不能读写配置。通过 `Authorization: Bearer` 传递，仅在 HTTPS 或本地回环使用。
+- 「安全管理」可绑定 [TOTP](https://www.rfc-editor.org/rfc/rfc6238) 验证器，采用 6 位码、30 秒时间步，允许相邻时间步的偏差。启用时保存一次性恢复码。关闭时需管理员密码和未使用的动态码或恢复码。若用恢复码登录，该会话在 5 分钟内可以仅凭密码关闭一次。切换状态会注销其他会话。使用恢复码仍需要正确的管理密码。请保护时钟同步、配置密钥和会话。API 凭据与节点令牌分开，`summary` 只读概览和主机，`traffic` 增加实时连接及流量分析，均不能读写配置。通过 `Authorization: Bearer` 传递，仅在 HTTPS 或本地回环使用。
 - 管理端 `NEXUS_ADMIN_ALLOW` 和 `NEXUS_ADMIN_DENY` 为逗号分隔的地址或网段，拒绝优先。检查 TCP 对端地址，不信任请求中转发头；有反向代理或 Docker NAT 时请先核对实际对端并在入口实施访问控制。节点专用接口自行认证，不走管理端 IP 策略。
 
 ## 订阅与证书

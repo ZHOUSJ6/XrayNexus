@@ -241,6 +241,14 @@ async function beginTotp() {
   }
 }
 
+function closeTotp() {
+  totpModal.value = null
+  secPassword.value = ''
+  totpSecret.value = ''
+  totpCode.value = ''
+  secErr.value = ''
+}
+
 async function confirmTotp() {
   secBusy.value = true
   secErr.value = ''
@@ -255,13 +263,14 @@ async function confirmTotp() {
       recoveryCode.value = res.recovery
       secNotice.value = '两步验证已开启，请妥善保存一次性恢复码'
     } else {
-      await api('security', { action: 'disable_totp', password: secPassword.value })
-      secNotice.value = '两步验证已关闭'
+      await api('security', {
+        action: 'disable_totp',
+        password: secPassword.value,
+        code: totpCode.value.trim(),
+      })
+      secNotice.value = '两步验证已关闭，其他会话已全部退出'
     }
-    totpModal.value = null
-    secPassword.value = ''
-    totpSecret.value = ''
-    totpCode.value = ''
+    closeTotp()
     await loadSecurity()
   } catch (e) {
     secErr.value = (e as Error).message
@@ -342,6 +351,7 @@ async function copyStr(s: string) {
 const secEventLabel: Record<string, string> = {
   enable_totp: '开启两步验证',
   disable_totp: '关闭两步验证',
+  disable_totp_recovery: '恢复码会话紧急关闭两步验证',
   recovery_login: '恢复码登录',
   new_key: '签发 API 令牌',
   revoke_key: '撤销 API 令牌',
@@ -599,7 +609,7 @@ watch(
           <button
             v-else
             class="btn-danger btn-sm"
-            @click="((totpModal = 'disable'), (secPassword = ''), (secErr = ''))"
+            @click="((totpModal = 'disable'), (secPassword = ''), (totpCode = ''), (secErr = ''))"
           >
             关闭两步验证
           </button>
@@ -692,11 +702,7 @@ watch(
     </details>
 
     <!-- TOTP Modal -->
-    <ModalDrawer
-      v-if="totpModal"
-      :title="totpModal === 'enable' ? '开启两步验证' : '关闭两步验证'"
-      @close="totpModal = null"
-    >
+    <ModalDrawer v-if="totpModal" :title="totpModal === 'enable' ? '开启两步验证' : '关闭两步验证'" @close="closeTotp">
       <div class="field">
         <label class="field-label">管理员密码</label>
         <input v-model="secPassword" type="password" class="input" autocomplete="current-password" />
@@ -715,15 +721,29 @@ watch(
           </div>
           <div class="field">
             <label class="field-label">输入验证器生成的 6 位动态码</label>
-            <input v-model="totpCode" class="input mono" maxlength="6" placeholder="000000" />
+            <input v-model="totpCode" class="input mono" maxlength="6" placeholder="000000" autocomplete="one-time-code" />
           </div>
         </template>
+      </template>
+
+      <template v-else>
+        <div class="field">
+          <label class="field-label">动态验证码或一次性恢复码</label>
+          <input
+            v-model="totpCode"
+            class="input mono"
+            maxlength="52"
+            placeholder="6 位动态码，或启用时保存的恢复码"
+            autocomplete="one-time-code"
+          />
+          <p class="row-meta">若本会话刚用恢复码登录且未超过 5 分钟，可留空仅凭密码关闭（仅此一次）。</p>
+        </div>
       </template>
 
       <div v-if="secErr" class="banner danger">{{ secErr }}</div>
 
       <template #footer>
-        <button class="btn" @click="totpModal = null">取消</button>
+        <button class="btn" @click="closeTotp">取消</button>
         <button
           v-if="totpModal === 'disable' || totpSecret"
           :class="totpModal === 'disable' ? 'btn-danger' : 'btn-primary'"

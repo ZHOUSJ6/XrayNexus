@@ -44,6 +44,15 @@ func NewPanelAccess(allow, deny string) (PanelAccess, error) {
 			if err != nil {
 				return p, errors.New("invalid management CIDR")
 			}
+			// Remotes are always compared unmapped, so an IPv4-mapped IPv6
+			// CIDR would silently match nothing. Normalize it to the IPv4
+			// prefix; mapped ranges wider than /96 cannot be represented.
+			if prefix.Addr().Is4In6() {
+				if prefix.Bits() < 96 {
+					return p, errors.New("invalid management CIDR")
+				}
+				prefix = netip.PrefixFrom(prefix.Addr().Unmap(), prefix.Bits()-96)
+			}
 			*entry.dest = append(*entry.dest, prefix.Masked())
 		}
 	}
@@ -105,18 +114,22 @@ func validStep(secret []byte, code string, last int64, now time.Time) int64 {
 }
 
 var errOTP = errors.New("invalid second factor")
+var errOTPRequired = errors.New("second factor required")
 var otpLabel = []byte("xray-nexus/totp/v1")
 
 // Checking and advancing the replay guard are a single transaction. Recovery
-// codes are random, single use, and distinct from API credentials.
-func (s *Server) verifyOTP(ctx context.Context, code string) error {
+// codes are random, single use, and distinct from API credentials. The bool
+// reports a recovery-code login, which unlocks a short password-only TOTP
+// disable window for that new session in case the authenticator is lost.
+func (s *Server) verifyOTP(ctx context.Context, code string) (bool, error) {
 	if s.db == nil {
-		return nil
+		return false, nil
 	} // database-free authentication unit tests
-	return pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
-		var sealed, recovery []byte
+	recovery := false
+	err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
+		var sealed, recoveryDigest []byte
 		var last int64
-		if err := tx.QueryRow(ctx, "SELECT otp,last_step,recovery FROM control.auth WHERE singleton FOR UPDATE").Scan(&sealed, &last, &recovery); err != nil {
+		if err := tx.QueryRow(ctx, "SELECT otp,last_step,recovery FROM control.auth WHERE singleton FOR UPDATE").Scan(&sealed, &last, &recoveryDigest); err != nil {
 			return err
 		}
 		if len(sealed) == 0 {
@@ -134,16 +147,53 @@ func (s *Server) verifyOTP(ctx context.Context, code string) error {
 			return err
 		}
 		digest := sha256.Sum256([]byte(code))
-		if len(recovery) != 32 || !hmac.Equal(digest[:], recovery) {
+		if len(recoveryDigest) != 32 || !hmac.Equal(digest[:], recoveryDigest) {
 			return errOTP
 		}
+		recovery = true
 		if _, err = tx.Exec(ctx, "UPDATE control.auth SET recovery=NULL WHERE singleton"); err != nil {
 			return err
 		}
 		_, err = tx.Exec(ctx, "INSERT INTO control.security_events(action) VALUES('recovery_login')")
 		return err
 	})
+	return recovery, err
 }
+
+// Disabling needs the admin password (checked by the caller) plus an unused
+// TOTP code or the still-unused recovery code, verified under the same row
+// lock that clears the secret. An empty code is only reachable through the
+// caller's recovery-login grant for this exact session.
+func (s *Server) disableTOTP(ctx context.Context, tx pgx.Tx, code, session string) error {
+	var sealed, recovery []byte
+	var last int64
+	if err := tx.QueryRow(ctx, "SELECT otp,last_step,recovery FROM control.auth WHERE singleton FOR UPDATE").Scan(&sealed, &last, &recovery); err != nil {
+		return err
+	}
+	if len(sealed) == 0 {
+		return errConflict
+	}
+	if code == "" {
+		if !s.recoveryGrant(session) {
+			return errOTPRequired
+		}
+	} else {
+		if s.vault == nil {
+			return errors.New("vault unavailable")
+		}
+		raw, err := s.vault.Open(nil, nil, sealed, otpLabel)
+		if err != nil {
+			return err
+		}
+		digest := sha256.Sum256([]byte(code))
+		if validStep(raw, code, last, time.Now()) < 0 && !hmac.Equal(digest[:], recovery) {
+			return errOTP
+		}
+	}
+	_, err := tx.Exec(ctx, "UPDATE control.auth SET otp=NULL,last_step=-1,recovery=NULL WHERE singleton")
+	return err
+}
+
 func (s *Server) apiKey(next http.HandlerFunc, w http.ResponseWriter, r *http.Request) {
 	raw, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 	if !ok || len(raw) != 46 || !strings.HasPrefix(raw, "na_") {
@@ -243,6 +293,15 @@ func (s *Server) security(w http.ResponseWriter, r *http.Request) {
 		fail(w, 403, "请核对管理员密码")
 		return
 	}
+	// Serialize changes with login through session issuance and invalidation.
+	s.authState.Lock()
+	defer s.authState.Unlock()
+	if !s.hasSession(r) {
+		fail(w, 401, "登录已失效")
+		return
+	}
+	c, _ := r.Cookie("nexus_session")
+	session := c.Value
 	result := map[string]any{}
 	if input.Action == "begin" {
 		if s.vault == nil {
@@ -256,6 +315,7 @@ func (s *Server) security(w http.ResponseWriter, r *http.Request) {
 	}
 	err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
 		var subject *uuid.UUID
+		event := input.Action
 		switch input.Action {
 		case "enable_totp":
 			if s.vault == nil {
@@ -281,12 +341,12 @@ func (s *Server) security(w http.ResponseWriter, r *http.Request) {
 			}
 			result["recovery"] = token
 		case "disable_totp":
-			res, err := tx.Exec(ctx, "UPDATE control.auth SET otp=NULL,last_step=-1,recovery=NULL WHERE singleton AND otp IS NOT NULL")
-			if err != nil {
+			code := strings.TrimSpace(input.Code)
+			if err := s.disableTOTP(ctx, tx, code, session); err != nil {
 				return err
 			}
-			if res.RowsAffected() != 1 {
-				return errConflict
+			if code == "" {
+				event = "disable_totp_recovery"
 			}
 		case "new_key":
 			name := strings.TrimSpace(input.Name)
@@ -317,26 +377,29 @@ func (s *Server) security(w http.ResponseWriter, r *http.Request) {
 		default:
 			return errConflict
 		}
-		_, err := tx.Exec(ctx, "INSERT INTO control.security_events(action,subject) VALUES($1,$2)", input.Action, subject)
+		_, err := tx.Exec(ctx, "INSERT INTO control.security_events(action,subject) VALUES($1,$2)", event, subject)
 		return err
 	})
 	switch {
 	case errors.Is(err, errOTP):
 		fail(w, 400, "动态验证码无效")
+	case errors.Is(err, errOTPRequired):
+		fail(w, 400, "请输入动态验证码或一次性恢复码")
 	case errors.Is(err, errConflict):
 		fail(w, 409, "请核对安全设置、凭据名称和有效期")
 	case err != nil:
 		fail(w, 503, "安全设置保存失败")
 	default:
-		c, _ := r.Cookie("nexus_session")
 		s.mu.Lock()
 		delete(s.limits, ip)
 		if input.Action == "enable_totp" || input.Action == "disable_totp" {
 			for k := range s.sessions {
-				if k != c.Value {
+				if k != session {
 					delete(s.sessions, k)
 				}
 			}
+			// Any TOTP state change ends every emergency disable window.
+			s.recoveryAt = make(map[string]time.Time)
 		}
 		s.mu.Unlock()
 		reply(w, 200, result)

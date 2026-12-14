@@ -29,7 +29,7 @@ go build -o "$dir/nexus" ./cmd/nexus
 go test -c -o "$dir/ledger" ./internal/central
 chmod 755 "$dir/ledger"
 chmod 755 "$dir" "$dir/agent" "$dir/nexus"
-db=$(docker run -d --rm --network none --tmpfs /var/lib/postgresql -e POSTGRES_HOST_AUTH_METHOD=trust -e POSTGRES_DB=nexus postgres:18-alpine)
+db=$(docker run -d --rm --network none --tmpfs /var/lib/postgresql -e POSTGRES_HOST_AUTH_METHOD=trust -e POSTGRES_DB=nexus "${NEXUS_POSTGRES_IMAGE:-postgres:18-alpine@sha256:160c9d77c84f677c94b26bd4756374f9e5a482a2d225b727776e4d8ad864bf58}")
 ready=0
 for _ in $(seq 1 45); do
  if docker exec "$db" pg_isready -q -h 127.0.0.1 -U postgres -d nexus; then ready=1;break;fi
