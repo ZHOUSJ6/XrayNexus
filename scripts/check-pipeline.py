@@ -1,0 +1,1173 @@
+"""Exercise the actual binaries with fixture-only credentials on an isolated network."""
+
+import contextlib
+import base64
+import hashlib
+import hmac
+import struct
+import csv
+import datetime
+import errno
+import io
+from urllib.parse import urlencode
+import http.client
+import http.server
+import threading
+import json
+import os
+import socket
+import ssl
+import pathlib
+import runpy
+import subprocess
+import tempfile
+import time
+import concurrent.futures
+import uuid
+
+core = runpy.run_path("/tests/check-core.py")
+admin = os.urandom(24).hex()
+config_key = os.urandom(32).hex()
+cookie = ""
+
+
+def request(path, data=None, token=None, status=200, version=None):
+    conn = http.client.HTTPConnection("127.0.0.1", 8080, timeout=12)
+    try:
+        headers = {"Content-Type": "application/json"}
+        if version is not None:
+            headers["If-Match"] = '"' + str(version) + '"'
+        if token:
+            headers["Authorization"] = "Bearer " + token
+        else:
+            headers["Cookie"] = cookie
+            headers["X-Nexus-Request"] = "console"
+        conn.request(
+            "POST" if data is not None else "GET",
+            path,
+            body=json.dumps(data) if data is not None else None,
+            headers=headers,
+        )
+        response = conn.getresponse()
+        body = response.read()
+        assert response.status == status, (path, response.status, status, body[:120])
+        if path.endswith("/login") and response.status == 200:
+            return response.getheader("Set-Cookie").split(";")[0]
+        if response.getheader("Content-Type", "").startswith("text/csv"):
+            return body.decode("utf-8-sig")
+        return json.loads(body) if body else None
+    finally:
+        conn.close()
+
+
+def wait(check, seconds=15):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if check():
+            return
+        time.sleep(0.1)
+    raise AssertionError("condition timed out: " + check.__name__)
+
+
+def process(stack, name, env):
+    proc = subprocess.Popen(["/bin/nx/" + name], env=env)
+    stack.callback(stop, proc)
+    return proc
+
+
+def stop(proc):
+    if proc.poll() is None:
+        proc.terminate()
+        proc.wait(timeout=10)
+
+
+webhook = ""
+
+
+def central(stack):
+    global cookie
+    proc = process(
+        stack,
+        "nexus",
+        {
+            "NEXUS_ADMIN_PASSWORD": admin,
+            "NEXUS_CONFIG_KEY": config_key,
+            "NEXUS_WEBHOOK": webhook,
+            "DATABASE_URL": "postgres://postgres@127.0.0.1/nexus?sslmode=disable",
+        },
+    )
+
+    def ready():
+        assert proc.poll() is None, "central service exited"
+        try:
+            return request("/healthz")["status"] == "ok"
+        except ConnectionError:
+            return False
+
+    wait(ready, 50)
+    cookie = request("/api/v1/login", {"password": admin})
+    return proc
+
+
+def node(name):
+    return request("/api/v1/nodes", {"name": name})
+
+
+def overview(n):
+    return next(x for x in request("/api/v1/overview")["nodes"] if x["id"] == n["id"])
+
+
+def replay():
+    n = node("重放")
+    epoch = uuid.uuid4().hex
+    at = int(time.time() * 1000) - 5000
+
+    def batch(seq, down, closed=False):
+        return {
+            "epoch": epoch,
+            "seq": seq,
+            "observed_ms": at + seq * 1000,
+            "skipped": 0,
+            "flows": [
+                {
+                    "id": 1,
+                    "started_ms": at,
+                    "downlink": down,
+                    "uplink": 0,
+                    "network": "tcp",
+                    "source_ip": "2001:db8::1",
+                    "domain": "api.openai.com",
+                    "ended_ms": at + seq * 1000 if closed else 0,
+                }
+            ],
+        }
+
+    def send(frame, status=200):
+        return request("/api/v2/batches", frame, n["token"], status)
+
+    request("/api/v2/batches", batch(1, 100), "nx_" + "x" * 43, 401)
+    send(batch(2, 180), 409)
+    with concurrent.futures.ThreadPoolExecutor(8) as pool:
+        copies = list(pool.map(lambda _: send(batch(1, 100)), range(24)))
+    assert sum(x["duplicate"] for x in copies) == 23
+    send(batch(1, 200), 409)
+    send(batch(2, 90), 409)
+    send(batch(2, 180))
+    send(dict(batch(3, 180), flows=[]), 409)
+    send(batch(3, 180))
+    last = batch(4, 250, True)
+    send(last)
+    assert send(last)["duplicate"]
+    assert (
+        overview(n)["downlink_bytes"] == 250 and overview(n)["active_connections"] == 0
+    )
+    send(batch(5, 300), 409)
+    old = epoch
+    epoch = uuid.uuid4().hex
+    send(batch(1, 12))
+    assert overview(n)["downlink_bytes"] == 262
+    send(dict(batch(5, 400), epoch=old), 409)
+    print(
+        "PASS PostgreSQL: concurrent replay, rollback, strict sequence, closure and core restart"
+    )
+
+
+def check_offline_closed():
+    n = node("离线短连接")
+    with contextlib.ExitStack() as stack:
+        state = pathlib.Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        port = stack.enter_context(core["proxy"](state, "auto"))
+
+        # There is no agent yet. Every connection below closes before the
+        # first collector starts and the initial unacknowledged frame retries.
+        def series(index):
+            user = core["USER"] if index % 2 == 0 else core["SECOND"]
+            source = "127.0.0." + str(index + 2)
+            up = down = 0
+            with core["listener"]("127.0.0.1") as listener:
+                for j in range(32):
+                    with contextlib.ExitStack() as sockets:
+                        client, peer = core["connect"](
+                            sockets, port, source, user, listener
+                        )
+                        core["transfer"](client, peer, 13 + index + j)
+                        core["transfer"](peer, client, 97 + index * 10 + j)
+                        up += 13 + index + j
+                        down += 97 + index * 10 + j
+            return (source, core["user_id"](user)), (up, down, 32)
+
+        with concurrent.futures.ThreadPoolExecutor(8) as pool:
+            expected = dict(pool.map(series, range(8)))
+        time.sleep(1.2)
+        assert not (state / "meter.sock").exists() and overview(n)["last_seen"] is None
+        (state / "token").write_text(n["token"])
+        env = {
+            "NEXUS_NODE_TOKEN_FILE": str(state / "token"),
+            "NEXUS_STATE": str(state),
+            "NEXUS_INTERFACE": "off",
+            "NEXUS_CENTRAL": "http://127.0.0.1:8080",
+        }
+        reporter = process(stack, "agent", env)
+        endpoint = "/api/v1/analysis?group=source_ip,user_id&f.node=" + n["id"]
+        wait(
+            lambda: (
+                request(endpoint)["starts"] == 256
+                and overview(n)["active_connections"] == 0
+            ),
+            25,
+        )
+
+        def rows():
+            return {
+                tuple(r["keys"]): (r["uplink_bytes"], r["downlink_bytes"], r["starts"])
+                for r in request(endpoint)["rows"]
+            }
+
+        assert rows() == expected
+        stop(reporter)
+        process(stack, "agent", env)
+        time.sleep(1.2)
+        assert rows() == expected
+        print(
+            "PASS 256 offline short flows, 8 IPs, two accounts and agent restart",
+            request(endpoint)["uplink_bytes"],
+            request(endpoint)["downlink_bytes"],
+        )
+
+
+def check_enospc():
+    # Never fill a host filesystem. Require a separate 4 MiB Docker tmpfs.
+    volume = pathlib.Path("/limited")
+    stat = os.statvfs(volume)
+    assert stat.f_blocks * stat.f_frsize == 4 << 20
+    assert any(
+        line.split()[1:3] == ["/limited", "tmpfs"]
+        for line in pathlib.Path("/proc/mounts").read_text().splitlines()
+    )
+    n = node("磁盘空间不足")
+    with contextlib.ExitStack() as stack:
+        state = pathlib.Path(
+            stack.enter_context(tempfile.TemporaryDirectory(dir=volume))
+        )
+        key = state / "reporter.token"
+        key.write_text(n["token"])
+        env = {
+            "NEXUS_CENTRAL": "http://127.0.0.1:8080",
+            "NEXUS_STATE": str(state),
+            "NEXUS_INTERFACE": "off",
+            "NEXUS_NODE_TOKEN_FILE": str(key),
+        }
+        log = stack.enter_context(tempfile.TemporaryFile())
+        reporter = subprocess.Popen(["/bin/nx/agent"], env=env, stderr=log)
+        stack.callback(stop, reporter)
+        wait(lambda: (state / "meter.sock").is_socket())
+        port = stack.enter_context(core["proxy"](state, "auto"))
+        target = stack.enter_context(core["listener"]("127.0.0.7"))
+        client, peer = core["connect"](stack, port, "127.0.0.2", core["USER"], target)
+        core["transfer"](client, peer, 512)
+        wait(lambda: overview(n)["uplink_bytes"] == 512)
+        space = state / "fixture.bin"
+        with space.open("xb", buffering=0) as f:
+            try:
+                for _ in range(66):
+                    f.write(bytes(65536))
+            except OSError as exc:
+                assert exc.errno == errno.ENOSPC
+            else:
+                raise AssertionError("failed to reproduce ENOSPC")
+        core["transfer"](peer, client, 1048593)
+        wait(lambda: b"withholding acknowledgement" in os.pread(log.fileno(), 65536, 0))
+        assert overview(n)["downlink_bytes"] == 0
+        core["transfer"](peer, client, 123)
+        core["transfer"](client, peer, 19)
+        client.close()
+        peer.close()
+        space.unlink()
+        wait(
+            lambda: (
+                overview(n)["downlink_bytes"] == 1048716
+                and overview(n)["active_connections"] == 0
+            )
+        )
+        assert overview(n)["uplink_bytes"] == 531
+        assert not list(state.glob(".staging-*"))
+        print(
+            "PASS real ENOSPC: agent withheld ACK, continued transfer, closure and 531 up / 1048716 down after recovery"
+        )
+
+
+def check_fleet():
+    entry, relay, mixed = (node(n) for n in ("入口", "中转", "混合"))
+    nodes = [entry, relay, mixed]
+    paths = ["/api/v1/nodes/" + n["id"] for n in nodes]
+    for path, role in zip(paths, ["entry", "relay", "unknown"]):
+        request(path + "/fleet", {"role": role}, status=400)
+        request(path + "/fleet", {"role": role, "confirm": True}, status=204)
+    time.sleep(0.01)
+    start = int(time.time() * 1000)
+    epochs = [uuid.uuid4().hex for _ in nodes]
+    users = [uuid.uuid4().hex for _ in nodes]
+
+    def push(index, seq, at, amount):
+        frame = dict(
+            epoch=epochs[index],
+            seq=seq,
+            observed_ms=at,
+            skipped=0,
+            flows=[
+                dict(
+                    id=1,
+                    started_ms=start,
+                    network="tcp",
+                    user_id=users[index],
+                    source_ip="2001:db8::abcd",
+                    uplink=10,
+                    downlink=amount,
+                )
+            ],
+        )
+        return request("/api/v2/batches", frame, nodes[index]["token"])
+
+    def totals():
+        rows = [overview(n) for n in nodes]
+        return (
+            sum(r["uplink_bytes"] + r["downlink_bytes"] for r in rows),
+            sum(r["entry_bytes"] for r in rows),
+            sum(r["relay_bytes"] for r in rows),
+        )
+
+    for i in range(3):
+        assert not push(i, 1, start, 101)["duplicate"]
+    assert totals() == (333, 111, 111)
+    assert push(1, 1, start, 101)["duplicate"]
+    request(
+        "/api/v1/reports",
+        {
+            "report_id": str(uuid.uuid4()),
+            "uplink_bytes": 10,
+            "downlink_bytes": 101,
+            "active_connections": 1,
+        },
+        entry["token"],
+        409,
+    )
+    assert totals() == (333, 111, 111)
+    for i in range(2):
+        request(
+            paths[i] + "/fleet",
+            dict(user=users[i], alias="同一账号", confirm=True),
+            status=204,
+        )
+        assert (
+            request(paths[i] + "/access?kind=user")["items"][0]["alias"] == "同一账号"
+        )
+
+    def linked():
+        return request(
+            "/api/v1/analysis?"
+            + urlencode({"group": "identity,source_ip", "f.identity": "同一账号"})
+        )
+
+    row = linked()
+    assert row["starts"] == 2 and row["downlink_bytes"] == 202
+    assert row["rows"][0]["keys"] == ["同一账号", "2001:db8::abcd"]
+    request(
+        paths[1] + "/fleet", dict(user=users[1], alias="", confirm=True), status=204
+    )
+    assert linked()["downlink_bytes"] == 101
+    # A batch buffered before the role change must retain the earlier role.
+    delayed = int(time.time() * 1000)
+    time.sleep(0.01)
+    request(paths[0] + "/fleet", dict(role="relay", confirm=True), status=204)
+    time.sleep(0.01)
+    push(0, 2, delayed, 111)
+    assert totals() == (343, 121, 111)
+    # A delta straddling a change is ambiguous and stays unassigned.
+    push(0, 3, int(time.time() * 1000), 120)
+    assert totals() == (352, 121, 111)
+    push(0, 4, int(time.time() * 1000), 140)
+    assert totals() == (372, 121, 131)
+    assert overview(entry)["role"] == "relay"
+    print(
+        "PASS fleet: 333 node bytes = 111 entry + 111 relay + 111 unknown, late, boundary, v1 and identities"
+    )
+
+
+def check_analysis(n):
+    def read(**params):
+        return request("/api/v1/analysis?" + urlencode({"f.node": n["id"], **params}))
+
+    assert request("/api/v1/live?node=" + n["id"])["nodes"][0]["flows"] == []
+    for group in (
+        "source_ip,category",
+        "source_ip,domain",
+        "user_id,source_ip",
+        "user_id,category",
+        "inbound,source_ip",
+        "outbound,category",
+        "day,source_ip",
+        "hour,category",
+    ):
+        data = read(group=group, period="7d")
+        assert (
+            data["uplink_bytes"] == 9211
+            and data["downlink_bytes"] == 1114293
+            and data["starts"] == 2
+        ), data
+        assert abs(sum(row["share"] for row in data["rows"]) - 1) < 1e-10
+    data = read(group="source_ip", limit=1)
+    assert [row["kind"] for row in data["rows"]] == ["known", "other"]
+    assert data["rows"][0]["keys"] == ["127.0.0.3"]
+    params = {"group": "target_ip", "f.source_ip": "127.0.0.2"}
+    data = read(**params)
+    assert len(data["rows"]) == 1 and data["rows"][0]["keys"] == ["127.0.0.4"]
+    assert data["downlink_bytes"] == 65627 and data["uplink_bytes"] == 898
+    rows = list(csv.DictReader(io.StringIO(read(format="csv", **params))))
+    assert (
+        len(rows) == 1
+        and rows[0]["downlink_B"] == "65627"
+        and rows[0]["target_ip"] == "127.0.0.4"
+    )
+    assert read(group="domain")["rows"][0]["kind"] == "unknown"
+    assert read(group="network", q="127.0.0.3")["starts"] == 1
+    request("/api/v1/analysis?group=unknown", status=400)
+    request("/api/v1/analysis?f.node=bad", status=400)
+    print("PASS 8 cross groups, specific IP totals, Top N, unknown, search and CSV")
+
+
+def system(n):
+    return next(
+        row for row in request("/api/v1/systems")["nodes"] if row["id"] == n["id"]
+    )
+
+
+def configs():
+    n = node("版本编辑测试")
+    url = "/api/v1/nodes/" + n["id"] + "/configs"
+    raw = """{
+// comment
+"inbounds":[{"protocol":"socks","tag":"local","port":31871,"settings":{"auth":"noauth"}}],
+"outbounds":[{"tag":"direct","protocol":"freedom"}],
+"routing":{"rules":[{"inboundTag":["local"],"outboundTag":"direct"}]},
+"advanced":{"opaque":12345678912345678912345678,"secret":"SENSITIVE_TEST_VALUE"}
+}"""
+    assert request(url)["versions"] == []
+    form = {"text": raw, "save": True}
+    request(url, form, status=428)
+    assert request(url, form, status=201, version=0)["revision"] == 1
+    request(url, form, status=412, version=0)
+    edit = {"op": "set", "path": ["inbounds", "0", "port"], "value": 39111}
+    preview = request(url, {"text": raw, "edit": edit})
+    assert preview["text"] == raw.replace("31871", "39111")
+    assert len(request(url)["versions"]) == 1
+    assert request(url, dict(form, edit=edit), status=201, version=1)["revision"] == 2
+    assert request(url + "?revision=1")["text"] == raw
+    assert request(url + "?revision=2")["text"] == preview["text"]
+    assert "SENSITIVE_TEST_VALUE" not in json.dumps(request(url))
+    assert "SENSITIVE_TEST_VALUE" not in json.dumps(request("/api/v1/overview"))
+    request(url, {"text": raw.replace("i" + "nbounds", "outbounds")}, status=400)
+    request(
+        url,
+        {"text": raw.replace('"outboundTag":"direct"', '"outboundTag":"missing"')},
+        status=400,
+    )
+    print(
+        "PASS lossless JSONC, encrypted revision history, If-Match and invalid references"
+    )
+    return url, raw
+
+
+def check_retention():
+    node_id = node("分层保留")
+    url = "/api/v1/retention"
+    config = request(url)
+    assert config["hour_days"] == 90
+    cfg = {"minute_days": 7, "hour_days": 90, "receipt_days": 14, "confirm": True}
+    request(url, dict(cfg, hour_days=5), status=400)
+    day = datetime.datetime.now(datetime.timezone.utc).replace(
+        hour=0, minute=0, second=0, microsecond=0
+    )
+    source = "2001:db8::5"
+
+    def upload(age, amounts):
+        base = int((day - datetime.timedelta(days=age)).timestamp() * 1000)
+        epoch = uuid.uuid4().hex
+        for seq, amount in enumerate(amounts, 1):
+            at = base + seq * 60000
+            payload = {
+                "epoch": epoch,
+                "seq": seq,
+                "observed_ms": at,
+                "flows": [
+                    {
+                        "id": seq,
+                        "started_ms": at,
+                        "ended_ms": at,
+                        "network": "tcp",
+                        "source_ip": source,
+                        "domain": "private.example",
+                        "downlink": amount,
+                    }
+                ],
+            }
+            request("/api/v2/batches", payload, node_id["token"])
+
+    def analyze(age, by="source_ip", fmt="", status=200):
+        params = {
+            "period": "custom",
+            "group": by,
+            "format": fmt,
+            "f.node": node_id["id"],
+            "f.source_ip": source,
+            "start": (day - datetime.timedelta(days=age)).isoformat(),
+            "end": (day - datetime.timedelta(days=age - 1)).isoformat(),
+        }
+        return request("/api/v1/analysis?" + urlencode(params), status=status)
+
+    upload(92, [105, 203])
+    upload(9, [100, 20])
+    for _ in range(2):
+        request(url, cfg)
+        assert (
+            analyze(92)["precision"] == "day" and analyze(92)["downlink_bytes"] == 308
+        )
+        assert analyze(9)["precision"] == "hour" and analyze(9)["downlink_bytes"] == 120
+    analyze(92, "hour", status=422)
+    analyze(9, "minute", status=422)
+    upload(92, [17])
+    assert analyze(92)["downlink_bytes"] == 325
+    request(url, cfg)
+    result = analyze(92)
+    assert result["downlink_bytes"] == 325 and result["starts"] == 3
+    masked = analyze(92, "source_ip,domain", "masked")
+    assert (
+        source not in masked
+        and "private.example" not in masked
+        and "hidden-" in masked
+        and "redacted" in masked
+    )
+    print(
+        "PASS retention: day/hour, rerun, late correction, precision errors, masked export"
+    )
+
+
+def check_classification():
+    n = node("自定义分类")
+    url = "/api/v1/classification"
+    first = request(url)
+    src = uuid.uuid4().hex
+
+    def send(frame, amount):
+        now = int(time.time() * 1000)
+        payload = {
+            "epoch": src,
+            "seq": frame,
+            "observed_ms": now,
+            "flows": [
+                {
+                    "id": frame,
+                    "started_ms": now,
+                    "ended_ms": now,
+                    "network": "tcp",
+                    "source_ip": "2001:db8::9",
+                    "domain": "api.openai.com",
+                    "downlink": amount,
+                }
+            ],
+        }
+        request("/api/v2/batches", payload, n["token"])
+
+    send(1, 777)
+    v = first["version"]
+    rule = {
+        "id": "group",
+        "priority": 100,
+        "match": "full",
+        "pattern": "api.openai.com",
+        "category": "自定义",
+        "service": "Demo",
+    }
+    request(
+        url,
+        {"version": v, "rules": [dict(rule, match="regex", pattern="[")]},
+        status=400,
+    )
+    assert request(url)["version"] == v
+    after = request(url, {"version": v, "rules": [rule]})["version"]
+    request(url, {"version": v, "rules": []}, status=409)
+    send(2, 121)
+    result = request("/api/v1/analysis?group=category&f.node=" + n["id"])
+    assert [(r["keys"][0], r["downlink_bytes"]) for r in result["rows"]] == [
+        ("AI 服务", 777),
+        ("自定义", 121),
+    ], result
+    request(url, {"version": after, "rules": first["rules"]})
+    print(
+        "PASS classification: immutable history, invalid expression rollback, stale version rejected"
+    )
+
+
+def verify_plan():
+    n = node("网卡独立计量")
+    at = int(time.time() * 1000) - 10000
+    sample = {
+        "at_ms": at,
+        "boot": uuid.uuid4().hex,
+        "device": "ens3",
+        "index": 2,
+        "rx": 1350,
+        "tx": 900,
+        "cpu_total": 9000,
+        "cpu_idle": 7000,
+        "memory_total": 2048,
+        "memory_available": 1024,
+        "disk_total": 4000,
+        "disk_available": 3000,
+        "load1": 1.6,
+        "uptime": 3600,
+    }
+    uri = "/api/v1/nodes/" + n["id"] + "/plan"
+    plan = {
+        "quota": 1000,
+        "cost": 3900,
+        "currency": "CNY",
+        "direction": "tx",
+        "timezone": "Asia/Shanghai",
+        "reset_day": 31,
+    }
+    request(uri, dict(plan, reset_day=32), status=400)
+    request(uri, plan, status=204)
+    assert system(n)["forecast"] is None
+    request("/api/v2/system", sample, n["token"], 204)
+    second = dict(
+        sample, at_ms=at + 5000, rx=1700, tx=1600, cpu_total=10000, cpu_idle=7750
+    )
+    for _ in range(2):
+        request("/api/v2/system", second, n["token"], 204)
+    request("/api/v2/system", sample, n["token"], 409)
+    data = system(n)
+    assert data["rx"] == 350 and data["tx"] == 700 and data["diff"]["cpu"] == 25
+    assert data["forecast"]["threshold"] == 70 and data["forecast"]["predicted"] is None
+    request(uri, dict(plan, direction="both"), status=204)
+    request(
+        "/api/v2/system", dict(second, at_ms=at + 8000, rx=0, tx=50), n["token"], 204
+    )
+    data = system(n)
+    assert data["diff"]["gap"] == "reset" and data["forecast"]["overage"] == 50
+    assert data["forecast"]["threshold"] == 100 and overview(n)["uplink_bytes"] == 0
+    print(
+        "PASS NIC receipt, counter reset, transfer direction, plan, CPU, incomplete coverage"
+    )
+
+
+def verify_disconnect(stack, n, targets, port):
+    links = [
+        core["connect"](stack, port, "127.0.0." + str(i + 2), core["USER"], t)
+        for i, t in enumerate(targets)
+    ]
+    for client, peer in links:
+        core["transfer"](client, peer, 125)
+        core["transfer"](peer, client, 1024)
+    wait(lambda: overview(n)["active_connections"] == 2)
+    live = request("/api/v1/live?node=" + n["id"])["nodes"][0]
+    first = next(f for f in live["flows"] if f["source_ip"] == "127.0.0.2")
+    assert first["can_disconnect"]
+    url = "/api/v1/nodes/" + n["id"] + "/disconnect"
+    body = {"epoch": live["epoch"], "id": first["id"]}
+    request(url, dict(body, epoch=uuid.uuid4().hex), status=409)
+    a = request(url, body, status=202)
+    assert request(url, body, status=202) == a and a["outcome"] == "pending"
+    links[0][0].settimeout(7)
+    assert links[0][0].recv(16) == b"", "requested stream not closed"
+    core["transfer"](links[1][1], links[1][0], 73)
+    wait(lambda: overview(n)["active_connections"] == 1)
+    request(url, body, status=409)
+    op = request("/api/v1/overview")["operations"][0]
+    assert op["action"] == "disconnect" and op["outcome"] == "confirmed", op
+    links[1][0].close()
+    links[1][1].close()
+    wait(lambda: overview(n)["active_connections"] == 0)
+    assert overview(n)["downlink_bytes"] == 1114293 + 2048 + 73
+    print(
+        "PASS disconnect specific live TCP, sibling survives, stale and duplicate request, audit"
+    )
+
+
+def verify_policy(stack, n, port):
+    path = "/api/v1/nodes/" + n["id"] + "/access"
+    target = stack.enter_context(core["listener"]("127.0.0.1"))
+
+    def connect(ip, denied=False):
+        return core["connect"](
+            stack, port, "127.0.0." + str(ip), core["USER"], target, denied=denied
+        )
+
+    def users():
+        return request(path + "?kind=user")
+
+    def apply(body):
+        request(path, body, status=202)
+        wait(lambda: users()["applied"])
+
+    client, peer = connect(2)
+    core["transfer"](client, peer, 511)
+    core["transfer"](peer, client, 513)
+    wait(lambda: overview(n)["downlink_bytes"] == 513)
+    row = users()["items"][0]
+    assert row["used"] == 1024
+    user = {
+        "kind": "user",
+        "subject": row["subject"],
+        "mode": "normal",
+        "note": "A",
+        "max_ips": 1,
+        "max_connections": 2,
+    }
+    apply(user)
+    connect(3, denied=True)
+    c2, p2 = connect(2)
+    connect(2, denied=True)
+    c2.close()
+    p2.close()
+    peer.close()
+    client.close()
+    wait(lambda: overview(n)["active_connections"] == 0)
+    c3, p3 = connect(3)
+    apply(dict(user, quota=1000))
+    connect(3, denied=True)
+    core["transfer"](c3, p3, 16)
+    wait(lambda: users()["items"][0]["used"] == 1040)
+    apply(dict(user, reset=True))
+    assert users()["items"][0]["used"] == 0 and overview(n)["uplink_bytes"] == 527
+    connect(3)[0].close()
+    apply(dict(user, mode="block"))
+    connect(3, denied=True)
+    apply(dict(user, expiry=int(time.time()) - 10))
+    connect(3, denied=True)
+    apply(dict(user, max_ips=0, max_connections=0))
+    ip = {"kind": "ip", "mode": "block", "subject": "127.0.0.2", "note": "fixture"}
+    apply(ip)
+    connect(2, denied=True)
+    assert request(path + "?kind=ip&q=fixture")["items"][0]["subject"] == "127.0.0.2"
+    request(path, dict(ip, mode="allow"), status=400)
+    apply(dict(ip, mode="allow", confirm_allow=True))
+    connect(3, denied=True)
+    c4, p4 = connect(2)
+    core["transfer"](c4, p4, 32)
+    c4.close()
+    p4.close()
+    c3.close()
+    p3.close()
+    print(
+        "PASS policy on real core: IP/connection limits, release, expiry, quota, history-preserving reset, block/allow"
+    )
+
+
+def managed_node(stack):
+    n = node("独立托管测试")
+    path = "/api/v1/nodes/" + n["id"]
+    uri = path + "/manager"
+    assert not request(uri)["enrolled"]
+    request(uri, {"action": "control_key"}, status=400)
+    access = request(uri, {"action": "control_key", "confirm": True})["token"]
+    request("/api/v2/control", {}, n["token"], 401)
+    request("/api/v2/system", {}, access, 401)
+    state = pathlib.Path(stack.enter_context(tempfile.TemporaryDirectory()))
+    (state / "control.token").write_text(access)
+    env = {
+        "NEXUS_STATE": str(state),
+        "NEXUS_CONTROL_TOKEN_FILE": str(state / "control.token"),
+        "NEXUS_XRAY": "/lab/xray",
+        "NEXUS_CENTRAL": "http://127.0.0.1:8080",
+    }
+    (state / "reporter.token").write_text(n["token"])
+    reporter = process(
+        stack,
+        "agent",
+        {
+            **env,
+            "NEXUS_NODE_TOKEN_FILE": str(state / "reporter.token"),
+            "NEXUS_INTERFACE": "lo",
+        },
+    )
+    proc = subprocess.Popen(["/bin/nx/agent", "supervise"], env=env)
+    stack.callback(stop, proc)
+    wait(lambda: request(uri)["state"] == "stopped")
+
+    def command(action, outcome, revision=None):
+        body = {"action": action, "confirm": True, "revision": revision}
+        request(uri, body, status=202)
+        wait(lambda: request(uri)["result"] == outcome, 20)
+        return request(uri)
+
+    with core["listener"]("127.0.0.1") as ephemeral:
+        ss_port = ephemeral.getsockname()[1]
+    ss_key = base64.b64encode(os.urandom(32)).decode()
+
+    def configure(port, old):
+        cfg = {
+            "log": {"loglevel": "none"},
+            "inbounds": [
+                {
+                    "listen": "127.0.0.1",
+                    "port": port,
+                    "protocol": "socks",
+                    "settings": {
+                        "auth": "password",
+                        "accounts": [{"user": core["USER"], "pass": core["PASS"]}],
+                    },
+                },
+                {
+                    "tag": "export",
+                    "listen": "127.0.0.1",
+                    "port": ss_port,
+                    "protocol": "shadowsocks",
+                    "settings": {
+                        "method": "2022-blake3-aes-256-gcm",
+                        "password": ss_key,
+                    },
+                },
+            ],
+            "outbounds": [{"protocol": "freedom"}],
+        }
+        return request(
+            path + "/configs",
+            {"text": json.dumps(cfg), "save": True},
+            status=201,
+            version=old,
+        )["revision"]
+
+    with core["listener"]("127.0.0.1") as tmp:
+        port = tmp.getsockname()[1]
+    v1 = configure(port, 0)
+    data = command("apply", "confirmed", v1)
+    assert data["state"] == "running" and data["applied"] == 1
+    with core["listener"]("127.0.0.1") as conflict:
+        v2 = configure(conflict.getsockname()[1], v1)
+        data = command("apply", "rolled_back", v2)
+        assert data["state"] == "running" and data["applied"] == 1
+
+    sub = path + "/subscriptions"
+    options = {
+        "action": "subscribe",
+        "name": "fixture",
+        "days": 7,
+        "host": "test.example",
+        "revision": v1,
+        "selections": [{"inbound": 1, "client": 0}],
+    }
+    request(sub, dict(options, revision=v2), status=409)
+    read = request(sub, dict(options, action="links"))
+    assert len(read["links"]) == 1 and read["links"][0].startswith("ss://")
+    issued = request(sub, options)
+
+    def fetch(token, status=200):
+        conn = http.client.HTTPConnection("127.0.0.1", 8080, timeout=5)
+        try:
+            conn.request("GET", "/sub/" + token)
+            response = conn.getresponse()
+            assert response.status == status
+            if status == 200:
+                assert base64.b64decode(response.read()).decode() == read["links"][0]
+        finally:
+            conn.close()
+
+    fetch(issued["token"])
+    rotated = request(sub, {"action": "rotate_subscription", "id": issued["id"]})
+    fetch(issued["token"], 404)
+    fetch(rotated["token"])
+    request(sub, {"action": "revoke_subscription", "id": issued["id"]})
+    fetch(rotated["token"], 404)
+    print(
+        "PASS specific client export, revision enforcement, subscription rotation and revocation"
+    )
+
+    def probe():
+        with socket.create_connection(("127.0.0.1", port), timeout=3) as conn:
+            conn.sendall(bytes([5, 1, 2]))
+            assert core["receive"](conn, 2) == bytes([5, 2])
+
+    probe()
+    assert command("stop", "confirmed")["state"] == "stopped"
+    assert command("start", "confirmed")["state"] == "running"
+    probe()
+    verify_policy(stack, n, port)
+    stop(reporter)
+    request(path + "/revoke", {})
+    request("/api/v2/control", {"state": "running", "version": "26.11.9"}, access, 401)
+    probe()
+    stop(proc)
+    print(
+        "PASS independent supervisor: isolated credential, config activation, rollback, stop/start, revocation"
+    )
+
+
+def verify_auth():
+    global cookie
+    uri = "/api/v1/security"
+
+    def edit(action, **kw):
+        return request(uri, {"action": action, "password": admin, **kw})
+
+    assert not request(uri)["totp"]
+    key = edit("new_key", name="summary", scope="summary", days=5)["token"]
+    request("/api/v1/overview", token=key)
+    request("/api/v1/live", token=key, status=403)
+    request(uri, token=key, status=403)
+    read = edit("new_key", name="analysis", scope="traffic", days=3)["token"]
+    request("/api/v1/live", token=read)
+    request("/api/v1/analysis", token=read)
+    request("/api/v1/nodes/" + str(uuid.uuid4()) + "/configs", token=read, status=403)
+    keys = request(uri)["tokens"]
+    assert read not in json.dumps(keys) and key not in json.dumps(keys)
+    edit("revoke_key", id=next(k["id"] for k in keys if k["name"] == "summary"))
+    request("/api/v1/overview", token=key, status=401)
+    secret = edit("begin")["secret"]
+
+    def otp(offset=0):
+        msg = struct.pack(">Q", int(time.time()) // 30 + offset)
+        mac = hmac.new(base64.b32decode(secret), msg, hashlib.sha1).digest()
+        index = mac[-1] & 15
+        return "%06d" % (
+            (int.from_bytes(mac[index : index + 4], "big") & 0x7FFFFFFF) % 1000000
+        )
+
+    code = otp()
+    recovery = edit("enable_totp", secret=secret, code=code)["recovery"]
+    assert request(uri)["totp"]
+    login = "/api/v1/login"
+    request(login, {"password": admin}, status=401)
+    request(login, {"password": admin, "code": code}, status=401)
+    next_code = otp(1)
+    cookie = request(login, {"password": admin, "code": next_code})
+    request(login, {"password": admin, "code": next_code}, status=401)
+    cookie = request(login, {"password": admin, "code": recovery})
+    request(login, {"password": admin, "code": recovery}, status=401)
+    edit("disable_totp")
+    assert not request(uri)["totp"]
+    print(
+        "PASS independent API permissions, key revocation, TOTP and one-use recovery replay guards"
+    )
+
+
+def verify_tls(stack):
+    folder = pathlib.Path(stack.enter_context(tempfile.TemporaryDirectory()))
+
+    def issue(n):
+        cert = folder / ("cert" + n)
+        key = folder / ("key" + n)
+        subprocess.run(
+            [
+                "openssl",
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa:2048",
+                "-nodes",
+                "-days",
+                "1",
+                "-subj",
+                "/CN=console.test",
+                "-addext",
+                "subjectAltName=DNS:console.test",
+                "-addext",
+                "basicConstraints=critical,CA:FALSE",
+                "-keyout",
+                str(key),
+                "-out",
+                str(cert),
+            ],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        return {"chain": cert.read_text(), "key": key.read_text()}
+
+    one = issue("1")
+    two = issue("2")
+    uri = "/api/v1/certificate"
+    info = request(uri, one)
+    assert "key" not in info and info["expiring"] and "console.test" in info["names"]
+    request(uri, dict(one, key=two["key"]), status=400)
+    with core["listener"]("127.0.0.1") as listener:
+        port = listener.getsockname()[1]
+    env = {
+        "NEXUS_LISTEN": "127.0.0.1:" + str(port),
+        "NEXUS_ADMIN_PASSWORD": admin,
+        "NEXUS_CONFIG_KEY": config_key,
+        "DATABASE_URL": "postgres://postgres@127.0.0.1/nexus?sslmode=disable",
+        "NEXUS_TLS_MODE": "manual",
+        "NEXUS_TLS_DOMAIN": "console.test",
+        "NEXUS_TLS_CA_FILE": str(folder / "cert1"),
+    }
+    proc = process(stack, "nexus", env)
+
+    def ready():
+        assert proc.poll() is None
+        return (
+            subprocess.run(
+                ["/bin/nx/nexus", "healthcheck"], env=env, stderr=subprocess.DEVNULL
+            ).returncode
+            == 0
+        )
+
+    wait(ready)
+
+    def tls_call(cert, path, body, session=""):
+        context = ssl.create_default_context(cadata=cert["chain"])
+        with context.wrap_socket(
+            socket.create_connection(("127.0.0.1", port), timeout=4),
+            server_hostname="console.test",
+        ) as client:
+            data = json.dumps(body).encode()
+            headers = f"POST {path} HTTP/1.1\r\nHost: console.test\r\nContent-Type: application/json\r\nX-Nexus-Request: console\r\nContent-Length: {len(data)}\r\nCookie: {session}\r\nConnection: close\r\n\r\n"
+            client.sendall(headers.encode() + data)
+            response = http.client.HTTPResponse(client)
+            response.begin()
+            assert response.status == 200, response.status
+            return response.getheader("Set-Cookie")
+
+    auth = tls_call(one, "/api/v1/login", {"password": admin})
+    assert "Secure" in auth
+    tls_call(one, uri, two, auth.split(";")[0])
+    assert "Secure" in tls_call(two, "/api/v1/login", {"password": admin})
+    stop(proc)
+    print(
+        "PASS encrypted certificate import, invalid replacement, TLS healthcheck, secure cookie and hot reload"
+    )
+
+
+def test_alerts(stack, events):
+    uri = "/api/v1/alerts"
+    initial = request(uri)
+    assert initial["channels"] == ["webhook"]
+    cfg = dict(initial["thresholds"], ip_bytes=1, user_bytes=1000)
+    request(uri, dict(cfg, cpu=101), status=400)
+
+    def selected():
+        return [x for x in request(uri)["incidents"] if x["kind"] == "ip_bytes"]
+
+    request(uri, cfg)
+    before = selected()
+    assert (
+        len(before) == 2
+        and len({e["object"] for e in before}) == 2
+        and all(not e["closed"] for e in before)
+    ), before
+    request(uri, cfg)
+    assert [(e["object"], e["opened"]) for e in selected()] == [
+        (e["object"], e["opened"]) for e in before
+    ]
+    restored = request(uri, initial["thresholds"])
+    assert len(selected()) == 2 and all(e["closed"] for e in selected())
+    assert any(x["kind"] == "certificate" for x in restored["incidents"])
+    assert any(x["kind"] == "quota_100" for x in restored["incidents"])
+
+    def received():
+        return any(
+            "ip_bytes" in event and "active" in event for event in events
+        ) and any("ip_bytes" in event and "resolved" in event for event in events)
+
+    wait(received, 35)
+    assert not any("2001:db8" in e or "openai." in e or "nx_" in e for e in events)
+    print(
+        "PASS threshold filtering, duplicate suppression, recovery and private webhook receiver"
+    )
+
+
+def notification_fixture(stack):
+    global webhook
+    events = []
+
+    class Hook(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            events.append(
+                json.loads(self.rfile.read(int(self.headers["Content-Length"])))["text"]
+            )
+            self.send_response(204)
+            self.end_headers()
+
+    server = stack.enter_context(http.server.HTTPServer(("127.0.0.1", 0), Hook))
+    webhook = "http://127.0.0.1:" + str(server.server_port) + "/sink"
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    stack.callback(server.shutdown)
+    return events
+
+
+def test():
+    with contextlib.ExitStack() as stack:
+        events = notification_fixture(stack)
+        server = central(stack)
+        verify_auth()
+        verify_tls(stack)
+        replay()
+        check_classification()
+        check_retention()
+        verify_plan()
+        test_alerts(stack, events)
+        check_fleet()
+        check_enospc()
+        check_offline_closed()
+        cfg_url, original = configs()
+        managed_node(stack)
+        n = node("真实采集")
+        state = pathlib.Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        (state / "token").write_text(n["token"])
+        env = {
+            "NEXUS_NODE_TOKEN_FILE": str(state / "token"),
+            "NEXUS_INTERFACE": "lo",
+            "NEXUS_CENTRAL": "http://127.0.0.1:8080",
+            "NEXUS_STATE": str(state),
+        }
+        agent = process(stack, "agent", env)
+        port = stack.enter_context(core["proxy"](state, "auto"))
+        targets = [
+            stack.enter_context(core["listener"](host))
+            for host in ["127.0.0.4", "127.0.0.5"]
+        ]
+        links = [
+            core["connect"](stack, port, "127.0.0." + str(i + 2), core["USER"], target)
+            for i, target in enumerate(targets)
+        ]
+        for i, (client, peer) in enumerate(links):
+            core["transfer"](client, peer, [777, 8192][i])
+            core["transfer"](peer, client, [65537, 1048576][i])
+        wait(lambda: overview(n)["downlink_bytes"] == 1114113)
+        assert overview(n)["active_connections"] == 2
+        live = request("/api/v1/live?node=" + n["id"])["nodes"][0]
+        assert live["fresh"] and len(live["flows"]) == 2
+        assert {f["source_ip"] for f in live["flows"]} == {"127.0.0.2", "127.0.0.3"}
+        stop(server)
+        for client, peer in links:
+            core["transfer"](peer, client, 17)
+        wait(lambda: len(list(state.glob("*.batch"))) >= 2)
+        stop(agent)
+        for client, peer in links:
+            core["transfer"](client, peer, 121)
+            core["transfer"](peer, client, 73)
+            peer.close()
+            client.close()
+        time.sleep(1.25)
+        central(stack)
+        assert request(cfg_url + "?revision=1")["text"] == original
+        process(stack, "agent", env)
+        wait(
+            lambda: (
+                overview(n)["active_connections"] == 0
+                and overview(n)["downlink_bytes"] == 1114293
+            )
+        )
+        assert overview(n)["uplink_bytes"] == 9211
+        check_analysis(n)
+        assert system(n)["sample"]["device"] == "lo"
+        verify_disconnect(stack, n, targets, port)
+        print(
+            "PASS Xray -> socket -> durable Agent -> PostgreSQL: offline, restart, 9211 up / 1114293 down"
+        )
+
+
+if __name__ == "__main__":
+    test()

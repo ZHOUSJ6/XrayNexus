@@ -1,0 +1,59 @@
+name: xray-nexus
+services:
+  postgres:
+    image: postgres:18-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_DB: nexus
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      NEXUS_DB_PASSWORD: ${NEXUS_DB_PASSWORD:?Set NEXUS_DB_PASSWORD in .env}
+    configs:
+      - source: init-role
+        target: /docker-entrypoint-initdb.d/01-nexus.sql
+    volumes:
+      - postgres-data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD", "pg_isready", "-q", "-h", "127.0.0.1", "-U", "postgres", "-d", "nexus"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 10s
+  server:
+    image: ${NEXUS_IMAGE:-zhousj6/xray-nexus:0.1.0-preview.1}
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      PGHOST: postgres
+      PGPORT: '5432'
+      PGUSER: nexus
+      PGDATABASE: nexus
+      PGPASSWORD: ${NEXUS_DB_PASSWORD:?Set NEXUS_DB_PASSWORD in .env}
+      PGSSLMODE: disable
+      NEXUS_ADMIN_PASSWORD: ${NEXUS_ADMIN_PASSWORD:?Set NEXUS_ADMIN_PASSWORD in .env}
+      NEXUS_TLS_MODE: ${NEXUS_TLS_MODE:-off}
+      NEXUS_TLS_DOMAIN: ${NEXUS_TLS_DOMAIN:-}
+      NEXUS_ACME_EMAIL: ${NEXUS_ACME_EMAIL:-}
+      NEXUS_ACME_ACCEPT_TOS: ${NEXUS_ACME_ACCEPT_TOS:-false}
+      NEXUS_ADMIN_ALLOW: ${NEXUS_ADMIN_ALLOW:-}
+      NEXUS_ADMIN_DENY: ${NEXUS_ADMIN_DENY:-}
+      NEXUS_CONFIG_KEY: ${NEXUS_CONFIG_KEY:-}
+      NEXUS_SECURE_COOKIE: ${NEXUS_SECURE_COOKIE:-false}
+      NEXUS_INSTALL_REPO: ${NEXUS_INSTALL_REPO:-zhousj6/XrayNexus}
+      NEXUS_INSTALL_REF: ${NEXUS_INSTALL_REF:-main}
+    ports:
+      - "127.0.0.1:${NEXUS_PORT:-8080}:8080"
+    read_only: true
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    stop_grace_period: 20s
+volumes:
+  postgres-data:
+configs:
+  init-role:
+    content: |
+      \getenv dbpass NEXUS_DB_PASSWORD
+      CREATE ROLE nexus LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD :'dbpass';
+      GRANT CONNECT, CREATE ON DATABASE nexus TO nexus;

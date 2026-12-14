@@ -1,0 +1,318 @@
+package central
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"embed"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+//go:embed *.sql
+var migrationFiles embed.FS
+
+func Migrate(ctx context.Context, db *pgxpool.Pool) error {
+	return pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(791834111);
+            CREATE SCHEMA IF NOT EXISTS control;
+            CREATE TABLE IF NOT EXISTS control.nexus_migrations (
+                version integer PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now()
+            )`); err != nil {
+			return err
+		}
+		var version, count int
+		if err := tx.QueryRow(ctx, "SELECT coalesce(max(version),0),count(*) FROM control.nexus_migrations").Scan(&version, &count); err != nil {
+			return err
+		}
+		migrations, err := migrationFiles.ReadDir(".")
+		if err != nil {
+			return err
+		}
+		if count != version {
+			return errors.New("database migration history is incomplete")
+		}
+		for i, m := range migrations {
+			if m.Name() != fmt.Sprintf("%03d.sql", i+1) {
+				return errors.New("missing migration file")
+			}
+		}
+		if version < 0 || version > len(migrations) {
+			return fmt.Errorf("unsupported schema version %d", version)
+		}
+		for i := version; i < len(migrations); i++ {
+			sql, err := migrationFiles.ReadFile(migrations[i].Name())
+			if err != nil {
+				return err
+			}
+			if _, err := tx.Exec(ctx, string(sql)); err != nil {
+				return fmt.Errorf("migration %d: %w", i+1, err)
+			}
+			if _, err := tx.Exec(ctx, "INSERT INTO control.nexus_migrations(version) VALUES ($1)", i+1); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+type Node struct {
+	ID       uuid.UUID  `json:"id"`
+	Name     string     `json:"name"`
+	Created  time.Time  `json:"created_at"`
+	LastSeen *time.Time `json:"last_seen"`
+	Revoked  bool       `json:"revoked"`
+	Online   bool       `json:"online"`
+	Role     string     `json:"role"`
+	Active   int        `json:"active_connections"`
+	Up       int64      `json:"uplink_bytes"`
+	Down     int64      `json:"downlink_bytes"`
+	Entry    int64      `json:"entry_bytes"`
+	Relay    int64      `json:"relay_bytes"`
+}
+type Bucket struct {
+	At       time.Time `json:"at"`
+	Reported bool      `json:"reported"`
+	Up       int64     `json:"uplink_bytes"`
+	Down     int64     `json:"downlink_bytes"`
+}
+type Operation struct {
+	Revision *int64    `json:"revision,omitempty"`
+	FlowID   *int64    `json:"flow_id,omitempty"`
+	Outcome  *string   `json:"outcome,omitempty"`
+	At       time.Time `json:"at"`
+	Name     string    `json:"node"`
+	Action   string    `json:"action"`
+}
+type Snapshot struct {
+	Now        time.Time   `json:"now"`
+	Nodes      []Node      `json:"nodes"`
+	Series     []Bucket    `json:"series"`
+	Operations []Operation `json:"operations"`
+}
+
+var (
+	errToken    = errors.New("invalid node token")
+	errConflict = errors.New("report ID conflict")
+	errVersion  = errors.New("node already reports through v2 batches")
+)
+
+func (s *Server) changeNode(ctx context.Context, id uuid.UUID, name, action string) (string, error) {
+	token := ""
+	var key []byte
+	if action != "revoke" {
+		token = "nx_" + randomKey()
+		digest := sha256.Sum256([]byte(token))
+		key = digest[:]
+	}
+	err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
+		if action == "create" {
+			if _, err := tx.Exec(ctx, "INSERT INTO control.nodes (id,name,token_sha) VALUES ($1,$2,$3)", id, name, key); err != nil {
+				return err
+			}
+		} else {
+			result, err := tx.Exec(ctx, "UPDATE control.nodes SET token_sha=$1, last_seen=NULL, connections=0 WHERE id=$2", key, id)
+			if err != nil {
+				return err
+			}
+			if _, err := tx.Exec(ctx, "UPDATE control.operations SET outcome='interrupted' WHERE node_id=$1 AND outcome IN ('pending','queued')", id); err != nil {
+				return err
+			}
+			if action == "revoke" {
+				if _, err := tx.Exec(ctx, "UPDATE control.subscriptions SET token_sha=NULL WHERE node_id=$1", id); err != nil {
+					return err
+				}
+				if _, err := tx.Exec(ctx, "UPDATE control.managed SET token_sha=NULL,last_seen=NULL WHERE node_id=$1", id); err != nil {
+					return err
+				}
+			}
+			if result.RowsAffected() != 1 {
+				return pgx.ErrNoRows
+			}
+		}
+		_, err := tx.Exec(ctx, "INSERT INTO control.operations(node_id,action) VALUES ($1,$2)", id, action)
+		return err
+	})
+	if err != nil {
+		return "", err
+	}
+	return token, nil
+}
+
+// Bytes are deltas for a reporting interval, never lifetime counters.
+type Report struct {
+	ID     uuid.UUID `json:"report_id"`
+	Up     int64     `json:"uplink_bytes"`
+	Down   int64     `json:"downlink_bytes"`
+	Active int       `json:"active_connections"`
+}
+
+func (r Report) valid() bool {
+	return r.ID != uuid.Nil && r.Up >= 0 && r.Down >= 0 && r.Up <= 1<<50 && r.Down <= 1<<50 && r.Active >= 0 && r.Active <= 10000000
+}
+
+func (s *Server) ingest(ctx context.Context, token string, report Report) (bool, error) {
+	hash := sha256.Sum256([]byte(token))
+	encoded, _ := json.Marshal(report)
+	digest := sha256.Sum256(encoded)
+	duplicate := false
+	err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
+		// Serialize a node's updates with credential rotation. Different nodes can report concurrently.
+		var node uuid.UUID
+		if err := tx.QueryRow(ctx, "SELECT id FROM control.nodes WHERE token_sha=$1 FOR UPDATE", hash[:]).Scan(&node); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return errToken
+			}
+			return err
+		}
+		// A node migrated to v2 batches keeps v1 only as an idempotent retry
+		// channel. New v1 intervals would double-count bytes the batches
+		// already booked, so they are refused without a receipt; even a
+		// retry acknowledges but writes nothing, leaving the live
+		// connection count to the cursor.
+		var migrated bool
+		if err := tx.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM traffic.cursors WHERE node_id=$1)", node).Scan(&migrated); err != nil {
+			return err
+		}
+		if migrated {
+			var previous []byte
+			if err := tx.QueryRow(ctx, "SELECT digest FROM traffic.receipts WHERE node_id=$1 AND report_id=$2", node, report.ID).Scan(&previous); err != nil {
+				if errors.Is(err, pgx.ErrNoRows) {
+					return errVersion
+				}
+				return err
+			}
+			if !bytes.Equal(previous, digest[:]) {
+				return errConflict
+			}
+			duplicate = true
+			return nil
+		}
+		var at time.Time
+		err := tx.QueryRow(ctx, `INSERT INTO traffic.receipts(node_id,report_id,digest,accepted_at)
+            VALUES ($1,$2,$3,clock_timestamp()) ON CONFLICT DO NOTHING RETURNING accepted_at`, node, report.ID, digest[:]).Scan(&at)
+		if errors.Is(err, pgx.ErrNoRows) {
+			var previous []byte
+			if err := tx.QueryRow(ctx, "SELECT digest FROM traffic.receipts WHERE node_id=$1 AND report_id=$2", node, report.ID).Scan(&previous); err != nil {
+				return err
+			}
+			if !bytes.Equal(previous, digest[:]) {
+				return errConflict
+			}
+			duplicate = true
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if _, err = tx.Exec(ctx, `INSERT INTO traffic.node_hour AS h(node_id,bucket,uplink,downlink) VALUES($1,$2,$3,$4)
+            ON CONFLICT (node_id,bucket) DO UPDATE SET uplink=h.uplink+excluded.uplink, downlink=h.downlink+excluded.downlink`,
+			node, at.UTC().Truncate(time.Hour), report.Up, report.Down); err != nil {
+			return err
+		}
+		// The console's verification heartbeat carries zero traffic and zero
+		// connections because it cannot know the node state; it must prove
+		// reachability without clobbering the live connection count.
+		if report.Up == 0 && report.Down == 0 && report.Active == 0 {
+			_, err = tx.Exec(ctx, "UPDATE control.nodes SET last_seen=$1 WHERE id=$2", at, node)
+			return err
+		}
+		_, err = tx.Exec(ctx, "UPDATE control.nodes SET last_seen=$1, connections=$2 WHERE id=$3", at, report.Active, node)
+		return err
+	})
+	return duplicate, err
+}
+
+func (s *Server) snapshot(ctx context.Context, period string, filter *uuid.UUID) (Snapshot, error) {
+	var result Snapshot
+	result.Nodes = []Node{}
+	result.Operations = []Operation{}
+	err := pgx.BeginTxFunc(ctx, s.db, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
+		if err := tx.QueryRow(ctx, "SELECT now()").Scan(&result.Now); err != nil {
+			return err
+		}
+		result.Now = result.Now.UTC()
+		width, count, unit := time.Hour, 24, "hour"
+		switch period {
+		case "7d":
+			width, count, unit = 24*time.Hour, 7, "day"
+		case "30d":
+			width, count, unit = 24*time.Hour, 30, "day"
+		}
+		start := result.Now.Truncate(width).Add(-time.Duration(count-1) * width)
+		// A v2 node's connection count is only as fresh as its last batch.
+		// Apply the same five-second window as the live view so a stale
+		// snapshot never presents yesterday's snapshot as active.
+		nodes, err := tx.Query(ctx, `SELECT n.id,n.name,n.created_at,n.last_seen,n.token_sha IS NULL,
+            CASE WHEN c.node_id IS NOT NULL AND c.observed_at NOT BETWEEN now()-interval '5 seconds' AND now()+interval '2 seconds'
+             THEN 0 ELSE n.connections END,
+            coalesce(t.up,0)::bigint,coalesce(t.down,0)::bigint,coalesce(t.entry,0)::bigint,coalesce(t.relay,0)::bigint,
+            coalesce(r.role,'unknown') FROM control.nodes n
+            LEFT JOIN (SELECT node_id,sum(uplink) up,sum(downlink) down,sum(entry_bytes) entry,sum(relay_bytes) relay FROM traffic.node_hour WHERE bucket >= $1 GROUP BY node_id) t ON n.id=t.node_id
+            LEFT JOIN LATERAL (SELECT role FROM control.roles WHERE node_id=n.id AND effective<=now() ORDER BY effective DESC LIMIT 1) r ON true
+            LEFT JOIN traffic.cursors c ON c.node_id=n.id
+            ORDER BY n.created_at DESC,n.id`, start)
+		if err != nil {
+			return err
+		}
+		for nodes.Next() {
+			var n Node
+			if err = nodes.Scan(&n.ID, &n.Name, &n.Created, &n.LastSeen, &n.Revoked, &n.Active, &n.Up, &n.Down, &n.Entry, &n.Relay, &n.Role); err != nil {
+				return err
+			}
+			n.Online = !n.Revoked && n.LastSeen != nil && result.Now.Sub(*n.LastSeen) < 90*time.Second
+			if !n.Online {
+				n.Active = 0
+			}
+			result.Nodes = append(result.Nodes, n)
+		}
+		if err = nodes.Err(); err != nil {
+			return err
+		}
+		result.Series = make([]Bucket, count)
+		for i := range result.Series {
+			result.Series[i].At = start.Add(time.Duration(i) * width)
+		}
+		series, err := tx.Query(ctx, `SELECT date_trunc($1::text,bucket,'UTC'),sum(uplink)::bigint,sum(downlink)::bigint
+          FROM traffic.node_hour WHERE bucket >= $2 AND ($3::uuid IS NULL OR node_id=$3)
+          GROUP BY 1 ORDER BY 1`, unit, start, filter)
+		if err != nil {
+			return err
+		}
+		for series.Next() {
+			var b Bucket
+			if err = series.Scan(&b.At, &b.Up, &b.Down); err != nil {
+				return err
+			}
+			i := int(b.At.Sub(start) / width)
+			if i >= 0 && i < count {
+				result.Series[i].Reported = true
+				result.Series[i].Up = b.Up
+				result.Series[i].Down = b.Down
+			}
+		}
+		if err = series.Err(); err != nil {
+			return err
+		}
+		ops, err := tx.Query(ctx, `SELECT op.at,n.name,op.action,op.flow_id,op.revision,
+ CASE WHEN op.outcome IN ('pending','queued') AND op.expires_at<=now() THEN 'expired' ELSE op.outcome END FROM control.operations op JOIN control.nodes n ON n.id=op.node_id ORDER BY op.id DESC LIMIT 50`)
+		if err != nil {
+			return err
+		}
+		for ops.Next() {
+			var op Operation
+			if err = ops.Scan(&op.At, &op.Name, &op.Action, &op.FlowID, &op.Revision, &op.Outcome); err != nil {
+				return err
+			}
+			result.Operations = append(result.Operations, op)
+		}
+		return ops.Err()
+	})
+	return result, err
+}

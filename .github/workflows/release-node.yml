@@ -1,0 +1,91 @@
+# Build the bundled-core node binary for both architectures and publish the
+# release assets that scripts/install.sh bootstraps nodes from:
+#   dist/nexus-node-linux-<arch> and dist/SHA256SUMS (relative paths inside dist/).
+# Tag-triggered runs publish the pushed tag; manual runs take an existing tag.
+name: Nexus node release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing git tag to publish (e.g. v1.2.3)'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build linux ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 55
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: amd64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    env:
+      XRAY_SOURCE: ${{ github.workspace }}/../core-${{ matrix.arch }}
+      GOARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - name: Clone pinned Xray-core
+        run: |
+          git clone --quiet --depth 1 --branch v26.11.9 https://github.com/XTLS/Xray-core.git "$XRAY_SOURCE"
+      - name: Build node binary
+        run: |
+          scripts/build-core.sh
+          scripts/build-node.sh "$PWD/dist/nexus-node-linux-$GOARCH"
+          ls -l dist
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nexus-node-linux-${{ matrix.arch }}
+          path: dist/nexus-node-linux-${{ matrix.arch }}
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: Publish GitHub release
+    needs: build
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+          path: dist
+      - name: Generate SHA256SUMS
+        run: |
+          cd dist
+          sha256sum nexus-node-linux-* > SHA256SUMS
+          cat SHA256SUMS
+      - name: Publish release assets
+        run: |
+          if [ -z "$TAG" ]; then
+            echo "No tag resolved: push a v* tag or pass the tag input" >&2
+            exit 1
+          fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists; uploading assets with --clobber"
+          else
+            gh release create "$TAG" --generate-notes
+          fi
+          gh release upload "$TAG" --clobber dist/nexus-node-linux-* dist/SHA256SUMS

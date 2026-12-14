@@ -1,0 +1,39 @@
+[Unit]
+Description=Xray Nexus independent core supervisor
+Wants=network-online.target xray-nexus-agent.service
+After=network-online.target xray-nexus-agent.service
+StartLimitIntervalSec=120
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=xray-nexus
+Group=xray-nexus
+UMask=0077
+StateDirectory=xray-nexus
+StateDirectoryMode=0700
+EnvironmentFile=/etc/xray-nexus/node.env
+Environment=NEXUS_STATE=/var/lib/xray-nexus
+LoadCredential=controller:/etc/xray-nexus/controller.token
+Environment=NEXUS_CONTROL_TOKEN_FILE=%d/controller
+WorkingDirectory=/var/lib/xray-nexus
+ExecStart=/opt/xray-nexus/nexus-node supervise
+Restart=on-failure
+RestartSec=5s
+KillMode=mixed
+TimeoutStopSec=35s
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

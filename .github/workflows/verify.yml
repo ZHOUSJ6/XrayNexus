@@ -1,0 +1,70 @@
+name: Nexus verification
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  linux:
+    name: Linux ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 55
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: amd64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    env:
+      XRAY_SOURCE: ${{ github.workspace }}/../core-${{ matrix.arch }}
+      GOARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Build web assets
+        run: |
+          npm --prefix web ci
+          npm --prefix web run build
+      - name: Verify dependencies and unit tests
+        run: |
+          go mod verify
+          go vet ./...
+          go test -race -count=1 ./...
+          go test -race -count=1 -tags standalone ./internal/central
+      - name: Build on the native runner
+        run: |
+          test "$(go env GOHOSTARCH)" = "$GOARCH"
+          git clone --depth 1 --branch v26.11.9 https://github.com/XTLS/Xray-core.git "$XRAY_SOURCE"
+          scripts/build-core.sh
+          scripts/build-node.sh
+          scripts/build-standalone.sh "$PWD/bin/xray-nexus-linux-$GOARCH"
+          CGO_ENABLED=0 go build -trimpath -o "bin/nexus-update-linux-$GOARCH" ./cmd/update
+          sha256sum bin/*
+      - name: Test accounting, recovery and operator workflows
+        run: |
+          scripts/test-splice.sh
+          scripts/test-core.sh
+          NODE_BIN="$PWD/bin/nexus-node-linux-$GOARCH" scripts/test-pipeline.sh
+          NEXUS_TEST_STORAGE=1 scripts/test-pipeline.sh
+          scripts/test-standalone.sh "$PWD/bin/xray-nexus-linux-$GOARCH"
+          NEXUS_TEST_INSTALL_SINGLE=1 python3 scripts/check-install.py
+      - name: Compose, persisted data and encrypted backup
+        env:
+          NEXUS_TEST_BACKUP: "1"
+          NEXUS_TEST_UI: ${{ matrix.arch == 'amd64' && '1' || '0' }}
+        run: |
+          docker build -t nexus-ci:local .
+          scripts/docker-smoke.sh nexus-ci:local

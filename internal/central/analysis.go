@@ -1,0 +1,331 @@
+package central
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/csv"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+	"unicode"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+)
+
+var fields = map[string]string{
+	"country": "coalesce(m.source_geo->>'country','')", "region": "coalesce(m.source_geo->>'region','')", "isp": "coalesce(m.source_geo->>'isp','')", "asn": "coalesce(m.source_geo->>'asn','')", "target_country": "coalesce(m.target_geo->>'country','')", "target_region": "coalesce(m.target_geo->>'region','')", "target_isp": "coalesce(m.target_geo->>'isp','')", "target_asn": "coalesce(m.target_geo->>'asn','')", "rule_id": "m.rule_id", "rule_version": "m.rule_version",
+	"source_ip": "m.source_ip", "user_id": "m.user_id", "domain": "m.domain", "target_ip": "m.target_ip",
+	// identity is the administrator-linked alias of a node-local user
+	// pseudonym; unlinked users yield an empty label and fold into unknown.
+	"identity": "coalesce(i.alias,'')",
+	"category": "m.category", "service": "m.service", "network": "m.network", "inbound": "m.inbound", "outbound": "m.outbound",
+	"node": "m.node_id::text", "minute": "to_char(m.bucket AT TIME ZONE 'UTC','YYYY-MM-DD HH24:MI')",
+	"hour": "to_char(m.bucket AT TIME ZONE 'UTC','YYYY-MM-DD HH24:00')", "day": "to_char(m.bucket AT TIME ZONE 'UTC','YYYY-MM-DD')",
+	"month": "to_char(m.bucket AT TIME ZONE 'UTC','YYYY-MM')",
+}
+var metricSQL = map[string]string{"total": "(up+down)", "up": "up", "down": "down", "starts": "starts"}
+
+type filter struct {
+	Group  []string          `json:"group"`
+	Start  time.Time         `json:"start"`
+	End    time.Time         `json:"end"`
+	Metric string            `json:"metric"`
+	Limit  int               `json:"limit"`
+	Values map[string]string `json:"filters"`
+	Search string            `json:"search"`
+}
+
+var errQuery = errors.New("invalid query")
+
+func parseFilter(v url.Values, now time.Time) (filter, error) {
+	now = now.UTC()
+	day := now.Truncate(24 * time.Hour)
+	f := filter{Group: strings.Split(v.Get("group"), ","), End: now.Truncate(time.Minute).Add(time.Minute), Metric: v.Get("sort"), Limit: 20, Values: map[string]string{}, Search: strings.TrimSpace(v.Get("q"))}
+	if v.Get("group") == "" {
+		f.Group = []string{"source_ip"}
+	}
+	if f.Metric == "" {
+		f.Metric = "total"
+	}
+	if metricSQL[f.Metric] == "" || len(f.Search) > 253 || len(f.Group) > 4 {
+		return f, errQuery
+	}
+	used := map[string]bool{}
+	for _, column := range f.Group {
+		if fields[column] == "" || used[column] {
+			return f, errQuery
+		}
+		used[column] = true
+	}
+	if n := v.Get("limit"); n != "" {
+		limit, err := strconv.Atoi(n)
+		if err != nil || limit < 1 || limit > 1440 {
+			return f, errQuery
+		}
+		f.Limit = limit
+	}
+	switch v.Get("period") {
+	case "", "24h":
+		f.Start = f.End.Add(-24 * time.Hour)
+	case "today":
+		f.Start = day
+	case "7d":
+		f.Start = day.AddDate(0, 0, -6)
+	case "30d":
+		f.Start = day.AddDate(0, 0, -29)
+	case "month":
+		f.Start = day.AddDate(0, 0, 1-day.Day())
+	case "custom":
+		var err error
+		f.Start, err = time.Parse(time.RFC3339, v.Get("start"))
+		if err != nil {
+			return f, errQuery
+		}
+		f.End, err = time.Parse(time.RFC3339, v.Get("end"))
+		if err != nil {
+			return f, errQuery
+		}
+		f.Start = f.Start.UTC()
+		f.End = f.End.UTC()
+		if !f.Start.Before(f.End) || f.End.Sub(f.Start) > 366*24*time.Hour || f.Start != f.Start.Truncate(time.Minute) || f.End != f.End.Truncate(time.Minute) {
+			return f, errQuery
+		}
+	default:
+		return f, errQuery
+	}
+	for key, values := range v {
+		if len(values) != 1 || len(values[0]) > 512 || strings.IndexFunc(values[0], unicode.IsControl) >= 0 {
+			return f, errQuery
+		}
+		switch key {
+		case "group", "sort", "limit", "period", "q", "format", "start", "end":
+			continue
+		}
+		name, ok := strings.CutPrefix(key, "f.")
+		if !ok || fields[name] == "" {
+			return f, errQuery
+		}
+		if name == "node" && uuid.Validate(values[0]) != nil {
+			return f, errQuery
+		}
+		f.Values[name] = values[0]
+	}
+	return f, nil
+}
+
+type resultRow struct {
+	Keys    []string  `json:"keys"`
+	Kind    string    `json:"kind"`
+	Up      int64     `json:"uplink_bytes"`
+	Down    int64     `json:"downlink_bytes"`
+	Starts  int64     `json:"starts"`
+	Partial bool      `json:"partial"`
+	First   time.Time `json:"first_at"`
+	Last    time.Time `json:"last_at"`
+	Share   float64   `json:"share"`
+}
+
+func (row resultRow) value(metric string) int64 {
+	switch metric {
+	case "up":
+		return row.Up
+	case "down":
+		return row.Down
+	case "starts":
+		return row.Starts
+	}
+	return row.Up + row.Down
+}
+
+type analysisResult struct {
+	Precision string `json:"precision"`
+	filter
+	Rows   []resultRow `json:"rows"`
+	Up     int64       `json:"uplink_bytes"`
+	Down   int64       `json:"downlink_bytes"`
+	Starts int64       `json:"starts"`
+	Gaps   int         `json:"gaps"`
+}
+
+// Every identifier/expression comes from a fixed allowlist. Values are bind
+// parameters. Fold overflow in SQL so totals include the entire population.
+func (f filter) query() (string, []any) {
+	var columns []string
+	for _, key := range f.Group {
+		columns = append(columns, fields[key])
+	}
+	args := []any{f.Start, f.End, f.Limit}
+	where := "m.bucket >= $1 AND m.bucket < $2"
+	for k, v := range f.Values {
+		args = append(args, v)
+		where += fmt.Sprintf(" AND %s=$%d", fields[k], len(args))
+	}
+	if f.Search != "" {
+		args = append(args, f.Search)
+		where += fmt.Sprintf(" AND strpos(lower(concat_ws(' ',m.source_ip,m.user_id,m.domain,m.target_ip,m.inbound,m.outbound,m.category,m.service,m.network)),lower($%d))>0", len(args))
+	}
+	metric := metricSQL[f.Metric]
+	// Only carry the identity join when a group or filter actually uses it,
+	// so the common path keeps scanning traffic.minute alone.
+	identity := false
+	for _, key := range f.Group {
+		if key == "identity" {
+			identity = true
+			break
+		}
+	}
+	if _, ok := f.Values["identity"]; ok {
+		identity = true
+	}
+	source := " FROM traffic.minute m"
+	if identity {
+		source = " FROM traffic.minute m LEFT JOIN control.identities i ON i.node_id=m.node_id AND i.user_id=m.user_id"
+	}
+	order := "kind," + metric + " DESC,labels"
+	if len(f.Group) == 1 {
+		switch f.Group[0] {
+		case "minute", "hour", "day", "month":
+			order = "kind,labels"
+		}
+	}
+	return `WITH groups AS (
+ SELECT ARRAY[` + strings.Join(columns, ",") + `]::text[] labels,sum(m.uplink) up,sum(m.downlink) down,
+ sum(m.starts) starts,bool_or(m.partial) partial,min(m.first_at) first_at,max(m.last_at) last_at` + source + ` WHERE ` + where + ` GROUP BY 1
+ ), ranked AS (
+ SELECT *, row_number() OVER(PARTITION BY ''=ANY(labels) ORDER BY ` + metric + ` DESC,labels) rn FROM groups
+ ), folded AS (
+ SELECT CASE WHEN rn<=$3 THEN labels ELSE ARRAY[]::text[] END labels,
+ CASE WHEN ''=ANY(labels) THEN CASE WHEN rn<=$3 THEN 'unknown' ELSE 'unknown_remainder' END
+ WHEN rn>$3 THEN 'other' ELSE 'known' END kind,
+ sum(up) up,sum(down) down,sum(starts) starts,bool_or(partial) partial,min(first_at) first_at,max(last_at) last_at
+ FROM ranked GROUP BY 1,2
+ )
+ SELECT labels,kind,up::bigint,down::bigint,starts::bigint,partial,first_at,last_at
+ FROM folded ORDER BY ` + order, args
+}
+
+func (s *Server) analyze(ctx context.Context, f filter) (analysisResult, error) {
+	result := analysisResult{filter: f, Rows: []resultRow{}}
+	err := pgx.BeginTxFunc(ctx, s.db, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
+		precision, err := storedPrecision(ctx, tx, f)
+		if err != nil {
+			return err
+		}
+		result.Precision = precision
+		sql, args := f.query()
+		rows, err := tx.Query(ctx, sql, args...)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		var denominator int64
+		for rows.Next() {
+			var r resultRow
+			if err := rows.Scan(&r.Keys, &r.Kind, &r.Up, &r.Down, &r.Starts, &r.Partial, &r.First, &r.Last); err != nil {
+				return err
+			}
+			result.Rows = append(result.Rows, r)
+			denominator += r.value(f.Metric)
+			result.Up += r.Up
+			result.Down += r.Down
+			result.Starts += r.Starts
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		if denominator > 0 {
+			for i, r := range result.Rows {
+				result.Rows[i].Share = float64(r.value(f.Metric)) / float64(denominator)
+			}
+		}
+		return tx.QueryRow(ctx, `SELECT count(*) FROM traffic.gaps WHERE observed_at>=$1 AND observed_at<$2 AND ($3='' OR node_id::text=$3)`, f.Start, f.End, f.Values["node"]).Scan(&result.Gaps)
+	})
+	return result, err
+}
+
+func (s *Server) analysis(w http.ResponseWriter, r *http.Request) {
+	v := r.URL.Query()
+	f, err := parseFilter(v, time.Now())
+	if err != nil || v.Get("format") != "" && v.Get("format") != "csv" && v.Get("format") != "masked" {
+		fail(w, 400, "请检查筛选、分组、排序和时间范围")
+		return
+	}
+	result, err := s.analyze(r.Context(), f)
+	if errors.Is(err, errPrecision) {
+		fail(w, 422, "所选历史仅保留更粗粒度，请使用整日范围和日或月分组")
+		return
+	}
+	if err != nil {
+		fail(w, 503, "暂时无法完成分析")
+		return
+	}
+	if v.Get("format") == "masked" {
+		maskAnalysis(&result)
+		exportAnalysis(w, result, "redacted")
+		return
+	}
+	if v.Get("format") == "csv" {
+		exportAnalysis(w, result, v.Encode())
+		return
+	}
+	reply(w, 200, result)
+}
+func safeCell(s string) string {
+	if strings.HasPrefix(s, "\t") || strings.HasPrefix(s, "\r") || strings.HasPrefix(s, "\n") {
+		return "'" + s
+	}
+	for _, r := range strings.TrimSpace(s) {
+		if strings.ContainsRune("=+-@＝＋－＠", r) {
+			return "'" + s
+		}
+		break
+	}
+	return s
+}
+func exportAnalysis(w http.ResponseWriter, result analysisResult, filters string) {
+	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
+	w.Header().Set("Content-Disposition", `attachment; filename="nexus-traffic.csv"`)
+	w.Write([]byte("\xef\xbb\xbf"))
+	writer := csv.NewWriter(w)
+	defer writer.Flush()
+	writer.Write(append(append([]string{}, result.Group...), "kind", "uplink_B", "downlink_B", "total_B", "starts", "share", "partial", "first_utc", "last_utc", "start_utc", "end_utc", "node_gaps", "precision", "filters"))
+	for _, r := range result.Rows {
+		fields := make([]string, len(result.Group))
+		for i, k := range r.Keys {
+			fields[i] = safeCell(k)
+		}
+		writer.Write(append(fields, r.Kind, fmt.Sprint(r.Up), fmt.Sprint(r.Down), fmt.Sprint(r.Up+r.Down), fmt.Sprint(r.Starts),
+			strconv.FormatFloat(r.Share, 'g', -1, 64), fmt.Sprint(r.Partial), r.First.UTC().Format(time.RFC3339Nano), r.Last.UTC().Format(time.RFC3339Nano),
+			result.Start.Format(time.RFC3339), result.End.Format(time.RFC3339), fmt.Sprint(result.Gaps), result.Precision, safeCell(filters)))
+	}
+}
+
+// Use a new key per file so deterministic labels cannot be joined across exports.
+func maskAnalysis(result *analysisResult) {
+	var key [32]byte
+	rand.Read(key[:])
+	for i, r := range result.Rows {
+		for j, value := range r.Keys {
+			if value == "" {
+				continue
+			}
+			switch result.Group[j] {
+			case "month", "day", "hour", "minute", "network":
+				continue
+			}
+			mac := hmac.New(sha256.New, key[:])
+			mac.Write([]byte(result.Group[j] + "\x00" + value))
+			r.Keys[j] = "hidden-" + hex.EncodeToString(mac.Sum(nil)[:8])
+		}
+		result.Rows[i].First = r.First.UTC().Truncate(24 * time.Hour)
+		result.Rows[i].Last = r.Last.UTC().Truncate(24 * time.Hour)
+	}
+}

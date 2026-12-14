@@ -1,0 +1,955 @@
+<script setup lang="ts">
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import {
+  Activity,
+  Download,
+  Pause,
+  Play,
+  Plus,
+  Search,
+  Shield,
+  SlidersHorizontal,
+  Trash2,
+  X,
+} from '@lucide/vue'
+import TrendChart from '../components/TrendChart.vue'
+import ModalDrawer from '../components/ModalDrawer.vue'
+import {
+  api,
+  ApiError,
+  bytes,
+  dateTime,
+  duration,
+  geoText,
+  speed,
+  total,
+  type AnalysisReport,
+  type AnalysisRow,
+  type LiveFlow,
+  type LiveNode,
+  type NodeInfo,
+  type Point,
+  type RangeHandoff,
+  type SubjectLink,
+} from '../lib/api'
+
+const props = defineProps<{
+  nodes: NodeInfo[]
+  standalone?: boolean
+  dark: boolean
+  initialTab?: 'analysis' | 'live' | 'rules'
+  handoff?: RangeHandoff
+  tick: string
+}>()
+
+const emit = defineEmits<{
+  expired: []
+  openPolicy: [link: SubjectLink]
+}>()
+
+const tab = ref<'analysis' | 'live' | 'rules'>(props.initialTab || 'analysis')
+
+// ==================== TAB 1: MULTI-DIM ANALYSIS ====================
+const QUICK_DIMS = [
+  { id: 'category', label: '业务类型' },
+  { id: 'service', label: '细分服务' },
+  { id: 'domain', label: '目标域名' },
+  { id: 'source_ip', label: '来源 IP' },
+  { id: 'identity', label: '用户身份' },
+  { id: 'user_id', label: '用户标识' },
+  { id: 'inbound', label: '入站' },
+  { id: 'outbound', label: '出站' },
+  { id: 'country', label: '国家/地区' },
+]
+
+const ALL_DIMS: Record<string, string> = {
+  category: '业务类型',
+  service: '细分服务',
+  domain: '目标域名',
+  source_ip: '来源 IP',
+  identity: '用户身份',
+  user_id: '用户标识',
+  target_ip: '目标 IP',
+  inbound: '入站',
+  outbound: '出站',
+  network: '传输协议',
+  country: '来源国家',
+  region: '来源省份',
+  isp: '运营商',
+  asn: 'ASN',
+  node: '节点',
+  hour: '小时',
+  day: '自然日',
+  month: '月份',
+}
+
+const DRILL_NEXT: Record<string, string> = {
+  category: 'service',
+  service: 'domain',
+  domain: 'source_ip',
+  source_ip: 'domain',
+  identity: 'source_ip',
+  user_id: 'source_ip',
+  inbound: 'source_ip',
+  outbound: 'category',
+  country: 'source_ip',
+}
+
+const nodeFilter = ref(props.handoff?.node || '')
+const period = ref<'today' | '24h' | '7d' | '30d' | 'month' | 'custom'>(
+  props.handoff?.start && props.handoff?.end ? 'custom' : '24h',
+)
+const customStart = ref(props.handoff?.start || new Date(Date.now() - 86400_000).toISOString().slice(0, 16))
+const customEnd = ref(props.handoff?.end || new Date().toISOString().slice(0, 16))
+const group1 = ref(props.handoff?.group || 'category')
+const group2 = ref('')
+const sortBy = ref<'total' | 'down' | 'up' | 'starts'>('total')
+const limit = ref(20)
+const search = ref('')
+const filters = ref<Record<string, string>>({})
+const handoffNote = ref(props.handoff?.note || '')
+
+const report = ref<AnalysisReport>()
+const analysisBusy = ref(false)
+const analysisErr = ref('')
+
+const chartGrain = ref<'hour' | 'day'>('hour')
+const chartReport = ref<AnalysisReport>()
+
+function applyHandoff(h?: RangeHandoff) {
+  if (!h) return
+  if (h.node !== undefined) nodeFilter.value = h.node
+  if (h.group) group1.value = h.group
+  if (h.start && h.end) {
+    period.value = 'custom'
+    customStart.value = h.start
+    customEnd.value = h.end
+  }
+  handoffNote.value = h.note || ''
+}
+
+watch(() => props.handoff, applyHandoff)
+watch(
+  () => props.initialTab,
+  (v) => {
+    if (v) tab.value = v
+  },
+)
+
+function buildQuery(extra: Record<string, string>) {
+  const q = new URLSearchParams({ period: period.value, ...extra })
+  if (search.value.trim()) q.set('q', search.value.trim())
+  if (nodeFilter.value) q.set('f.node', nodeFilter.value)
+  for (const [k, v] of Object.entries(filters.value)) q.set('f.' + k, v)
+  if (period.value === 'custom') {
+    q.set('start', customStart.value + ':00Z')
+    q.set('end', customEnd.value + ':00Z')
+  }
+  return q
+}
+
+const activeGroups = computed(() =>
+  group2.value && group2.value !== group1.value ? `${group1.value},${group2.value}` : group1.value,
+)
+
+let aSeq = 0
+async function loadAnalysis() {
+  if (tab.value !== 'analysis') return
+  const id = ++aSeq
+  analysisBusy.value = true
+  try {
+    const q = buildQuery({ group: activeGroups.value, sort: sortBy.value, limit: String(limit.value) })
+    const res = await api<AnalysisReport>('analysis?' + q)
+    if (id !== aSeq) return
+    report.value = res
+    analysisErr.value = ''
+  } catch (e) {
+    if (id !== aSeq) return
+    if (e instanceof ApiError && e.status === 401) emit('expired')
+    else analysisErr.value = (e as Error).message
+  } finally {
+    if (id === aSeq) analysisBusy.value = false
+  }
+}
+
+let cSeq = 0
+function preferredGrain(): 'hour' | 'day' {
+  if (period.value === 'custom') {
+    const hrs = (Date.parse(customEnd.value + ':00Z') - Date.parse(customStart.value + ':00Z')) / 3600_000
+    return hrs <= 48 ? 'hour' : 'day'
+  }
+  return period.value === 'today' || period.value === '24h' ? 'hour' : 'day'
+}
+
+async function loadTrend() {
+  if (tab.value !== 'analysis') return
+  const id = ++cSeq
+  chartGrain.value = preferredGrain()
+  try {
+    const q = buildQuery({ group: chartGrain.value, limit: '1440' })
+    const res = await api<AnalysisReport>('analysis?' + q)
+    if (id !== cSeq) return
+    chartReport.value = res
+  } catch (e) {
+    if (id !== cSeq) return
+    if (e instanceof ApiError && e.status === 422 && chartGrain.value === 'hour') {
+      chartGrain.value = 'day'
+      try {
+        const q = buildQuery({ group: 'day', limit: '1440' })
+        const res = await api<AnalysisReport>('analysis?' + q)
+        if (id === cSeq) chartReport.value = res
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+}
+
+const trendPoints = computed<Point[]>(() => {
+  const r = chartReport.value
+  if (!r) return []
+  const hourly = chartGrain.value === 'hour'
+  const step = hourly ? 3600_000 : 86400_000
+  const start = Math.floor(Date.parse(r.start) / step) * step
+  const end = Date.parse(r.end)
+  if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) return []
+  const byKey = new Map<string, AnalysisRow>()
+  for (const row of r.rows) {
+    if (row.keys[0]) byKey.set(row.keys[0], row)
+  }
+  const out: Point[] = []
+  for (let t = start; t < end && out.length < 720; t += step) {
+    const iso = new Date(t).toISOString()
+    const key = hourly ? iso.slice(0, 10) + ' ' + iso.slice(11, 13) + ':00' : iso.slice(0, 10)
+    const hit = byKey.get(key)
+    out.push({
+      at: iso,
+      reported: !!hit,
+      uplink_bytes: hit?.uplink_bytes || 0,
+      downlink_bytes: hit?.downlink_bytes || 0,
+    })
+  }
+  return out
+})
+
+function onPickTrend(at: string) {
+  const begin = Date.parse(at)
+  if (!Number.isFinite(begin)) return
+  const step = chartGrain.value === 'hour' ? 3600_000 : 86400_000
+  const pt = trendPoints.value.find((p) => p.at === at)
+  period.value = 'custom'
+  customStart.value = at.slice(0, 16)
+  customEnd.value = new Date(begin + step).toISOString().slice(0, 16)
+  handoffNote.value = pt && !pt.reported ? '所选时段无节点上报数据（缺失）。' : ''
+}
+
+function drillRow(row: AnalysisRow) {
+  if (row.kind !== 'known' && row.kind !== 'unknown') return
+  const cols = report.value?.group || [group1.value]
+  const nextFilters = { ...filters.value }
+  cols.forEach((col, i) => {
+    if (row.keys[i] !== undefined) nextFilters[col] = row.keys[i]
+  })
+  filters.value = nextFilters
+  const nextDim = DRILL_NEXT[cols[0]]
+  if (nextDim && !nextFilters[nextDim]) {
+    group1.value = nextDim
+    group2.value = ''
+  }
+}
+
+function clearFilter(key: string) {
+  const copy = { ...filters.value }
+  delete copy[key]
+  filters.value = copy
+}
+
+function exportCsv(masked: boolean) {
+  const q = buildQuery({
+    group: activeGroups.value,
+    sort: sortBy.value,
+    limit: String(limit.value),
+    format: masked ? 'masked' : 'csv',
+  })
+  window.location.href = '/api/v1/analysis?' + q
+}
+
+function rowTitle(row: AnalysisRow): string {
+  if (row.kind === 'other') return '其余已知项'
+  if (row.kind === 'unknown_remainder') return '其余未知项'
+  return row.keys.map((k) => k || '未知').join(' · ')
+}
+
+let searchTimer = 0
+watch([tab, nodeFilter, period, customStart, customEnd, group1, group2, sortBy, limit, filters], () => {
+  if (tab.value === 'analysis') {
+    loadAnalysis()
+    loadTrend()
+  }
+})
+watch(search, () => {
+  clearTimeout(searchTimer)
+  searchTimer = window.setTimeout(() => {
+    if (tab.value === 'analysis') {
+      loadAnalysis()
+      loadTrend()
+    }
+  }, 240)
+})
+watch(
+  () => props.tick,
+  () => {
+    if (tab.value === 'analysis') {
+      loadAnalysis()
+      loadTrend()
+    }
+  },
+)
+
+// ==================== TAB 2: LIVE CONNECTIONS ====================
+type FlatFlow = LiveFlow & { nodeId: string; nodeName: string; epoch: string }
+const liveNodes = ref<LiveNode[]>([])
+const livePaused = ref(false)
+const liveNodeFilter = ref('')
+const liveSearch = ref('')
+const liveSort = ref<'rate' | 'bytes' | 'age'>('rate')
+const liveErr = ref('')
+const inspected = ref<FlatFlow>()
+const confirmDrop = ref(false)
+const dropMsg = ref('')
+const dropBusy = ref(false)
+let liveTimer = 0
+let liveSeq = 0
+
+async function loadLive() {
+  if (tab.value !== 'live' || livePaused.value) return
+  const id = ++liveSeq
+  const q = liveNodeFilter.value ? '?node=' + encodeURIComponent(liveNodeFilter.value) : ''
+  try {
+    const res = await api<{ nodes: LiveNode[] }>('live' + q)
+    if (id !== liveSeq) return
+    liveNodes.value = res.nodes || []
+    liveErr.value = ''
+    if (inspected.value) {
+      const still = flatFlows.value.find(
+        (f) => f.nodeId === inspected.value!.nodeId && f.id === inspected.value!.id && f.epoch === inspected.value!.epoch,
+      )
+      if (still) inspected.value = still
+    }
+  } catch (e) {
+    if (id !== liveSeq) return
+    if (e instanceof ApiError && e.status === 401) emit('expired')
+    else liveErr.value = (e as Error).message
+  }
+}
+
+const flatFlows = computed<FlatFlow[]>(() => {
+  const out: FlatFlow[] = []
+  const q = liveSearch.value.trim().toLowerCase()
+  for (const n of liveNodes.value) {
+    if (!n.fresh) continue
+    for (const f of n.flows || []) {
+      const item: FlatFlow = { ...f, nodeId: n.id, nodeName: n.name, epoch: n.epoch }
+      if (q) {
+        const hay = `${n.name} ${f.source_ip} ${f.domain} ${f.target_ip} ${f.user_id} ${f.service} ${f.category} ${f.inbound} ${f.outbound} ${f.network}`.toLowerCase()
+        if (!hay.includes(q)) continue
+      }
+      out.push(item)
+    }
+  }
+  out.sort((a, b) => {
+    if (liveSort.value === 'bytes') return b.downlink + b.uplink - (a.downlink + a.uplink)
+    if (liveSort.value === 'age') return a.started_ms - b.started_ms
+    return b.down_bps + b.up_bps - (a.down_bps + a.up_bps)
+  })
+  return out
+})
+
+const liveSummary = computed(() => {
+  let up = 0
+  let down = 0
+  const ips = new Set<string>()
+  for (const f of flatFlows.value) {
+    up += f.up_bps || 0
+    down += f.down_bps || 0
+    if (f.source_ip) ips.add(f.source_ip)
+  }
+  return { up, down, ips: ips.size, count: flatFlows.value.length }
+})
+
+async function disconnectFlow(f: FlatFlow) {
+  dropBusy.value = true
+  dropMsg.value = ''
+  try {
+    const res = await api<{ operation_id: number }>(`nodes/${f.nodeId}/disconnect`, {
+      epoch: f.epoch,
+      id: f.id,
+    })
+    confirmDrop.value = false
+    dropMsg.value = `已提交断开指令（操作 #${res.operation_id}），等待核心关闭终态确认。`
+  } catch (e) {
+    dropMsg.value = (e as Error).message
+  } finally {
+    dropBusy.value = false
+  }
+}
+
+function startLivePolling() {
+  clearInterval(liveTimer)
+  loadLive()
+  liveTimer = window.setInterval(() => {
+    if (document.visibilityState === 'visible' && tab.value === 'live' && !livePaused.value) loadLive()
+  }, 1000)
+}
+
+// ==================== TAB 3: RULES & RETENTION ====================
+interface RuleItem {
+  id: string
+  match: string
+  pattern: string
+  priority: number
+  category: string
+  service: string
+}
+const rules = ref<RuleItem[]>([])
+const ruleVersion = ref('')
+const hasGeosite = ref(false)
+const hasGeo = ref(false)
+const rulesBusy = ref(false)
+const rulesNotice = ref('')
+const rulesErr = ref('')
+
+const retention = ref({ minute_days: 7, hour_days: 90, receipt_days: 14, last_run: '' as string | null })
+const retNotice = ref('')
+const retErr = ref('')
+const retBusy = ref(false)
+
+async function loadRulesAndRetention() {
+  if (props.standalone) return
+  try {
+    const [cls, ret] = await Promise.all([
+      api<{ version: string; rules: RuleItem[]; geosite: boolean; geo: boolean }>('classification'),
+      api<{ minute_days: number; hour_days: number; receipt_days: number; last_run: string | null }>('retention'),
+    ])
+    rules.value = cls.rules || []
+    ruleVersion.value = cls.version
+    hasGeosite.value = cls.geosite
+    hasGeo.value = cls.geo
+    retention.value = ret
+  } catch (e) {
+    if (e instanceof ApiError && e.status === 401) emit('expired')
+  }
+}
+
+function addRule() {
+  rules.value.unshift({
+    id: 'custom-' + Math.random().toString(36).slice(2, 7),
+    match: 'suffix',
+    pattern: '',
+    priority: 100,
+    category: '自定义',
+    service: '',
+  })
+}
+
+async function saveRules() {
+  rulesBusy.value = true
+  rulesErr.value = ''
+  rulesNotice.value = ''
+  try {
+    const res = await api<{ version: string }>('classification', {
+      version: ruleVersion.value,
+      rules: rules.value,
+    })
+    ruleVersion.value = res.version
+    rulesNotice.value = '规则已生效（仅影响新入账流量，历史不改写）'
+  } catch (e) {
+    rulesErr.value = (e as Error).message
+  } finally {
+    rulesBusy.value = false
+  }
+}
+
+async function saveRetention() {
+  retBusy.value = true
+  retErr.value = ''
+  retNotice.value = ''
+  try {
+    const res = await api<typeof retention.value>('retention', {
+      minute_days: retention.value.minute_days,
+      hour_days: retention.value.hour_days,
+      receipt_days: retention.value.receipt_days,
+      confirm: true,
+    })
+    retention.value = res
+    retNotice.value = '数据保留策略已更新并执行维护'
+  } catch (e) {
+    retErr.value = (e as Error).message
+  } finally {
+    retBusy.value = false
+  }
+}
+
+watch(tab, (t) => {
+  if (t === 'analysis') {
+    loadAnalysis()
+    loadTrend()
+  } else if (t === 'live') {
+    startLivePolling()
+  } else if (t === 'rules') {
+    loadRulesAndRetention()
+  }
+})
+watch(liveNodeFilter, loadLive)
+
+onMounted(() => {
+  if (tab.value === 'analysis') {
+    loadAnalysis()
+    loadTrend()
+  } else if (tab.value === 'live') {
+    startLivePolling()
+  } else {
+    loadRulesAndRetention()
+  }
+})
+onBeforeUnmount(() => {
+  clearInterval(liveTimer)
+  clearTimeout(searchTimer)
+})
+</script>
+
+<template>
+  <!-- Sub-tab Bar -->
+  <div class="toolbar">
+    <div class="segmented" role="tablist">
+      <button role="tab" :aria-selected="tab === 'analysis'" :class="{ active: tab === 'analysis' }" @click="tab = 'analysis'">
+        多维分析
+      </button>
+      <button role="tab" :aria-selected="tab === 'live'" :class="{ active: tab === 'live' }" @click="tab = 'live'">
+        实时连接
+      </button>
+      <button
+        v-if="!standalone"
+        role="tab"
+        :aria-selected="tab === 'rules'"
+        :class="{ active: tab === 'rules' }"
+        @click="tab = 'rules'"
+      >
+        分类与保留
+      </button>
+    </div>
+
+    <div class="spacer"></div>
+
+    <template v-if="tab === 'analysis'">
+      <button class="btn btn-sm" @click="exportCsv(false)"><Download :size="14" />导出 CSV</button>
+      <button class="btn-ghost btn-sm" @click="exportCsv(true)">脱敏导出</button>
+    </template>
+    <template v-else-if="tab === 'live'">
+      <button class="btn btn-sm" @click="livePaused = !livePaused">
+        <Play v-if="livePaused" :size="14" /><Pause v-else :size="14" />
+        {{ livePaused ? '恢复刷新' : '暂停刷新' }}
+      </button>
+    </template>
+  </div>
+
+  <!-- ==================== MULTI-DIM ANALYSIS ==================== -->
+  <template v-if="tab === 'analysis'">
+    <!-- Quick Dimension Pills -->
+    <div class="pills" aria-label="快捷分析维度">
+      <button
+        v-for="d in QUICK_DIMS"
+        :key="d.id"
+        class="pill"
+        :class="{ active: group1 === d.id }"
+        @click="group1 = d.id"
+      >
+        {{ d.label }}
+      </button>
+    </div>
+
+    <!-- Filter Controls -->
+    <div class="card card-tight">
+      <div class="toolbar">
+        <select class="select" aria-label="选择节点" v-model="nodeFilter">
+          <option value="">全部节点</option>
+          <option v-for="n in nodes" :key="n.id" :value="n.id">{{ n.name }}</option>
+        </select>
+
+        <select class="select" aria-label="时间范围" v-model="period">
+          <option value="today">今日 (UTC)</option>
+          <option value="24h">近 24 小时</option>
+          <option value="7d">近 7 天</option>
+          <option value="30d">近 30 天</option>
+          <option value="month">本月</option>
+          <option value="custom">自定义 UTC</option>
+        </select>
+
+        <select class="select" aria-label="交叉维度" v-model="group2">
+          <option value="">不交叉</option>
+          <option v-for="(lbl, id) in ALL_DIMS" :key="id" :value="id" :disabled="id === group1">× {{ lbl }}</option>
+        </select>
+
+        <select class="select" aria-label="排序指标" v-model="sortBy">
+          <option value="total">按总流量</option>
+          <option value="down">按下载</option>
+          <option value="up">按上传</option>
+          <option value="starts">按连接数</option>
+        </select>
+
+        <div class="search-box">
+          <Search :size="14" />
+          <input v-model="search" class="input" aria-label="搜索维度" placeholder="搜索 IP、域名、服务…" />
+        </div>
+      </div>
+
+      <div v-if="period === 'custom'" class="toolbar" style="margin-top: 10px">
+        <input v-model="customStart" type="datetime-local" class="input" style="width: auto" aria-label="开始 UTC" />
+        <span class="field-hint">至</span>
+        <input v-model="customEnd" type="datetime-local" class="input" style="width: auto" aria-label="结束 UTC" />
+      </div>
+
+      <div v-if="Object.keys(filters).length" class="chips" style="margin-top: 10px">
+        <button v-for="(val, key) in filters" :key="key" class="chip" @click="clearFilter(key)">
+          {{ ALL_DIMS[key] || key }}: {{ val || '未知' }} <X :size="12" />
+        </button>
+      </div>
+    </div>
+
+    <div v-if="handoffNote" class="banner warn">
+      <span>{{ handoffNote }}</span>
+      <button class="btn-ghost btn-sm" @click="handoffNote = ''">知道了</button>
+    </div>
+    <div v-if="analysisErr" class="banner danger" role="alert">{{ analysisErr }}</div>
+
+    <!-- Integrated Trend Chart -->
+    <section class="card card-tight">
+      <div class="card-head" style="margin-bottom: 8px">
+        <div>
+          <h2 class="card-title">趋势分布</h2>
+          <p class="card-sub">
+            {{ chartGrain === 'hour' ? '按小时' : '按自然日' }} · 橙色刻度为无上报缺失时段 · 点击时段缩窄范围
+          </p>
+        </div>
+      </div>
+      <TrendChart
+        v-if="trendPoints.some((p) => p.reported)"
+        :points="trendPoints"
+        :hourly="chartGrain === 'hour'"
+        :dark="dark"
+        :height="196"
+        clickable
+        @pick="onPickTrend"
+      />
+      <div v-else class="empty" style="padding: 24px 0">
+        <h3>当前筛选范围内暂无趋势数据</h3>
+      </div>
+    </section>
+
+    <!-- Breakdown List -->
+    <section class="card">
+      <div v-if="report" class="toolbar" style="margin-bottom: 14px">
+        <div class="pills num">
+          <span class="tag accent">总量 {{ bytes(total(report)) }}</span>
+          <span class="tag">下载 {{ bytes(report.downlink_bytes) }}</span>
+          <span class="tag">上传 {{ bytes(report.uplink_bytes) }}</span>
+          <span class="tag">新建 {{ report.starts }}</span>
+          <span v-if="report.gaps" class="tag warn">缺口 {{ report.gaps }}</span>
+        </div>
+        <div class="spacer"></div>
+        <select class="select" aria-label="排行条数" v-model.number="limit">
+          <option :value="10">Top 10</option>
+          <option :value="20">Top 20</option>
+          <option :value="50">Top 50</option>
+        </select>
+      </div>
+
+      <div v-if="!report?.rows.length" class="empty">
+        <h3>{{ analysisBusy ? '正在汇总…' : '暂无匹配流量记录' }}</h3>
+      </div>
+
+      <div v-else class="list">
+        <button
+          v-for="(row, idx) in report.rows"
+          :key="idx"
+          class="list-row clickable breakdown-row"
+          :disabled="row.kind === 'other' || row.kind === 'unknown_remainder'"
+          @click="drillRow(row)"
+        >
+          <div class="row-main">
+            <div class="row-title">
+              <span :class="{ mono: group1 === 'source_ip' || group1 === 'domain' || group1 === 'user_id' }">
+                {{ rowTitle(row) }}
+              </span>
+              <span v-if="row.kind === 'unknown'" class="tag">未知</span>
+              <span v-if="row.partial" class="tag warn">不完整</span>
+            </div>
+            <div class="row-meta num">
+              ↓ {{ bytes(row.downlink_bytes) }} · ↑ {{ bytes(row.uplink_bytes) }} · {{ row.starts }} 次连接
+            </div>
+          </div>
+
+          <div class="share-cell">
+            <div class="bar-track" style="height: 6px">
+              <div class="bar-fill" :style="{ width: Math.max(2, row.share * 100) + '%' }"></div>
+            </div>
+            <span class="share-pct">{{ (row.share * 100).toFixed(1) }}%</span>
+          </div>
+
+          <div class="row-right num" style="min-width: 82px; font-weight: 650">
+            {{ bytes(total(row)) }}
+          </div>
+        </button>
+      </div>
+    </section>
+  </template>
+
+  <!-- ==================== LIVE CONNECTIONS ==================== -->
+  <template v-else-if="tab === 'live'">
+    <div class="bento-4">
+      <div class="kpi">
+        <div class="kpi-label"><span>实时下载</span></div>
+        <div class="kpi-val" style="color: var(--down)">{{ speed(liveSummary.down) }}</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label"><span>实时上传</span></div>
+        <div class="kpi-val" style="color: var(--up)">{{ speed(liveSummary.up) }}</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label"><span>活跃连接</span></div>
+        <div class="kpi-val">{{ liveSummary.count }}</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label"><span>在线来源 IP</span></div>
+        <div class="kpi-val">{{ liveSummary.ips }}</div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="toolbar" style="margin-bottom: 12px">
+        <select class="select" aria-label="连接节点" v-model="liveNodeFilter">
+          <option value="">全部节点</option>
+          <option v-for="n in nodes" :key="n.id" :value="n.id">{{ n.name }}</option>
+        </select>
+        <div class="search-box">
+          <Search :size="14" />
+          <input v-model="liveSearch" class="input" aria-label="搜索连接" placeholder="搜索 IP、域名、用户、节点…" />
+        </div>
+        <div class="spacer"></div>
+        <select class="select" aria-label="连接排序" v-model="liveSort">
+          <option value="rate">按实时速率</option>
+          <option value="bytes">按累计流量</option>
+          <option value="age">按持续时间</option>
+        </select>
+      </div>
+
+      <div v-if="liveErr" class="banner danger">{{ liveErr }}</div>
+
+      <div v-if="!flatFlows.length" class="empty">
+        <Activity :size="24" />
+        <h3>当前没有活跃连接</h3>
+        <p>节点每秒推送逻辑连接快照，新流量建立后将实时出现在这里。</p>
+      </div>
+
+      <div v-else class="list">
+        <button
+          v-for="f in flatFlows"
+          :key="`${f.nodeId}-${f.epoch}-${f.id}`"
+          class="list-row clickable flow-row"
+          @click="((inspected = f), (confirmDrop = false), (dropMsg = ''))"
+        >
+          <div class="row-main">
+            <div class="row-title">
+              <span class="mono">{{ f.domain || f.target_ip || '未知目标' }}</span>
+              <span class="tag">{{ f.network.toUpperCase() }}</span>
+              <span v-if="f.service" class="tag accent">{{ f.service }}</span>
+            </div>
+            <div class="row-meta mono">
+              {{ f.source_ip || '未知来源' }} · {{ f.nodeName }} · {{ f.inbound || '—' }} → {{ f.outbound || '—' }}
+            </div>
+          </div>
+          <div class="row-right num" style="flex-direction: column; align-items: flex-end; gap: 2px">
+            <span style="font-weight: 650; color: var(--down)">↓ {{ speed(f.down_bps) }}</span>
+            <span class="row-meta">↑ {{ speed(f.up_bps) }} · {{ bytes(f.downlink + f.uplink) }} · {{ duration(Date.now() - f.started_ms) }}</span>
+          </div>
+        </button>
+      </div>
+    </div>
+
+    <!-- Connection Detail Drawer -->
+    <ModalDrawer
+      v-if="inspected"
+      drawer
+      :title="inspected.domain || inspected.target_ip || '连接详情'"
+      :subtitle="`${inspected.nodeName} · 逻辑流 #${inspected.id}`"
+      @close="inspected = undefined"
+    >
+      <div class="kv-grid">
+        <div class="kv">
+          <span class="kv-k">来源 IP / 端口</span>
+          <span class="kv-v mono">{{ inspected.source_ip || '未知' }}:{{ inspected.source_port }}</span>
+        </div>
+        <div class="kv">
+          <span class="kv-k">来源归属</span>
+          <span class="kv-v">{{ geoText(inspected.source_geo) }}</span>
+        </div>
+        <div class="kv">
+          <span class="kv-k">目标地址</span>
+          <span class="kv-v mono">{{ inspected.target_ip || '—' }}:{{ inspected.target_port }}</span>
+        </div>
+        <div class="kv">
+          <span class="kv-k">目标归属</span>
+          <span class="kv-v">{{ geoText(inspected.target_geo) }}</span>
+        </div>
+        <div class="kv">
+          <span class="kv-k">入站 → 出站</span>
+          <span class="kv-v mono">{{ inspected.inbound || '—' }} → {{ inspected.outbound || '—' }}</span>
+        </div>
+        <div class="kv">
+          <span class="kv-k">业务分类</span>
+          <span class="kv-v">{{ inspected.category || '未知' }}{{ inspected.service ? ' · ' + inspected.service : '' }}</span>
+        </div>
+        <div class="kv">
+          <span class="kv-k">下载 / 上传（精确）</span>
+          <span class="kv-v num">{{ inspected.downlink.toLocaleString() }} B / {{ inspected.uplink.toLocaleString() }} B</span>
+        </div>
+        <div class="kv">
+          <span class="kv-k">承载关系</span>
+          <span class="kv-v">{{ inspected.carrier ? 'Mux 子流 #' + inspected.carrier : '独立承载' }}</span>
+        </div>
+        <div class="kv" style="grid-column: 1 / -1">
+          <span class="kv-k">用户标识</span>
+          <span class="kv-v mono">{{ inspected.user_id || '未识别' }}</span>
+        </div>
+        <div class="kv">
+          <span class="kv-k">建立时间</span>
+          <span class="kv-v">{{ dateTime(inspected.started_ms) }}</span>
+        </div>
+      </div>
+
+      <div v-if="dropMsg" class="banner ok">{{ dropMsg }}</div>
+
+      <div class="toolbar" style="margin-top: 8px">
+        <button
+          v-if="!standalone && inspected.source_ip"
+          class="btn btn-sm"
+          @click="emit('openPolicy', { node: inspected.nodeId, kind: 'ip', subject: inspected.source_ip })"
+        >
+          <Shield :size="13" />来源 IP 策略
+        </button>
+        <button
+          v-if="!standalone && inspected.user_id"
+          class="btn btn-sm"
+          @click="emit('openPolicy', { node: inspected.nodeId, kind: 'user', subject: inspected.user_id })"
+        >
+          用户限制
+        </button>
+      </div>
+
+      <div class="dialog-foot" style="margin-top: auto">
+        <template v-if="inspected.can_disconnect && !standalone">
+          <template v-if="!confirmDrop">
+            <button class="btn-danger" @click="confirmDrop = true">断开此连接</button>
+          </template>
+          <template v-else>
+            <button class="btn" @click="confirmDrop = false">取消</button>
+            <button class="btn-danger" :disabled="dropBusy" @click="disconnectFlow(inspected)">确认断开此连接</button>
+          </template>
+        </template>
+        <span v-else class="field-hint">该承载类型不支持单流主动断开</span>
+      </div>
+    </ModalDrawer>
+  </template>
+
+  <!-- ==================== RULES & RETENTION ==================== -->
+  <template v-else-if="tab === 'rules' && !standalone">
+    <section class="card">
+      <div class="card-head">
+        <div>
+          <h2 class="card-title"><SlidersHorizontal :size="16" />业务分类规则</h2>
+          <p class="card-sub">
+            按优先级匹配 · 仅影响新入账流量 · GeoSite {{ hasGeosite ? '已加载' : '未挂载' }} · 归属库 {{ hasGeo ? '已加载' : '未挂载' }}
+          </p>
+        </div>
+        <div class="toolbar">
+          <button class="btn btn-sm" @click="addRule"><Plus :size="14" />新增规则</button>
+          <button class="btn-primary btn-sm" :disabled="rulesBusy" @click="saveRules">保存并加载</button>
+        </div>
+      </div>
+
+      <div v-if="rulesErr" class="banner danger" style="margin-bottom: 12px">{{ rulesErr }}</div>
+      <div v-if="rulesNotice" class="banner ok" style="margin-bottom: 12px">{{ rulesNotice }}</div>
+
+      <div class="list">
+        <div v-for="(r, idx) in rules" :key="idx" class="rule-row">
+          <select class="select" v-model="r.match" aria-label="匹配类型">
+            <option value="domain">完整域名</option>
+            <option value="suffix">域名后缀</option>
+            <option value="regex">正则</option>
+            <option value="cidr">IP / CIDR</option>
+            <option value="geosite">GeoSite</option>
+          </select>
+          <input v-model.trim="r.pattern" class="input mono" placeholder="如 openai.com" aria-label="匹配模式" />
+          <input v-model.trim="r.category" class="input" placeholder="业务分类" aria-label="业务分类" />
+          <input v-model.trim="r.service" class="input" placeholder="细分服务" aria-label="细分服务" />
+          <input v-model.number="r.priority" type="number" class="input num" style="width: 78px" aria-label="优先级" />
+          <button class="btn-icon" aria-label="删除规则" @click="rules.splice(idx, 1)"><Trash2 :size="14" /></button>
+        </div>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <div>
+          <h2 class="card-title">分层数据保留</h2>
+          <p class="card-sub">
+            自动将过期明细降采样汇总 · 上次维护 {{ retention.last_run ? dateTime(retention.last_run) : '尚未运行' }}
+          </p>
+        </div>
+        <button class="btn-primary btn-sm" :disabled="retBusy" @click="saveRetention">保存保留策略</button>
+      </div>
+
+      <div v-if="retErr" class="banner danger" style="margin-bottom: 12px">{{ retErr }}</div>
+      <div v-if="retNotice" class="banner ok" style="margin-bottom: 12px">{{ retNotice }}</div>
+
+      <div class="ret-grid">
+        <label class="field">
+          <span class="field-label">分钟明细（天）</span>
+          <input v-model.number="retention.minute_days" type="number" min="1" max="365" class="input num" />
+        </label>
+        <label class="field">
+          <span class="field-label">小时汇总（天）</span>
+          <input v-model.number="retention.hour_days" type="number" min="1" max="3650" class="input num" />
+        </label>
+        <label class="field">
+          <span class="field-label">批次去重回执（天）</span>
+          <input v-model.number="retention.receipt_days" type="number" min="1" max="365" class="input num" />
+        </label>
+      </div>
+    </section>
+  </template>
+</template>
+
+<style scoped>
+.rule-row {
+  display: grid;
+  grid-template-columns: 112px minmax(140px, 1.4fr) minmax(90px, 1fr) minmax(90px, 1fr) 78px 34px;
+  gap: 8px;
+  align-items: center;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--border);
+}
+.ret-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+@media (max-width: 780px) {
+  .rule-row {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .ret-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+</style>

@@ -1,0 +1,263 @@
+// Added to the upstream dispatcher by scripts/build-core.sh.
+package dispatcher
+
+import (
+	"context"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+	"unicode"
+
+	"github.com/xtls/xray-core/common"
+	"github.com/xtls/xray-core/common/buf"
+	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/nexusmeter"
+	"github.com/xtls/xray-core/common/session"
+	"github.com/xtls/xray-core/transport"
+	"github.com/xtls/xray-core/transport/pipe"
+)
+
+func safeLabel(s string) string {
+	if len(s) > 253 || strings.IndexFunc(s, unicode.IsControl) >= 0 {
+		return ""
+	}
+	return s
+}
+
+type nexusReader struct {
+	buf.TimeoutReader
+	flow *observedTraffic
+}
+
+func (r *nexusReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
+	mb, err := r.TimeoutReader.ReadMultiBuffer()
+	r.flow.read(mb)
+	return mb, err
+}
+func (r *nexusReader) ReadMultiBufferTimeout(d time.Duration) (buf.MultiBuffer, error) {
+	mb, err := r.TimeoutReader.ReadMultiBufferTimeout(d)
+	r.flow.read(mb)
+	return mb, err
+}
+func (r *nexusReader) Interrupt()   { common.Interrupt(r.TimeoutReader) }
+func (r *nexusReader) Close() error { return common.Close(r.TimeoutReader) }
+
+type nexusWriter struct {
+	buf.Writer
+	flow             *observedTraffic
+	release          func()
+	detached, closed atomic.Bool
+}
+
+func (w *nexusWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
+	if w.flow.udp != nil {
+		type entry struct {
+			f *meter.Flow
+			n int64
+		}
+		// The underlying writer owns mb after WriteMultiBuffer. Keep scalar counts only.
+		var one [1]entry
+		entries := one[:0]
+		for _, b := range mb {
+			if b == nil {
+				continue
+			}
+			if f := w.flow.packet(b.UDP); f != nil {
+				entries = append(entries, entry{f, int64(b.Len())})
+			}
+		}
+		err := w.Writer.WriteMultiBuffer(mb)
+		for _, e := range entries {
+			if err == nil {
+				e.f.Download(e.n)
+			} else {
+				e.f.Uncertain()
+			}
+		}
+		return err
+	}
+	n := int64(mb.Len())
+	err := w.Writer.WriteMultiBuffer(mb)
+	if err == nil {
+		w.flow.Download(n)
+	} else if n > 0 {
+		w.flow.Uncertain()
+	}
+	return err
+}
+func (w *nexusWriter) end() {
+	w.flow.End()
+	if w.release != nil {
+		w.release()
+	}
+}
+func (w *nexusWriter) NexusDetach() {
+	w.detached.Store(true)
+	if w.closed.Load() {
+		w.end()
+	}
+}
+func (w *nexusWriter) finish() {
+	w.closed.Store(true)
+	if w.detached.Load() {
+		w.end()
+	}
+}
+func (w *nexusWriter) Close() error { defer w.finish(); return common.Close(w.Writer) }
+func (w *nexusWriter) Interrupt()   { defer w.finish(); common.Interrupt(w.Writer) }
+func (w *nexusWriter) done() {
+	if !w.detached.Load() {
+		w.end()
+	}
+}
+
+// Bypassing the link for kernel copy must still update upstream user stats.
+func NexusSplice(w buf.Writer) (buf.Writer, func(int64)) {
+	if nw, ok := w.(*nexusWriter); ok {
+		return nw.Writer, nw.flow.Download
+	}
+	return w, nil
+}
+
+type observed struct{}
+
+func observe(ctx context.Context, link *transport.Link, dst net.Destination, ob *session.Outbound) (context.Context, func(), bool) {
+	reg := meter.Current()
+	in := session.InboundFromContext(ctx)
+	if reg == nil || in == nil || in.Source.Address == nil || ctx.Value(observed{}) != nil {
+		return ctx, nil, true
+	}
+	orig := ob.OriginalTarget
+	if orig.Address == nil || (orig.Network != net.Network_TCP && orig.Network != net.Network_UDP) {
+		return ctx, nil, true
+	}
+	l := meter.Labels{Inbound: safeLabel(in.Tag), Outbound: safeLabel(ob.Tag), SourcePort: uint16(in.Source.Port), TargetPort: uint16(orig.Port), Network: orig.Network.SystemString(), Carrier: meter.Carrier(ctx)}
+	if in.Source.Address.Family().IsIP() {
+		l.Source = in.Source.Address.IP().String()
+	}
+	if in.User != nil {
+		label := in.User.Email
+		// A configured UUID can be the only stable identifier. Hash it locally;
+		// never serialize a UUID or an account object.
+		if in.User.Account != nil && (in.Name == "vless" || in.Name == "vmess") {
+			if account, ok := in.User.Account.ToProto().(interface{ GetId() string }); ok && account.GetId() != "" {
+				label = "uuid/" + account.GetId()
+			}
+		}
+		l.User = reg.User(label)
+	}
+	if orig.Address.Family().IsIP() {
+		l.Target = orig.Address.IP().String()
+	} else {
+		l.Domain = safeLabel(orig.Address.Domain())
+	}
+	if l.Domain == "" && dst.Address != nil && dst.Address.Family().IsDomain() {
+		l.Domain = safeLabel(dst.Address.Domain())
+	}
+	l.Domain = strings.TrimSuffix(strings.ToLower(l.Domain), ".")
+	reader, ok := link.Reader.(buf.TimeoutReader)
+	if !ok {
+		return ctx, nil, true
+	}
+	peer := false
+	if l.Carrier == 0 && in.Conn != nil {
+		if addr, ok := in.Conn.RemoteAddr().(*net.TCPAddr); ok && addr.IP.String() == l.Source {
+			peer = true
+		}
+	}
+	release, allowed := reg.Reserve(l, peer)
+	if !allowed {
+		return ctx, nil, false
+	}
+	primary := reg.Start(l)
+	if primary == nil {
+		return ctx, release, true
+	}
+	// Scope cancellation to this outbound task. Never close the transport
+	// socket that may be shared by several logical streams.
+	if l.Network == "tcp" && l.Carrier == 0 && (in.Name == "socks" || in.Name == "vless") {
+		ctx = primary.Control(ctx)
+	}
+	f := &observedTraffic{Flow: primary}
+	if orig.Network == net.Network_UDP {
+		f.udp = &packets{reg: reg, base: l, targets: map[net.Destination]*meter.Flow{orig: primary}}
+	}
+	// Mux and reverse check for *pipe.Reader. Keep that concrete type intact.
+	if p, ok := reader.(*pipe.Reader); ok {
+		p.NexusRead = f.read
+	} else {
+		link.Reader = &nexusReader{reader, f}
+	}
+	w := &nexusWriter{Writer: link.Writer, flow: f, release: release}
+	link.Writer = w
+	return context.WithValue(ctx, observed{}, true), w.done, true
+}
+
+// UDP associations may carry several destinations. They share a transport
+// lifetime, but counters are indexed by packet destination, not the first one.
+type observedTraffic struct {
+	*meter.Flow
+	udp *packets
+}
+type packets struct {
+	sync.Mutex
+	base    meter.Labels
+	reg     *meter.Registry
+	targets map[net.Destination]*meter.Flow
+}
+
+func (t *observedTraffic) read(mb buf.MultiBuffer) {
+	if t.udp == nil {
+		t.Upload(int64(mb.Len()))
+		return
+	}
+	for _, b := range mb {
+		if b == nil {
+			continue
+		}
+		if f := t.packet(b.UDP); f != nil {
+			f.Upload(int64(b.Len()))
+		}
+	}
+}
+func (t *observedTraffic) packet(d *net.Destination) *meter.Flow {
+	if d == nil || d.Address == nil {
+		return t.Flow
+	}
+	u := t.udp
+	u.Lock()
+	defer u.Unlock()
+	if u.targets == nil {
+		return nil
+	}
+	if existing := u.targets[*d]; existing != nil {
+		return existing
+	}
+	l := u.base
+	l.Target, l.Domain = "", ""
+	l.TargetPort = uint16(d.Port)
+	if d.Address.Family().IsIP() {
+		l.Target = d.Address.IP().String()
+	} else {
+		l.Domain = safeLabel(strings.ToLower(strings.TrimSuffix(d.Address.Domain(), ".")))
+	}
+	f := u.reg.Start(l)
+	if f != nil {
+		u.targets[*d] = f
+	}
+	return f
+}
+func (t *observedTraffic) End() {
+	if t.udp == nil {
+		t.Flow.End()
+		return
+	}
+	u := t.udp
+	u.Lock()
+	defer u.Unlock()
+	for _, f := range u.targets {
+		f.End()
+	}
+	u.targets = nil
+}

@@ -1,0 +1,154 @@
+package proxy
+
+import (
+	"bytes"
+	"errors"
+	"io"
+	"net"
+	"os"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func tcpPair(t *testing.T) (*net.TCPConn, *net.TCPConn) {
+	t.Helper()
+	ln, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	a, err := net.DialTCP("tcp4", nil, ln.Addr().(*net.TCPAddr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { a.Close() })
+	b, err := ln.AcceptTCP()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { b.Close() })
+	for _, c := range []*net.TCPConn{a, b} {
+		if err := c.SetDeadline(time.Now().Add(8 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return a, b
+}
+
+type wrappedConn struct{ net.Conn }
+
+func TestHalfCloseAndFallback(t *testing.T) {
+	for _, fallback := range []bool{false, true} {
+		t.Run(map[bool]string{true: "wrapped", false: "raw"}[fallback], func(t *testing.T) {
+			in, src := tcpPair(t)
+			dst, out := tcpPair(t)
+			var source net.Conn = src
+			if fallback {
+				source = wrappedConn{src}
+			}
+			body := bytes.Repeat([]byte("0123456789"), 130007)
+			var total atomic.Int64
+			done := make(chan error, 1)
+			go func() {
+				err := nexusCopy(dst, source, func(n int64) { total.Add(n) })
+				dst.CloseWrite()
+				done <- err
+			}()
+			sent := make(chan error, 1)
+			go func() {
+				_, err := in.Write(body)
+				if err == nil {
+					err = in.CloseWrite()
+				}
+				sent <- err
+			}()
+			got, err := io.ReadAll(out)
+			if err != nil || !bytes.Equal(body, got) {
+				t.Fatalf("copy: %d/%d %v", len(got), len(body), err)
+			}
+			if err := <-sent; err != nil {
+				t.Fatal(err)
+			}
+			if err := <-done; err != nil && !errors.Is(err, io.EOF) {
+				t.Fatal(err)
+			}
+			if total.Load() != int64(len(body)) {
+				t.Fatal("wrong byte counter", total.Load())
+			}
+			if _, err = out.Write([]byte{17}); err != nil {
+				t.Fatal(err)
+			}
+			var tail [1]byte
+			if _, err = io.ReadFull(dst, tail[:]); err != nil || tail[0] != 17 {
+				t.Fatal("half-close destroyed reverse direction", err)
+			}
+		})
+	}
+}
+func TestDeadlineAndPressure(t *testing.T) {
+	in, src := tcpPair(t)
+	dst, out := tcpPair(t)
+	src.SetReadDeadline(time.Now().Add(60 * time.Millisecond))
+	var total int64
+	err := nexusCopy(dst, src, func(n int64) { total += n })
+	if !errors.Is(err, os.ErrDeadlineExceeded) || total != 0 {
+		t.Fatal("read deadline", err, total)
+	}
+	src.SetReadDeadline(time.Now().Add(4 * time.Second))
+	if err = dst.SetWriteBuffer(8192); err != nil {
+		t.Fatal(err)
+	}
+	dst.SetWriteDeadline(time.Now().Add(200 * time.Millisecond))
+	sent := make(chan struct{})
+	go func() { in.Write(make([]byte, 8<<20)); in.CloseWrite(); close(sent) }()
+	err = nexusCopy(dst, src, func(n int64) { total += n })
+	if !errors.Is(err, os.ErrDeadlineExceeded) || total == 0 || total >= 8<<20 {
+		t.Fatal("unexpected blocked send", err, total)
+	}
+	dst.CloseWrite()
+	n, err := io.Copy(io.Discard, out)
+	if err != nil || n != total {
+		t.Fatalf("unwritten bytes billed: received=%d counted=%d err=%v", n, total, err)
+	}
+	src.Close()
+	<-sent
+}
+func TestCancelledReadReleasesPipe(t *testing.T) {
+	// One iteration primes netpoll descriptors.
+	for range 2 {
+		in, src := tcpPair(t)
+		in.Close()
+		src.Close()
+	}
+	descriptors := func() int {
+		items, err := os.ReadDir("/proc/self/fd")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(items)
+	}
+	start := descriptors()
+	for range 25 {
+		in, src := tcpPair(t)
+		dst, out := tcpPair(t)
+		done := make(chan error, 1)
+		go func() { done <- nexusCopy(dst, src, func(int64) { panic("no bytes sent") }) }()
+		time.Sleep(2 * time.Millisecond)
+		src.Close()
+		select {
+		case err := <-done:
+			if !errors.Is(err, net.ErrClosed) {
+				t.Fatal(err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("blocked after cancellation")
+		}
+		in.Close()
+		dst.Close()
+		out.Close()
+	}
+	if n := descriptors(); n > start {
+		t.Fatalf("FD count grew from %d to %d", start, n)
+	}
+}

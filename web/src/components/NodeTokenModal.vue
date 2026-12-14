@@ -1,0 +1,696 @@
+<script setup lang="ts">
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { Check, Copy, Activity } from '@lucide/vue'
+import ModalDrawer from './ModalDrawer.vue'
+import {
+  api,
+  dateTime,
+  roleLabel,
+  type EnrollmentCreated,
+  type EnrollmentList,
+  type NodeInfo,
+  type NodeRole,
+} from '../lib/api'
+
+const props = defineProps<{
+  action: 'create' | 'rotate' | 'revoke'
+  node?: NodeInfo
+}>()
+
+const emit = defineEmits<{ close: []; done: []; expired: [] }>()
+
+const name = ref('')
+const token = ref('')
+const busy = ref(false)
+const copied = ref(false)
+const heartbeat = ref('')
+const error = ref('')
+
+const titleMap = {
+  create: '添加节点',
+  rotate: '重置上报令牌',
+  revoke: '撤销节点令牌',
+}
+
+async function submit() {
+  busy.value = true
+  error.value = ''
+  try {
+    if (props.action === 'create') {
+      const res = await api<{ id: string; token: string }>('nodes', { name: name.value.trim() })
+      token.value = res.token
+      emit('done')
+    } else if (props.node) {
+      const res = await api<{ token: string }>(`nodes/${props.node.id}/${props.action}`, {})
+      emit('done')
+      if (props.action === 'rotate') token.value = res.token
+      else emit('close')
+    }
+  } catch (e) {
+    if ((e as { status?: number }).status === 401) emit('expired')
+    else error.value = (e as Error).message
+  } finally {
+    busy.value = false
+  }
+}
+
+async function copyToken() {
+  try {
+    await navigator.clipboard.writeText(token.value)
+    copied.value = true
+    setTimeout(() => (copied.value = false), 1800)
+  } catch {
+    error.value = '浏览器拒绝自动复制，请手动选择复制'
+  }
+}
+
+async function verifyHeartbeat() {
+  heartbeat.value = ''
+  error.value = ''
+  try {
+    await api(
+      'reports',
+      { report_id: crypto.randomUUID(), uplink_bytes: 0, downlink_bytes: 0, active_connections: 0 },
+      token.value,
+    )
+    heartbeat.value = '心跳验证成功，令牌可正常上报'
+    emit('done')
+  } catch (e) {
+    error.value = (e as Error).message
+  }
+}
+
+/* ---------- 一键脚本接入 ---------- */
+
+const DEFAULT_REPO = 'zhousj6/XrayNexus'
+const DEFAULT_REF = 'main'
+const REPO_STORE_KEY = 'nexus_install_repo'
+const REF_STORE_KEY = 'nexus_install_ref'
+
+type CreateMode = 'enroll' | 'manual'
+const createMode = ref<CreateMode>('enroll')
+
+const enrollLabel = ref('')
+const enrollRole = ref<NodeRole>('unknown')
+const enrollTtl = ref(60)
+const enrollMaxUses = ref(1)
+const central = ref(window.location.origin)
+const installRepo = ref(readStore(REPO_STORE_KEY) || DEFAULT_REPO)
+const installRef = ref(readStore(REF_STORE_KEY) || DEFAULT_REF)
+const created = ref<EnrollmentCreated | null>(null)
+const enrollBusy = ref(false)
+const enrollError = ref('')
+const enrollList = ref<EnrollmentList | null>(null)
+const cmdCopied = ref(false)
+const keyCopied = ref(false)
+const revokingId = ref('')
+
+function readStore(key: string): string | null {
+  try {
+    return localStorage.getItem(key)
+  } catch {
+    return null
+  }
+}
+
+function writeStore(key: string, value: string) {
+  try {
+    localStorage.setItem(key, value)
+  } catch {
+    /* 隐私模式下存储可能被拒绝，忽略 */
+  }
+}
+
+function shellSafe(v: string): boolean {
+  return v.length > 0 && !/['\s]/.test(v)
+}
+
+const centralValid = computed(() => shellSafe(central.value) && /^https?:\/\//.test(central.value))
+const repoValid = computed(() => /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/.test(installRepo.value))
+const refValid = computed(
+  () =>
+    installRef.value.length > 0 &&
+    !installRef.value.startsWith('/') &&
+    !installRef.value.endsWith('/') &&
+    !installRef.value.includes('..') &&
+    /^[A-Za-z0-9._/-]+$/.test(installRef.value),
+)
+
+const installCommand = computed(() => {
+  const c = created.value
+  if (!c) return ''
+  const centralClean = central.value.replace(/\/+$/, '')
+  const envs = [`NEXUS_CENTRAL='${centralClean}'`, `NEXUS_ENROLL_KEY='${c.token}'`]
+  if (installRepo.value !== DEFAULT_REPO) envs.push(`NEXUS_REPO='${installRepo.value}'`)
+  return `curl -fsSL https://raw.githubusercontent.com/${installRepo.value}/${installRef.value}/scripts/install.sh | sudo ${envs.join(' ')} sh`
+})
+
+let pollTimer: ReturnType<typeof setInterval> | null = null
+const knownNodeIds = new Set<string>()
+const knownOnlineIds = new Set<string>()
+
+function stopWatching() {
+  if (pollTimer) {
+    clearInterval(pollTimer)
+    pollTimer = null
+  }
+}
+
+function startWatching() {
+  stopWatching()
+  knownNodeIds.clear()
+  knownOnlineIds.clear()
+  pollTimer = setInterval(() => loadEnrollments(), 2500)
+}
+
+async function loadEnrollments(initial = false) {
+  try {
+    const res = await api<EnrollmentList>('enrollments')
+    enrollList.value = res
+    if (initial) {
+      if (!readStore(REPO_STORE_KEY) && res.repo) installRepo.value = res.repo
+      if (!readStore(REF_STORE_KEY) && res.ref) installRef.value = res.ref
+    }
+    detectDiscovered(res)
+  } catch (e) {
+    if ((e as { status?: number }).status === 401) emit('expired')
+  }
+}
+
+function detectDiscovered(list: EnrollmentList) {
+  const c = created.value
+  if (!c) return
+  const item = list.items.find((i) => i.id === c.id)
+  if (!item) return
+  let changed = false
+  for (const n of item.nodes) {
+    if (!knownNodeIds.has(n.id)) {
+      knownNodeIds.add(n.id)
+      changed = true
+    }
+    if (n.online && !knownOnlineIds.has(n.id)) {
+      knownOnlineIds.add(n.id)
+      changed = true
+    }
+  }
+  if (changed) emit('done')
+}
+
+async function createEnrollment() {
+  if (!centralValid.value || !repoValid.value || !refValid.value) {
+    enrollError.value = '服务地址、仓库或分支不能为空，且不能包含空格或单引号'
+    return
+  }
+  enrollBusy.value = true
+  enrollError.value = ''
+  try {
+    const res = await api<EnrollmentCreated>('enrollments', {
+      action: 'create',
+      label: enrollLabel.value.trim(),
+      role: enrollRole.value,
+      ttl_minutes: enrollTtl.value,
+      max_uses: enrollMaxUses.value,
+    })
+    created.value = res
+    writeStore(REPO_STORE_KEY, installRepo.value)
+    writeStore(REF_STORE_KEY, installRef.value)
+    startWatching()
+    void loadEnrollments()
+  } catch (e) {
+    if ((e as { status?: number }).status === 401) emit('expired')
+    else enrollError.value = (e as Error).message
+  } finally {
+    enrollBusy.value = false
+  }
+}
+
+function regenerate() {
+  stopWatching()
+  created.value = null
+  enrollError.value = ''
+  loadEnrollments()
+}
+
+async function copyInstallCommand() {
+  try {
+    await navigator.clipboard.writeText(installCommand.value)
+    cmdCopied.value = true
+    setTimeout(() => (cmdCopied.value = false), 2000)
+  } catch {
+    enrollError.value = '浏览器拒绝自动复制，请手动选中命令文本复制'
+  }
+}
+
+async function copyEnrollKey() {
+  if (!created.value) return
+  try {
+    await navigator.clipboard.writeText(created.value.token)
+    keyCopied.value = true
+    setTimeout(() => (keyCopied.value = false), 2000)
+  } catch {
+    enrollError.value = '浏览器拒绝自动复制，请手动选中密钥文本复制'
+  }
+}
+
+const createdEntry = computed(() => {
+  const c = created.value
+  if (!c) return null
+  return enrollList.value?.items.find((i) => i.id === c.id) ?? null
+})
+
+const discovered = computed(() => !!createdEntry.value && createdEntry.value.nodes.length > 0)
+
+const usedUses = computed(() => createdEntry.value?.used ?? created.value?.used ?? 0)
+const maxUses = computed(() => createdEntry.value?.max_uses ?? created.value?.max_uses ?? 0)
+const remainingUses = computed(() => Math.max(0, maxUses.value - usedUses.value))
+
+const activeEnrollments = computed(() => {
+  const now = Date.now()
+  return (enrollList.value?.items ?? []).filter(
+    (i) => i.active && i.used < i.max_uses && Date.parse(i.expires_at) > now,
+  )
+})
+
+async function revokeEnrollment(id: string) {
+  revokingId.value = id
+  try {
+    await api('enrollments', { action: 'revoke', id })
+    if (created.value?.id === id) {
+      stopWatching()
+      created.value = null
+    }
+    await loadEnrollments()
+  } catch (e) {
+    if ((e as { status?: number }).status === 401) emit('expired')
+    else enrollError.value = (e as Error).message
+  } finally {
+    revokingId.value = ''
+  }
+}
+
+onMounted(() => {
+  if (props.action === 'create') loadEnrollments(true)
+})
+
+onBeforeUnmount(stopWatching)
+</script>
+
+<template>
+  <ModalDrawer :title="titleMap[action]" :subtitle="node?.name" @close="emit('close')">
+    <!-- 令牌结果：rotate / revoke / create-手动模式，保持原实现 -->
+    <template v-if="token && (action !== 'create' || createMode === 'manual')">
+      <div class="banner warn">此令牌仅展示一次，请妥善保存到节点的私密凭据文件。</div>
+      <div class="token-box mono">{{ token }}</div>
+      <div v-if="heartbeat" class="banner ok">{{ heartbeat }}</div>
+      <div v-if="error" class="banner danger">{{ error }}</div>
+      <div class="dialog-foot">
+        <button class="btn" @click="verifyHeartbeat"><Activity :size="14" />验证心跳</button>
+        <button class="btn" @click="copyToken">
+          <Check v-if="copied" :size="14" /><Copy v-else :size="14" />
+          {{ copied ? '已复制' : '复制令牌' }}
+        </button>
+        <button class="btn-primary" @click="emit('close')">完成</button>
+      </div>
+    </template>
+
+    <!-- create：一键脚本接入 / 手动创建 -->
+    <template v-else-if="action === 'create'">
+      <div v-if="!created" class="segmented create-switch">
+        <button type="button" :class="{ active: createMode === 'enroll' }" @click="createMode = 'enroll'">
+          一键脚本接入
+        </button>
+        <button type="button" :class="{ active: createMode === 'manual' }" @click="createMode = 'manual'">
+          手动创建节点
+        </button>
+      </div>
+
+      <!-- 一键脚本接入 -->
+      <template v-if="createMode === 'enroll'">
+        <template v-if="created">
+          <div v-if="enrollError" class="banner danger">{{ enrollError }}</div>
+          <div class="banner warn">
+            此接入密钥仅完整展示一次。在目标 Linux 节点执行下方命令后，节点将自动完成安装、凭证写入并上报上线。
+          </div>
+          <div v-if="discovered && createdEntry" class="banner ok">
+            <span class="discovered-text">
+              <span>已自动发现新节点：</span>
+              <span v-for="(n, idx) in createdEntry.nodes" :key="n.id" class="discovered-node">
+                <strong>{{ n.name }}</strong>
+                <span :class="n.online ? 'tag ok' : 'tag'">{{ n.online ? '在线' : '已登记，等待上报' }}</span>
+                <span v-if="idx < createdEntry.nodes.length - 1" class="row-meta">、</span>
+              </span>
+            </span>
+          </div>
+          <div v-else class="waiting-banner">
+            <span class="dot ok pulsing"></span>
+            <span>等待节点执行脚本接入，完成后管理端将自动发现并上线…</span>
+          </div>
+          <div class="cmd-box mono">{{ installCommand }}</div>
+          <div class="cmd-actions">
+            <button class="btn-primary" @click="copyInstallCommand">
+              <Check v-if="cmdCopied" :size="14" /><Copy v-else :size="14" />
+              {{ cmdCopied ? '已复制命令' : '一键复制安装命令' }}
+            </button>
+            <button class="btn" @click="copyEnrollKey">
+              <Check v-if="keyCopied" :size="14" /><Copy v-else :size="14" />
+              {{ keyCopied ? '已复制密钥' : '复制接入密钥' }}
+            </button>
+            <button class="btn" @click="regenerate">重新生成</button>
+          </div>
+          <div class="row-meta meta-line">
+            <span>到期：<strong>{{ dateTime(created.expires_at) }}</strong></span>
+            <span
+              >剩余可用次数：<strong>{{ remainingUses }}</strong>（{{ usedUses }} / {{ maxUses }}）</span
+            >
+          </div>
+        </template>
+
+        <form v-else style="display: flex; flex-direction: column; gap: 14px" @submit.prevent="createEnrollment">
+          <label class="field">
+            <span class="field-label">节点名称备注（可选）</span>
+            <input v-model.trim="enrollLabel" class="input" maxlength="36" placeholder="留空自动使用服务器主机名" />
+          </label>
+          <div class="form-grid">
+            <label class="field">
+              <span class="field-label">初始角色</span>
+              <select v-model="enrollRole" class="select" style="width: 100%">
+                <option value="unknown">未设定</option>
+                <option value="entry">纯入口</option>
+                <option value="relay">纯中转</option>
+              </select>
+            </label>
+            <label class="field">
+              <span class="field-label">有效时长</span>
+              <select v-model.number="enrollTtl" class="select" style="width: 100%">
+                <option :value="30">30 分钟</option>
+                <option :value="60">1 小时</option>
+                <option :value="1440">24 小时</option>
+                <option :value="10080">7 天</option>
+              </select>
+            </label>
+            <label class="field">
+              <span class="field-label">可用次数</span>
+              <select v-model.number="enrollMaxUses" class="select" style="width: 100%">
+                <option :value="1">仅 1 台（单次）</option>
+                <option :value="5">最多 5 台</option>
+                <option :value="20">最多 20 台</option>
+              </select>
+            </label>
+            <label class="field">
+              <span class="field-label">中央服务地址</span>
+              <input v-model.trim="central" class="input" placeholder="https://central.example.com" />
+              <span v-if="central && !centralValid" class="field-hint" style="color: var(--danger)">
+                地址不能为空，且不能包含空格或单引号
+              </span>
+            </label>
+          </div>
+          <details class="adv-details">
+            <summary>GitHub 脚本仓库设置</summary>
+            <div class="form-grid">
+              <label class="field">
+                <span class="field-label">GitHub 仓库</span>
+                <input
+                  v-model.trim="installRepo"
+                  class="input"
+                  placeholder="owner/repo"
+                  @change="writeStore(REPO_STORE_KEY, installRepo || DEFAULT_REPO)"
+                />
+              </label>
+              <label class="field">
+                <span class="field-label">分支 / 标签</span>
+                <input
+                  v-model.trim="installRef"
+                  class="input"
+                  placeholder="main"
+                  @change="writeStore(REF_STORE_KEY, installRef || DEFAULT_REF)"
+                />
+              </label>
+            </div>
+          </details>
+          <div v-if="enrollError" class="banner danger">{{ enrollError }}</div>
+          <div class="dialog-foot">
+            <button type="button" class="btn" @click="emit('close')">取消</button>
+            <button class="btn-primary" :disabled="enrollBusy || !centralValid || !repoValid || !refValid">
+              {{ enrollBusy ? '处理中…' : '生成接入密钥与一键命令' }}
+            </button>
+          </div>
+        </form>
+
+        <div v-if="activeEnrollments.length" class="pending-block">
+          <span class="field-label">待使用的接入密钥</span>
+          <div v-for="item in activeEnrollments" :key="item.id" class="pending-row">
+            <div class="pending-main">
+              <span class="pending-name">{{ item.label || '自动按主机名命名' }}</span>
+              <span class="pending-meta">
+                <span
+                  class="tag"
+                  :class="item.role === 'entry' ? 'accent' : item.role === 'relay' ? 'warn' : ''"
+                >{{ roleLabel[item.role] || '未设定' }}</span>
+                <span>已用 {{ item.used }} / {{ item.max_uses }}</span>
+                <span>到期 {{ dateTime(item.expires_at) }}</span>
+              </span>
+            </div>
+            <button
+              class="btn btn-sm btn-danger"
+              :disabled="revokingId === item.id"
+              @click="revokeEnrollment(item.id)"
+            >
+              {{ revokingId === item.id ? '撤销中…' : '撤销' }}
+            </button>
+          </div>
+        </div>
+        <div v-if="created" class="dialog-foot">
+          <button type="button" class="btn-primary" @click="emit('close')">完成</button>
+        </div>
+      </template>
+
+      <!-- 手动创建：原流程 -->
+      <form
+        v-else
+        style="display: flex; flex-direction: column; gap: 14px"
+        @submit.prevent="submit"
+      >
+        <label class="field">
+          <span class="field-label">节点名称</span>
+          <input
+            v-model.trim="name"
+            class="input"
+            maxlength="48"
+            placeholder="如：东京入口 · JP-01"
+            required
+            autofocus
+          />
+        </label>
+        <div v-if="error" class="banner danger">{{ error }}</div>
+        <div class="dialog-foot">
+          <button type="button" class="btn" @click="emit('close')">取消</button>
+          <button class="btn-primary" :disabled="busy || !name">
+            {{ busy ? '处理中…' : '创建并生成令牌' }}
+          </button>
+        </div>
+      </form>
+    </template>
+
+    <form v-else style="display: flex; flex-direction: column; gap: 14px" @submit.prevent="submit">
+      <p v-if="action === 'rotate'" class="row-meta" style="margin: 0; font-size: 13px">
+        重置后旧上报令牌立即失效，需在节点更新凭据文件；已入账的历史流量完整保留。
+      </p>
+      <p v-else class="row-meta" style="margin: 0; font-size: 13px">
+        撤销后将拒绝该节点的新上报与托管同步，并吊销关联订阅；正在运行的代理转发不会被强制中断。
+      </p>
+      <div v-if="error" class="banner danger">{{ error }}</div>
+      <div class="dialog-foot">
+        <button type="button" class="btn" @click="emit('close')">取消</button>
+        <button :class="action === 'revoke' ? 'btn-danger' : 'btn-primary'" :disabled="busy">
+          {{ busy ? '处理中…' : action === 'rotate' ? '确认重置' : '确认撤销' }}
+        </button>
+      </div>
+    </form>
+  </ModalDrawer>
+</template>
+
+<style scoped>
+.token-box {
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: var(--surface-2);
+  border: 1px solid var(--border-strong);
+  font-size: 13px;
+  word-break: break-all;
+  user-select: all;
+}
+
+.create-switch {
+  display: flex;
+  width: 100%;
+}
+
+.create-switch button {
+  flex: 1;
+}
+
+.adv-details {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 10px 12px;
+  background: var(--surface-2);
+  min-width: 0;
+}
+
+.adv-details summary {
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 550;
+  color: var(--ink-2);
+  user-select: none;
+}
+
+.adv-details[open] summary {
+  margin-bottom: 10px;
+}
+
+.adv-details .form-grid {
+  margin-top: 2px;
+}
+
+.waiting-banner {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 14px;
+  border-radius: 10px;
+  background: var(--ok-soft);
+  color: var(--ok);
+  font-size: 13px;
+  line-height: 1.5;
+  min-width: 0;
+}
+
+.pulsing {
+  position: relative;
+}
+
+.pulsing::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: 999px;
+  background: var(--ok);
+  animation: pulse-ring 1.6s ease-out infinite;
+}
+
+@keyframes pulse-ring {
+  0% {
+    transform: scale(1);
+    opacity: 0.55;
+  }
+  70% {
+    transform: scale(2.8);
+    opacity: 0;
+  }
+  100% {
+    transform: scale(2.8);
+    opacity: 0;
+  }
+}
+
+.discovered-text {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+  min-width: 0;
+  word-break: break-all;
+}
+
+.discovered-node {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.cmd-box {
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: var(--surface-2);
+  border: 1px solid var(--border-strong);
+  font-size: 12.5px;
+  line-height: 1.6;
+  word-break: break-all;
+  white-space: pre-wrap;
+  user-select: all;
+  min-width: 0;
+}
+
+.cmd-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.cmd-actions .btn-primary {
+  flex: 1 1 180px;
+  justify-content: center;
+}
+
+.cmd-actions .btn {
+  flex: 1 1 auto;
+  justify-content: center;
+}
+
+.meta-line {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+}
+
+.pending-block {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  border-top: 1px solid var(--border);
+  padding-top: 12px;
+  min-width: 0;
+}
+
+.pending-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 11px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface-2);
+  min-width: 0;
+}
+
+.pending-main {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.pending-name {
+  font-size: 13px;
+  font-weight: 600;
+  word-break: break-all;
+}
+
+.pending-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+@media (max-width: 380px) {
+  .pending-row .btn-danger {
+    flex-shrink: 0;
+  }
+}
+</style>

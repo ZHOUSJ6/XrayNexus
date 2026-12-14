@@ -1,0 +1,120 @@
+package proxy
+
+import (
+	"errors"
+	"io"
+	"net"
+	"syscall"
+
+	"golang.org/x/sys/unix"
+)
+
+// Keep one pipe per copy, never shared across flows. Only successful writes
+// into the destination socket are charged. RawConn waits via Go's netpoller
+// on EAGAIN, retaining deadlines and cancellation without queue probes.
+func nexusCopy(dst *net.TCPConn, src net.Conn, record func(int64)) error {
+	fallback := func() error {
+		// Use bounded user-space copy on systems without splice or free pipe FDs.
+		// Hide io.ReaderFrom/WriterTo so a fallback cannot silently defer accounting.
+		buf := make([]byte, 32768)
+		for {
+			n, err := src.Read(buf)
+			if n > 0 {
+				written, werr := dst.Write(buf[:n])
+				if written > 0 {
+					record(int64(written))
+				}
+				if werr != nil {
+					return werr
+				}
+				if written < n {
+					return io.ErrShortWrite
+				}
+			}
+			if err != nil {
+				return err
+			}
+		}
+	}
+	tcp, ok := src.(*net.TCPConn)
+	if !ok {
+		return fallback()
+	}
+	input, err := tcp.SyscallConn()
+	if err != nil {
+		return fallback()
+	}
+	output, err := dst.SyscallConn()
+	if err != nil {
+		return fallback()
+	}
+	var pipe [2]int
+	if err := unix.Pipe2(pipe[:], unix.O_NONBLOCK|unix.O_CLOEXEC); err != nil {
+		return fallback()
+	}
+	defer unix.Close(pipe[0])
+	defer unix.Close(pipe[1])
+	// Enlargement is best effort. A small pipe still preserves byte accuracy.
+	_, _ = unix.FcntlInt(uintptr(pipe[0]), unix.F_SETPIPE_SZ, 1<<20)
+	const size = 1 << 20
+	var queued int
+	var fault error
+	read := func(fd uintptr) bool {
+		for {
+			n, e := syscall.Splice(int(fd), nil, pipe[1], nil, size, unix.SPLICE_F_NONBLOCK)
+			if e == unix.EINTR {
+				continue
+			}
+			if e == unix.EAGAIN {
+				return false
+			}
+			queued = int(n)
+			fault = e
+			return true
+		}
+	}
+	write := func(fd uintptr) bool {
+		for queued > 0 {
+			n, e := syscall.Splice(pipe[0], nil, int(fd), nil, queued, unix.SPLICE_F_NONBLOCK)
+			if n > 0 {
+				queued -= int(n)
+				record(int64(n))
+			}
+			if e == unix.EINTR {
+				continue
+			}
+			if e == unix.EAGAIN {
+				return false
+			}
+			if e != nil {
+				fault = e
+				return true
+			}
+			if n == 0 {
+				fault = io.ErrShortWrite
+				return true
+			}
+		}
+		return true
+	}
+	for {
+		if err = input.Read(read); err != nil {
+			return err
+		}
+		if fault != nil {
+			if errors.Is(fault, unix.EINVAL) || errors.Is(fault, unix.ENOSYS) || errors.Is(fault, unix.EPERM) {
+				return fallback()
+			}
+			return fault
+		}
+		if queued == 0 {
+			return nil
+		}
+		if err = output.Write(write); err != nil {
+			return err
+		}
+		if fault != nil {
+			return fault
+		}
+	}
+}
