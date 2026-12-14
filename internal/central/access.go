@@ -12,6 +12,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"xraynexus/internal/classify"
 	"xraynexus/internal/meter"
 )
 
@@ -28,10 +29,11 @@ type rule struct {
 }
 type principal struct {
 	rule
-	Alias string     `json:"alias"`
-	Used  int64      `json:"used"`
-	First *time.Time `json:"first_at"`
-	Last  *time.Time `json:"last_at"`
+	Alias string             `json:"alias"`
+	Geo   *classify.Location `json:"geo,omitempty"`
+	Used  int64              `json:"used"`
+	First *time.Time         `json:"first_at"`
+	Last  *time.Time         `json:"last_at"`
 }
 
 func (x rule) valid() bool {
@@ -192,6 +194,18 @@ func (s *Server) listSubjects(w http.ResponseWriter, r *http.Request, node uuid.
 	if rows.Err() != nil {
 		fail(w, 503, "策略读取失败")
 		return
+	}
+	// IP subjects carry their current offline location so the panel can show
+	// ownership even for entries stored before the database existed.
+	if kind == "ip" && s.rules != nil {
+		if cur := s.rules.current.Load(); cur != nil && cur.LocationCount() > 0 {
+			for i := range items {
+				if loc := cur.Locate(items[i].Subject); loc != (classify.Location{}) {
+					l := loc
+					items[i].Geo = &l
+				}
+			}
+		}
 	}
 	p, err := s.compiled(ctx, node)
 	if err != nil {

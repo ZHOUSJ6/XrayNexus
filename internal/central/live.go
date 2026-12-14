@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"xraynexus/internal/classify"
 )
 
 type liveNode struct {
@@ -48,6 +49,24 @@ func (s *Server) live(w http.ResponseWriter, r *http.Request) {
 	if rows.Err() != nil {
 		fail(w, 503, "暂时无法获取连接")
 		return
+	}
+	// Snapshots taken before a location database loaded (or updated) carry
+	// empty locations; fill them from the current offline lookup at read
+	// time instead of rewriting stored cursors.
+	if s.rules != nil {
+		if cur := s.rules.current.Load(); cur != nil && cur.LocationCount() > 0 {
+			for i := range list {
+				for j := range list[i].Flows {
+					f := &list[i].Flows[j]
+					if f.SourceGeo == (classify.Location{}) && f.Source != "" {
+						f.SourceGeo = cur.Locate(f.Source)
+					}
+					if f.TargetGeo == (classify.Location{}) && f.Target != "" {
+						f.TargetGeo = cur.Locate(f.Target)
+					}
+				}
+			}
+		}
 	}
 	reply(w, 200, map[string]any{"nodes": list, "now": time.Now().UTC()})
 }

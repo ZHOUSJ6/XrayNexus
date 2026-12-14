@@ -189,7 +189,7 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	if err = rules.ConfigureGeoIP(boot, geoAuto == "false", os.Getenv("NEXUS_GEOIP_URL")); err != nil {
+	if err = rules.ConfigureGeoIP(boot, geoAuto == "false", os.Getenv("NEXUS_GEOIP_URL"), os.Getenv("NEXUS_GEOSITE_URL")); err != nil {
 		return err
 	}
 	vault, err := central.OpenVault(boot, db, configKey)

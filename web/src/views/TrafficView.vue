@@ -20,8 +20,10 @@ import {
   api,
   ApiError,
   bytes,
+  countryName,
   dateTime,
   duration,
+  geoBadgeText,
   geoText,
   speed,
   total,
@@ -73,6 +75,7 @@ const ALL_DIMS: Record<string, string> = {
   identity: '用户身份',
   user_id: '用户标识',
   target_ip: '目标 IP',
+  target_country: '目标国家',
   inbound: '入站',
   outbound: '出站',
   network: '传输协议',
@@ -277,10 +280,42 @@ function exportCsv(masked: boolean) {
   window.location.href = '/api/v1/analysis?' + q
 }
 
+function formatDimValue(col: string, val: string): string {
+  if (!val) return '未知'
+  if (col === 'country' || col === 'target_country') {
+    const cn = countryName(val)
+    return cn && cn !== val.toUpperCase() ? `${cn} (${val})` : val
+  }
+  return val
+}
+
 function rowTitle(row: AnalysisRow): string {
   if (row.kind === 'other') return '其余已知项'
   if (row.kind === 'unknown_remainder') return '其余未知项'
-  return row.keys.map((k) => k || '未知').join(' · ')
+  const cols = report.value?.group || [group1.value]
+  return row.keys.map((k, i) => formatDimValue(cols[i] || '', k)).join(' · ')
+}
+
+function rowGeoBadges(row: AnalysisRow): string[] {
+  const geoMap = report.value?.geo
+  if (!geoMap) return []
+  const out: string[] = []
+  ;(report.value?.group || []).forEach((col, i) => {
+    if (col !== 'source_ip' && col !== 'target_ip') return
+    const badge = geoBadgeText(geoMap[row.keys[i]])
+    if (badge && !out.includes(badge)) out.push(badge)
+  })
+  return out
+}
+
+function chipLabel(key: string, val: string): string {
+  const dim = ALL_DIMS[key] || key
+  if ((key === 'source_ip' || key === 'target_ip') && val) {
+    const badge = geoBadgeText(report.value?.geo?.[val])
+    if (badge) return `${dim}: ${val} (${badge})`
+  }
+  if (key === 'country' || key === 'target_country') return `${dim}: ${formatDimValue(key, val)}`
+  return `${dim}: ${val || '未知'}`
 }
 
 let searchTimer = 0
@@ -354,7 +389,7 @@ const flatFlows = computed<FlatFlow[]>(() => {
     for (const f of n.flows || []) {
       const item: FlatFlow = { ...f, nodeId: n.id, nodeName: n.name, epoch: n.epoch }
       if (q) {
-        const hay = `${n.name} ${f.source_ip} ${f.domain} ${f.target_ip} ${f.user_id} ${f.service} ${f.category} ${f.inbound} ${f.outbound} ${f.network}`.toLowerCase()
+        const hay = `${n.name} ${f.source_ip} ${f.domain} ${f.target_ip} ${f.user_id} ${f.service} ${f.category} ${f.inbound} ${f.outbound} ${f.network} ${geoBadgeText(f.source_geo)} ${geoBadgeText(f.target_geo)}`.toLowerCase()
         if (!hay.includes(q)) continue
       }
       out.push(item)
@@ -431,6 +466,7 @@ const geoip = ref<GeoIPStatus>()
 const geoAuto = ref(false)
 const geoInterval = ref(168)
 const geoUrl = ref('')
+const geositeUrl = ref('')
 const geoErr = ref('')
 const geoNotice = ref('')
 const geoSaving = ref(false)
@@ -441,30 +477,29 @@ const geoBadge = computed(() => {
   const g = geoip.value
   if (!g) return ''
   if (g.updating) return '更新中…'
-  if (g.loaded) return `已加载 · ${g.entries.toLocaleString()} 条网段`
-  return '未加载'
+  if (!g.loaded && !g.geosite_loaded) return '未加载'
+  return [
+    g.loaded ? `GeoIP ${g.entries.toLocaleString()} 条` : 'GeoIP 未加载',
+    g.geosite_loaded ? `GeoSite ${(g.geosite_entries || 0).toLocaleString()} 条` : 'GeoSite 未加载',
+  ].join(' · ')
 })
 
 const geoBadgeClass = computed(() => {
   const g = geoip.value
   if (!g) return ''
   if (g.updating) return 'accent'
-  return g.loaded ? 'ok' : ''
-})
-
-const geoFormat = computed(() => {
-  const f = geoip.value?.format
-  if (!f) return '—'
-  return f === 'csv' ? 'CSV' : f
+  return g.loaded || g.geosite_loaded ? 'ok' : ''
 })
 
 function applyGeoStatus(geo: GeoIPStatus, resetForm = false) {
   geoip.value = geo
   hasGeo.value = geo.loaded
+  hasGeosite.value = geo.geosite_loaded
   if (resetForm) {
     geoAuto.value = geo.auto_update
     geoInterval.value = geo.interval_hours
     geoUrl.value = geo.source_url
+    geositeUrl.value = geo.geosite_url
   }
   if (geo.updating) startGeoPolling()
   else stopGeoPolling()
@@ -505,9 +540,10 @@ async function saveGeo() {
       auto_update: geoAuto.value,
       interval_hours: geoInterval.value,
       source_url: geoUrl.value.trim(),
+      geosite_url: geositeUrl.value.trim(),
     })
     applyGeoStatus(res, true)
-    geoNotice.value = 'GeoIP 自动更新设置已保存'
+    geoNotice.value = '归属地库自动更新设置已保存'
   } catch (e) {
     if (e instanceof ApiError && e.status === 401) emit('expired')
     else geoErr.value = (e as Error).message
@@ -727,7 +763,7 @@ onBeforeUnmount(() => {
 
       <div v-if="Object.keys(filters).length" class="chips" style="margin-top: 10px">
         <button v-for="(val, key) in filters" :key="key" class="chip" @click="clearFilter(key)">
-          {{ ALL_DIMS[key] || key }}: {{ val || '未知' }} <X :size="12" />
+          {{ chipLabel(key, val) }} <X :size="12" />
         </button>
       </div>
     </div>
@@ -797,6 +833,7 @@ onBeforeUnmount(() => {
               <span :class="{ mono: group1 === 'source_ip' || group1 === 'domain' || group1 === 'user_id' }">
                 {{ rowTitle(row) }}
               </span>
+              <span v-for="badge in rowGeoBadges(row)" :key="badge" class="tag">{{ badge }}</span>
               <span v-if="row.kind === 'unknown'" class="tag">未知</span>
               <span v-if="row.partial" class="tag warn">不完整</span>
             </div>
@@ -877,11 +914,13 @@ onBeforeUnmount(() => {
           <div class="row-main">
             <div class="row-title">
               <span class="mono">{{ f.domain || f.target_ip || '未知目标' }}</span>
+              <span v-if="geoBadgeText(f.target_geo)" class="tag">{{ geoBadgeText(f.target_geo) }}</span>
               <span class="tag">{{ f.network.toUpperCase() }}</span>
               <span v-if="f.service" class="tag accent">{{ f.service }}</span>
             </div>
             <div class="row-meta mono">
-              {{ f.source_ip || '未知来源' }} · {{ f.nodeName }} · {{ f.inbound || '—' }} → {{ f.outbound || '—' }}
+              {{ f.source_ip || '未知来源' }}{{ geoBadgeText(f.source_geo) ? ' (' + geoBadgeText(f.source_geo) + ')' : '' }} ·
+              {{ f.nodeName }} · {{ f.inbound || '—' }} → {{ f.outbound || '—' }}
             </div>
           </div>
           <div class="row-right num" style="flex-direction: column; align-items: flex-end; gap: 2px">
@@ -979,17 +1018,17 @@ onBeforeUnmount(() => {
 
   <!-- ==================== RULES & RETENTION ==================== -->
   <template v-else-if="tab === 'rules' && !standalone">
-    <!-- GeoIP offline database -->
+    <!-- GeoIP & GeoSite offline databases -->
     <section class="card">
       <div class="card-head">
         <div class="geo-head">
           <h2 class="card-title geo-title">
-            <Globe :size="16" />GeoIP 离线归属地库
+            <Globe :size="16" />GeoIP &amp; GeoSite 离线规则库
             <span v-if="geoip" class="tag" :class="geoBadgeClass">{{ geoBadge }}</span>
           </h2>
-          <p class="card-sub">默认来源 Loyalsoldier/geoip · 归属信息仅影响新入账流量，不回溯历史</p>
+          <p class="card-sub">默认来源 Loyalsoldier/geoip 与 v2ray-rules-dat · 仅影响新入账流量，不回溯历史</p>
         </div>
-        <div v-if="geoip?.mode === 'managed'" class="toolbar">
+        <div v-if="geoip?.mode === 'managed' || geoip?.geosite_mode === 'managed'" class="toolbar">
           <button class="btn btn-sm" :disabled="geoSaving" @click="saveGeo">保存设置</button>
           <button class="btn-primary btn-sm" :disabled="geoUpdating || !!geoip?.updating" @click="updateGeoNow">
             <RefreshCw :size="14" :class="{ spin: geoip?.updating }" />{{ geoip?.updating ? '更新中…' : '立即更新' }}
@@ -1010,16 +1049,28 @@ onBeforeUnmount(() => {
 
       <div class="geo-grid">
         <div class="geo-cell">
-          <span class="field-label">库格式</span>
-          <span class="geo-val mono">{{ geoFormat }}</span>
+          <span class="field-label">GeoIP 网段数</span>
+          <span class="geo-val num">{{ geoip?.loaded ? geoip.entries.toLocaleString() : '—' }}</span>
         </div>
         <div class="geo-cell">
-          <span class="field-label">SHA-256 前 12 位</span>
+          <span class="field-label">GeoIP SHA-256 前 12 位</span>
           <span class="geo-val mono">{{ geoip?.sha256 ? geoip.sha256.slice(0, 12) : '—' }}</span>
         </div>
         <div class="geo-cell">
-          <span class="field-label">上次更新</span>
+          <span class="field-label">GeoIP 上次更新</span>
           <span class="geo-val">{{ geoip?.updated_at ? dateTime(geoip.updated_at) : '尚未更新' }}</span>
+        </div>
+        <div class="geo-cell">
+          <span class="field-label">GeoSite 域名数</span>
+          <span class="geo-val num">{{ geoip?.geosite_loaded ? (geoip.geosite_entries || 0).toLocaleString() : '—' }}</span>
+        </div>
+        <div class="geo-cell">
+          <span class="field-label">GeoSite SHA-256 前 12 位</span>
+          <span class="geo-val mono">{{ geoip?.geosite_sha256 ? geoip.geosite_sha256.slice(0, 12) : '—' }}</span>
+        </div>
+        <div class="geo-cell">
+          <span class="field-label">GeoSite 上次更新</span>
+          <span class="geo-val">{{ geoip?.geosite_updated_at ? dateTime(geoip.geosite_updated_at) : '尚未更新' }}</span>
         </div>
         <div class="geo-cell">
           <span class="field-label">上次检查</span>
@@ -1027,7 +1078,7 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
-      <div v-if="geoip?.mode === 'managed'" class="geo-form">
+      <div v-if="geoip?.mode === 'managed' || geoip?.geosite_mode === 'managed'" class="geo-form">
         <label class="field geo-check">
           <span class="field-label">后台自动更新</span>
           <span class="geo-check-row">
@@ -1046,14 +1097,27 @@ onBeforeUnmount(() => {
           </select>
         </label>
         <label class="field geo-span">
-          <span class="field-label">数据源 URL</span>
+          <span class="field-label">GeoIP 数据源 URL</span>
           <input
             v-model.trim="geoUrl"
             class="input mono"
             placeholder="https://github.com/Loyalsoldier/geoip/releases/latest/download/geoip.dat"
-            aria-label="数据源 URL"
+            aria-label="GeoIP 数据源 URL"
           />
           <span class="field-hint">支持留空恢复默认，或填写 HTTPS 加速镜像；更新时自动校验 .sha256sum</span>
+        </label>
+        <label class="field geo-span">
+          <span class="field-label">GeoSite 数据源 URL</span>
+          <input
+            v-model.trim="geositeUrl"
+            class="input mono"
+            :disabled="geoip?.geosite_mode !== 'managed'"
+            placeholder="https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat"
+            aria-label="GeoSite 数据源 URL"
+          />
+          <span class="field-hint">
+            {{ geoip?.geosite_mode === 'managed' ? 'Loyalsoldier/v2ray-rules-dat 域名分类库 · 支持留空恢复默认或填写加速镜像' : 'GeoSite 为本地挂载模式，在线更新已停用' }}
+          </span>
         </label>
       </div>
     </section>
@@ -1141,6 +1205,15 @@ onBeforeUnmount(() => {
 }
 .geo-head {
   min-width: 0;
+}
+.breakdown-row .row-title,
+.flow-row .row-title {
+  flex-wrap: wrap;
+  white-space: normal;
+}
+.breakdown-row .row-title > span:first-child,
+.flow-row .row-title > span:first-child {
+  overflow-wrap: anywhere;
 }
 .geo-title {
   flex-wrap: wrap;

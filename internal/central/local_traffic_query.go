@@ -380,6 +380,7 @@ func (s *localServer) localAnalysis(w http.ResponseWriter, r *http.Request) {
 		fail(w, 503, "暂时无法完成分析")
 		return
 	}
+	enrichAnalysisGeo(&result, s.rules)
 	if v.Get("format") == "masked" {
 		maskAnalysis(&result)
 		exportAnalysis(w, result, "redacted")

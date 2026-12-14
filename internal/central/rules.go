@@ -27,6 +27,10 @@ type Rules struct {
 	// and are read on demand only at boot or rule edits so we do not pin a
 	// second 16 MiB copy on the Go heap.
 	geoSHA string
+	// sitesSHA is the geosite counterpart of geoSHA: the checksum of the
+	// managed geosite.dat copy currently serving. Raw bytes stay in
+	// control.geoip.geosite_data and are read on demand only.
+	sitesSHA string
 	// geoPrevVersion remembers the pre-GeoIP-refresh version while rules
 	// themselves have not changed, so a background GeoIP refresh never causes
 	// a spurious 409 when an admin saves classification rules.
@@ -82,12 +86,32 @@ func (r *Rules) geoSource(ctx context.Context) ([]byte, error) {
 	return data, nil
 }
 
+// sitesSource resolves the geosite bytes for a compile: the local file wins
+// over the managed database cache. Callers hold mu or run before publication.
+func (r *Rules) sitesSource(ctx context.Context) ([]byte, error) {
+	if r.sites != "" {
+		return readLibrary(r.sites)
+	}
+	if r.db == nil || r.sitesSHA == "" {
+		return nil, nil
+	}
+	var data []byte
+	err := r.db.QueryRow(ctx, "SELECT geosite_data FROM control.geoip WHERE singleton").Scan(&data)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, errors.New("无法读取已缓存的 geosite 数据")
+	}
+	return data, nil
+}
+
 func (r *Rules) compile(input []classify.Rule) (*classify.Set, error) {
 	return r.compileContext(context.Background(), input)
 }
 
 func (r *Rules) compileContext(ctx context.Context, input []classify.Rule) (*classify.Set, error) {
-	sites, err := readLibrary(r.sites)
+	sites, err := r.sitesSource(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -105,20 +129,30 @@ func LoadRules(ctx context.Context, db *pgxpool.Pool, sites, geo string) (*Rules
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return nil, errors.New("cannot read classification settings")
 	}
-	var cached []byte
-	if geo == "" && db != nil {
-		var sha string
-		err := db.QueryRow(ctx, "SELECT data,sha256 FROM control.geoip WHERE singleton").Scan(&cached, &sha)
+	var cached, cachedSites []byte
+	if db != nil && (geo == "" || sites == "") {
+		var sha, sitesSHA string
+		err := db.QueryRow(ctx, "SELECT data,sha256,geosite_data,geosite_sha256 FROM control.geoip WHERE singleton").Scan(&cached, &sha, &cachedSites, &sitesSHA)
 		switch {
-		case err == nil && len(cached) > 0:
-			r.geoSHA = sha
-		case err != nil && !errors.Is(err, pgx.ErrNoRows):
+		case err == nil:
+			if geo == "" && len(cached) > 0 {
+				r.geoSHA = sha
+			}
+			if sites == "" && len(cachedSites) > 0 {
+				r.sitesSHA = sitesSHA
+			}
+		case errors.Is(err, pgx.ErrNoRows):
+			cached, cachedSites = nil, nil
+		default:
 			return nil, errors.New("cannot read the managed GeoIP cache")
 		}
 	}
-	sitesBytes, err := readLibrary(r.sites)
-	if err != nil {
-		return nil, err
+	// A mounted local file always wins over the managed cache on its side.
+	sitesBytes := cachedSites
+	if sites != "" {
+		if sitesBytes, err = readLibrary(sites); err != nil {
+			return nil, err
+		}
 	}
 	var geoBytes []byte
 	if geo != "" {
@@ -130,11 +164,32 @@ func LoadRules(ctx context.Context, db *pgxpool.Pool, sites, geo string) (*Rules
 		geoBytes = cached
 	}
 	set, err := classify.Compile(rules, sitesBytes, geoBytes)
-	if err != nil && len(cached) > 0 {
-		// A corrupted stored cache must not keep the panel from starting.
-		log.Print("geoip: the stored database failed to compile, starting without location data")
-		r.geoSHA = ""
-		set, err = classify.Compile(rules, sitesBytes, nil)
+	if err != nil && (geo == "" && len(cached) > 0 || sites == "" && len(cachedSites) > 0) {
+		// A corrupted stored cache must not keep the panel from starting:
+		// test each managed copy alone, keep only the sides that compile and
+		// let the background updater refetch what was dropped. Rules that
+		// need geosite categories still fail loudly when no usable copy
+		// remains — the same as a deleted local library file.
+		badSites := false
+		if sites == "" && len(cachedSites) > 0 {
+			_, e := classify.Compile(rules, sitesBytes, nil)
+			badSites = e != nil
+		}
+		badGeo := false
+		if geo == "" && len(cached) > 0 {
+			_, e := classify.Compile(rules, nil, geoBytes)
+			badGeo = e != nil
+		}
+		if badSites || badGeo {
+			log.Print("geoip: a stored cache failed to compile, starting without the bad copy")
+			if badSites {
+				r.sitesSHA, sitesBytes = "", nil
+			}
+			if badGeo {
+				r.geoSHA, geoBytes = "", nil
+			}
+			set, err = classify.Compile(rules, sitesBytes, geoBytes)
+		}
 	}
 	if err != nil {
 		return nil, err
@@ -144,20 +199,31 @@ func LoadRules(ctx context.Context, db *pgxpool.Pool, sites, geo string) (*Rules
 }
 
 // ConfigureGeoIP applies the environment's managed GeoIP choices after
-// LoadRules: autoDisabled turns the background scheduler off, and a non-empty
-// defaultURL is validated and persisted as the managed source so restarts
-// keep the operator's override.
-func (r *Rules) ConfigureGeoIP(ctx context.Context, autoDisabled bool, defaultURL string) error {
+// LoadRules: autoDisabled turns the background scheduler off, and non-empty
+// URLs are validated and persisted as the managed sources so restarts keep
+// the operator's overrides.
+func (r *Rules) ConfigureGeoIP(ctx context.Context, autoDisabled bool, geoURL, geositeURL string) error {
 	r.envDisabled = autoDisabled
-	if defaultURL == "" || r.geo != "" || r.db == nil {
+	if r.db == nil {
 		return nil
 	}
-	sourceURL, err := validateGeoIPURL(defaultURL, false)
-	if err != nil {
-		return errors.New("NEXUS_GEOIP_URL must be a valid HTTPS .dat URL")
+	if geoURL != "" && r.geo == "" {
+		sourceURL, err := validateGeoIPURL(geoURL, false)
+		if err != nil {
+			return errors.New("NEXUS_GEOIP_URL must be a valid HTTPS .dat URL")
+		}
+		if _, err := r.db.Exec(ctx, "UPDATE control.geoip SET source_url=$1 WHERE singleton", sourceURL); err != nil {
+			return errors.New("cannot persist NEXUS_GEOIP_URL")
+		}
 	}
-	if _, err := r.db.Exec(ctx, "UPDATE control.geoip SET source_url=$1 WHERE singleton", sourceURL); err != nil {
-		return errors.New("cannot persist NEXUS_GEOIP_URL")
+	if geositeURL != "" && r.sites == "" {
+		siteURL, err := validateGeoIPURL(geositeURL, false)
+		if err != nil {
+			return errors.New("NEXUS_GEOSITE_URL must be a valid HTTPS .dat URL")
+		}
+		if _, err := r.db.Exec(ctx, "UPDATE control.geoip SET geosite_url=$1 WHERE singleton", siteURL); err != nil {
+			return errors.New("cannot persist NEXUS_GEOSITE_URL")
+		}
 	}
 	return nil
 }
@@ -165,7 +231,7 @@ func (r *Rules) ConfigureGeoIP(ctx context.Context, autoDisabled bool, defaultUR
 func (s *Server) classification(w http.ResponseWriter, r *http.Request) {
 	if r.Method == "GET" {
 		cur := s.rules.current.Load()
-		reply(w, 200, map[string]any{"version": cur.Version, "rules": cur.Rules, "geosite": s.rules.sites != "", "geo": cur.LocationCount() > 0})
+		reply(w, 200, map[string]any{"version": cur.Version, "rules": cur.Rules, "geosite": s.rules.sites != "" || cur.SiteCount() > 0, "geo": cur.LocationCount() > 0})
 		return
 	}
 	var input struct {

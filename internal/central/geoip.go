@@ -25,6 +25,9 @@ import (
 const (
 	// DefaultGeoIPURL is the managed GeoIP source preloaded into control.geoip.
 	DefaultGeoIPURL = "https://github.com/Loyalsoldier/geoip/releases/latest/download/geoip.dat"
+	// DefaultGeoSiteURL is the managed geosite source preloaded into
+	// control.geoip next to the GeoIP one.
+	DefaultGeoSiteURL = "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat"
 	// maxGeoIPBytes caps one downloaded database at 64 MiB.
 	maxGeoIPBytes = 64 << 20
 	// maxChecksumBytes caps one downloaded checksum file at 4 KiB.
@@ -190,33 +193,44 @@ func geoIPGet(ctx context.Context, client *http.Client, timeout time.Duration, r
 	return data, nil
 }
 
-// fetchAndCompileGeoIP downloads the checksum, skips work when the loaded copy
-// already matches, then downloads, size- and checksum-verifies the database
-// and proves it compiles with live rules. It runs without r.mu so a slow
-// download never blocks rule edits.
-func fetchAndCompileGeoIP(ctx context.Context, client *http.Client, sourceURL, currentSHA string, currentLoaded, allowLoopback bool, curRules []classify.Rule, sitesBytes []byte) (data []byte, sha string, set *classify.Set, unchanged bool, err error) {
+// fetchVerifiedDat downloads one rule library: its published checksum first,
+// a skip when the loaded copy already matches, then the size- and
+// checksum-verified payload itself. It never compiles, so it serves the
+// GeoIP and the geosite pipeline alike.
+func fetchVerifiedDat(ctx context.Context, client *http.Client, sourceURL, currentSHA string, currentLoaded, allowLoopback bool, what string) (data []byte, sha string, unchanged bool, err error) {
 	sourceURL, err = validateGeoIPURL(sourceURL, allowLoopback)
 	if err != nil {
-		return nil, "", nil, false, err
+		return nil, "", false, err
 	}
 	checksum, err := geoIPGet(ctx, client, 15*time.Second, sourceURL+".sha256sum", maxChecksumBytes, "校验和")
 	if err != nil {
-		return nil, "", nil, false, err
+		return nil, "", false, err
 	}
 	wantSHA, err := parseSHA256Sum(checksum)
 	if err != nil {
-		return nil, "", nil, false, err
+		return nil, "", false, err
 	}
 	if wantSHA == currentSHA && currentLoaded {
-		return nil, "", nil, true, nil
+		return nil, "", true, nil
 	}
-	data, err = geoIPGet(ctx, client, 90*time.Second, sourceURL, maxGeoIPBytes, "归属库")
+	data, err = geoIPGet(ctx, client, 90*time.Second, sourceURL, maxGeoIPBytes, what)
 	if err != nil {
-		return nil, "", nil, false, err
+		return nil, "", false, err
 	}
 	sum := sha256.Sum256(data)
 	if hex.EncodeToString(sum[:]) != wantSHA {
-		return nil, "", nil, false, errors.New("归属库校验和不匹配")
+		return nil, "", false, errors.New(what + "校验和不匹配")
+	}
+	return data, wantSHA, false, nil
+}
+
+// fetchAndCompileGeoIP downloads and verifies one GeoIP database and proves
+// it compiles with live rules. It runs without r.mu so a slow download never
+// blocks rule edits.
+func fetchAndCompileGeoIP(ctx context.Context, client *http.Client, sourceURL, currentSHA string, currentLoaded, allowLoopback bool, curRules []classify.Rule, sitesBytes []byte) (data []byte, sha string, set *classify.Set, unchanged bool, err error) {
+	data, sha, unchanged, err = fetchVerifiedDat(ctx, client, sourceURL, currentSHA, currentLoaded, allowLoopback, "归属库")
+	if err != nil || unchanged {
+		return nil, "", nil, unchanged, err
 	}
 	set, err = classify.Compile(curRules, sitesBytes, data)
 	if err != nil {
@@ -225,15 +239,16 @@ func fetchAndCompileGeoIP(ctx context.Context, client *http.Client, sourceURL, c
 	if set.LocationCount() <= 0 {
 		return nil, "", nil, false, errors.New("归属库没有可用网段")
 	}
-	return data, wantSHA, set, false, nil
+	return data, sha, set, false, nil
 }
 
-// UpdateGeoIP runs one managed GeoIP refresh: single-flight, download and
-// verify without holding mu, then publish the compiled set and the database
-// row together. Failures only touch last_error.
+// UpdateGeoIP runs one managed refresh of every side that is not mounted
+// from a local file: single-flight, download and verify without holding mu,
+// then publish the compiled set and the database row together. Failures only
+// touch last_error.
 func (r *Rules) UpdateGeoIP(ctx context.Context) (bool, error) {
-	if r.geo != "" {
-		return false, errors.New("已挂载本地归属库，未启用在线更新")
+	if r.geo != "" && r.sites != "" {
+		return false, errors.New("已挂载本地规则库，未启用在线更新")
 	}
 	if !r.updating.CompareAndSwap(false, true) {
 		return false, errGeoIPBusy
@@ -242,46 +257,93 @@ func (r *Rules) UpdateGeoIP(ctx context.Context) (bool, error) {
 	return r.runGeoIPUpdate(ctx)
 }
 
-// runGeoIPUpdate is the update body once the single-flight slot is held.
+// runGeoIPUpdate is the update body once the single-flight slot is held. It
+// refreshes the managed geoip.dat and geosite.dat sources in one pass so
+// both sides are always published against one compiled set: download and
+// verify without holding mu, compile the combined result, then write the
+// updated columns and the serving set together. Failures only touch
+// last_error.
 func (r *Rules) runGeoIPUpdate(ctx context.Context) (bool, error) {
 	if r.db == nil {
 		return false, errors.New("数据库不可用")
 	}
-	var sourceURL string
-	if err := r.db.QueryRow(ctx, "SELECT source_url FROM control.geoip WHERE singleton").Scan(&sourceURL); err != nil {
+	managedGeo, managedSites := r.geo == "", r.sites == ""
+	if !managedGeo && !managedSites {
+		return false, errors.New("已挂载本地规则库，未启用在线更新")
+	}
+	var sourceURL, siteURL string
+	if err := r.db.QueryRow(ctx, "SELECT source_url,geosite_url FROM control.geoip WHERE singleton").Scan(&sourceURL, &siteURL); err != nil {
 		return false, r.failGeoIP(err)
 	}
 	// The "unchanged" decision compares against the in-memory copy so every
 	// replica converges on what it actually serves, not just what the row says.
 	r.mu.Lock()
-	currentSHA := r.geoSHA
+	currentSHA, currentSitesSHA := r.geoSHA, r.sitesSHA
 	r.mu.Unlock()
-	currentLoaded := r.current.Load().LocationCount() > 0 && currentSHA != ""
-	sitesBytes, err := readLibrary(r.sites)
-	if err != nil {
-		return false, r.failGeoIP(err)
-	}
+	cur := r.current.Load()
+	currentLoaded := cur.LocationCount() > 0 && currentSHA != ""
+	currentSitesLoaded := cur.SiteCount() > 0 && currentSitesSHA != ""
 	client := r.httpClient
 	if client == nil {
 		client = geoIPClient(r.allowTestLoopback)
 	}
-	curRules := r.current.Load().Rules
-	data, wantSHA, set, unchanged, err := fetchAndCompileGeoIP(ctx, client, sourceURL, currentSHA, currentLoaded, r.allowTestLoopback, curRules, sitesBytes)
-	if err != nil {
-		return false, r.failGeoIP(err)
+	var geoBytes, sitesBytes []byte
+	var geoSHA, sitesSHA string
+	geoChanged, sitesChanged := false, false
+	if managedGeo {
+		data, sha, unchanged, err := fetchVerifiedDat(ctx, client, sourceURL, currentSHA, currentLoaded, r.allowTestLoopback, "归属库")
+		if err != nil {
+			return false, r.failGeoIP(err)
+		}
+		if !unchanged {
+			geoBytes, geoSHA, geoChanged = data, sha, true
+		}
 	}
-	if unchanged {
+	if managedSites {
+		data, sha, unchanged, err := fetchVerifiedDat(ctx, client, siteURL, currentSitesSHA, currentSitesLoaded, r.allowTestLoopback, "站点库")
+		if err != nil {
+			return false, r.failGeoIP(err)
+		}
+		if !unchanged {
+			sitesBytes, sitesSHA, sitesChanged = data, sha, true
+		}
+	}
+	if !geoChanged && !sitesChanged {
 		if _, err := r.db.Exec(ctx, "UPDATE control.geoip SET last_checked_at=now(), last_error='' WHERE singleton"); err != nil {
 			return false, err
 		}
 		return false, nil
+	}
+	var err error
+	if geoBytes == nil {
+		if geoBytes, err = r.geoSource(ctx); err != nil {
+			return false, r.failGeoIP(err)
+		}
+	}
+	if sitesBytes == nil {
+		if sitesBytes, err = r.sitesSource(ctx); err != nil {
+			return false, r.failGeoIP(err)
+		}
+	}
+	// Prove the combined result compiles and each updated side carries data
+	// before touching the database or the serving set.
+	curRules := r.current.Load().Rules
+	set, err := classify.Compile(curRules, sitesBytes, geoBytes)
+	if err != nil {
+		return false, r.failGeoIP(err)
+	}
+	if geoChanged && set.LocationCount() <= 0 {
+		return false, r.failGeoIP(errors.New("归属库没有可用网段"))
+	}
+	if sitesChanged && set.SiteCount() <= 0 {
+		return false, r.failGeoIP(errors.New("站点库没有可用站点"))
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if cur := r.current.Load(); !sameRules(cur.Rules, set.Rules) {
 		// Rules changed while downloading; recompile once against the latest
 		// set so publication never rolls a rule edit back.
-		if set, err = classify.Compile(cur.Rules, sitesBytes, data); err != nil {
+		if set, err = classify.Compile(cur.Rules, sitesBytes, geoBytes); err != nil {
 			return false, r.failGeoIP(err)
 		}
 	}
@@ -293,14 +355,27 @@ func (r *Rules) runGeoIPUpdate(ctx context.Context) (bool, error) {
 		if !locked {
 			return errGeoIPBusy
 		}
-		_, err := tx.Exec(ctx, "UPDATE control.geoip SET data=$1,sha256=$2,entries=$3,updated_at=now(),last_checked_at=now(),last_error='' WHERE singleton", data, wantSHA, set.LocationCount())
+		if geoChanged && sitesChanged {
+			_, err := tx.Exec(ctx, "UPDATE control.geoip SET data=$1,sha256=$2,entries=$3,updated_at=now(),geosite_data=$4,geosite_sha256=$5,geosite_entries=$6,geosite_updated_at=now(),last_checked_at=now(),last_error='' WHERE singleton", geoBytes, geoSHA, set.LocationCount(), sitesBytes, sitesSHA, set.SiteCount())
+			return err
+		}
+		if geoChanged {
+			_, err := tx.Exec(ctx, "UPDATE control.geoip SET data=$1,sha256=$2,entries=$3,updated_at=now(),last_checked_at=now(),last_error='' WHERE singleton", geoBytes, geoSHA, set.LocationCount())
+			return err
+		}
+		_, err := tx.Exec(ctx, "UPDATE control.geoip SET geosite_data=$1,geosite_sha256=$2,geosite_entries=$3,geosite_updated_at=now(),last_checked_at=now(),last_error='' WHERE singleton", sitesBytes, sitesSHA, set.SiteCount())
 		return err
 	})
 	if err != nil {
 		return false, r.failGeoIP(err)
 	}
 	r.geoPrevVersion = r.current.Load().Version
-	r.geoSHA = wantSHA
+	if geoChanged {
+		r.geoSHA = geoSHA
+	}
+	if sitesChanged {
+		r.sitesSHA = sitesSHA
+	}
 	r.current.Store(set)
 	return true, nil
 }
@@ -335,14 +410,14 @@ func (r *Rules) serviceContext() context.Context {
 	return context.Background()
 }
 
-// RunGeoIPUpdater drives the scheduled managed updates until shutdown. With a
-// local location file mounted or NEXUS_GEOIP_AUTO=false it makes no outbound
-// requests at all.
+// RunGeoIPUpdater drives the scheduled managed updates until shutdown. With
+// both library files mounted locally or NEXUS_GEOIP_AUTO=false it makes no
+// outbound requests at all.
 func (r *Rules) RunGeoIPUpdater(ctx context.Context, db *pgxpool.Pool) {
 	r.mu.Lock()
 	r.serviceCtx = ctx
 	r.mu.Unlock()
-	if r.geo != "" || r.envDisabled || db == nil {
+	if r.geo != "" && r.sites != "" || r.envDisabled || db == nil {
 		return
 	}
 	timer := time.NewTimer(5 * time.Second)
@@ -359,13 +434,15 @@ func (r *Rules) RunGeoIPUpdater(ctx context.Context, db *pgxpool.Pool) {
 }
 
 // geoIPCheck runs one schedule pass: a failed first fetch retries after ten
-// minutes, otherwise the configured interval decides. It never blocks
-// shutdown — every operation runs on the cancellable service context.
+// minutes, otherwise the configured interval decides. A side is still on its
+// first fetch until its own timestamp exists and a local mount never counts.
+// It never blocks shutdown — every operation runs on the cancellable service
+// context.
 func (r *Rules) geoIPCheck(ctx context.Context) time.Duration {
 	var auto bool
 	var hours int
-	var updated, checked *time.Time
-	err := r.db.QueryRow(ctx, "SELECT auto_update,interval_hours,updated_at,last_checked_at FROM control.geoip WHERE singleton").Scan(&auto, &hours, &updated, &checked)
+	var updated, siteUpdated, checked *time.Time
+	err := r.db.QueryRow(ctx, "SELECT auto_update,interval_hours,updated_at,geosite_updated_at,last_checked_at FROM control.geoip WHERE singleton").Scan(&auto, &hours, &updated, &siteUpdated, &checked)
 	if err != nil {
 		log.Print("geoip schedule check failed, will retry")
 		return 10 * time.Minute
@@ -373,23 +450,24 @@ func (r *Rules) geoIPCheck(ctx context.Context) time.Duration {
 	if !auto {
 		return time.Hour
 	}
+	firstFetch := r.geo == "" && updated == nil || r.sites == "" && siteUpdated == nil
 	due := false
-	if updated == nil {
+	if firstFetch {
 		due = checked == nil || time.Since(*checked) >= 10*time.Minute
 	} else {
 		due = checked == nil || time.Since(*checked) >= time.Duration(hours)*time.Hour
 	}
 	if !due {
-		if updated == nil {
+		if firstFetch {
 			return 10 * time.Minute
 		}
 		return time.Hour
 	}
-	workCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	workCtx, cancel := context.WithTimeout(ctx, 3*time.Minute)
 	defer cancel()
 	if _, err := r.UpdateGeoIP(workCtx); err != nil && !errors.Is(err, errGeoIPBusy) {
 		log.Print("geoip scheduled update failed, will retry")
-		if updated == nil {
+		if firstFetch {
 			return 10 * time.Minute
 		}
 	}
@@ -397,41 +475,54 @@ func (r *Rules) geoIPCheck(ctx context.Context) time.Duration {
 }
 
 // GeoIPStatus is the /api/v1/geoip payload: what is serving now plus the
-// persisted schedule.
+// persisted schedule, one block for the GeoIP database and one for geosite.
 type GeoIPStatus struct {
-	Mode          string     `json:"mode"`
-	Loaded        bool       `json:"loaded"`
-	Format        string     `json:"format"`
-	Entries       int        `json:"entries"`
-	SHA256        string     `json:"sha256"`
-	AutoUpdate    bool       `json:"auto_update"`
-	IntervalHours int        `json:"interval_hours"`
-	SourceURL     string     `json:"source_url"`
-	UpdatedAt     *time.Time `json:"updated_at"`
-	LastCheckedAt *time.Time `json:"last_checked_at"`
-	LastError     string     `json:"last_error"`
-	Updating      bool       `json:"updating"`
-	EnvDisabled   bool       `json:"env_disabled"`
+	Mode             string     `json:"mode"`
+	Loaded           bool       `json:"loaded"`
+	Format           string     `json:"format"`
+	Entries          int        `json:"entries"`
+	SHA256           string     `json:"sha256"`
+	GeositeMode      string     `json:"geosite_mode"`
+	GeositeLoaded    bool       `json:"geosite_loaded"`
+	GeositeEntries   int        `json:"geosite_entries"`
+	GeositeSHA256    string     `json:"geosite_sha256"`
+	GeositeURL       string     `json:"geosite_url"`
+	GeositeUpdatedAt *time.Time `json:"geosite_updated_at"`
+	AutoUpdate       bool       `json:"auto_update"`
+	IntervalHours    int        `json:"interval_hours"`
+	SourceURL        string     `json:"source_url"`
+	UpdatedAt        *time.Time `json:"updated_at"`
+	LastCheckedAt    *time.Time `json:"last_checked_at"`
+	LastError        string     `json:"last_error"`
+	Updating         bool       `json:"updating"`
+	EnvDisabled      bool       `json:"env_disabled"`
 }
 
 // geoipStatus merges the in-memory serving state with the persisted row.
 func (s *Server) geoipStatus(ctx context.Context) (GeoIPStatus, error) {
 	cur := s.rules.current.Load()
 	st := GeoIPStatus{
-		Mode:        "managed",
-		Loaded:      cur.LocationCount() > 0,
-		Format:      cur.LocationFormat(),
-		Entries:     cur.LocationCount(),
-		Updating:    s.rules.updating.Load(),
-		EnvDisabled: s.rules.envDisabled,
+		Mode:           "managed",
+		Loaded:         cur.LocationCount() > 0,
+		Format:         cur.LocationFormat(),
+		Entries:        cur.LocationCount(),
+		GeositeMode:    "managed",
+		GeositeLoaded:  cur.SiteCount() > 0,
+		GeositeEntries: cur.SiteCount(),
+		Updating:       s.rules.updating.Load(),
+		EnvDisabled:    s.rules.envDisabled,
 	}
 	if s.rules.geo != "" {
 		st.Mode = "local"
 	}
+	if s.rules.sites != "" {
+		st.GeositeMode = "local"
+	}
 	s.rules.mu.Lock()
 	st.SHA256 = s.rules.geoSHA
+	st.GeositeSHA256 = s.rules.sitesSHA
 	s.rules.mu.Unlock()
-	err := s.db.QueryRow(ctx, "SELECT auto_update,interval_hours,source_url,updated_at,last_checked_at,last_error FROM control.geoip WHERE singleton").Scan(&st.AutoUpdate, &st.IntervalHours, &st.SourceURL, &st.UpdatedAt, &st.LastCheckedAt, &st.LastError)
+	err := s.db.QueryRow(ctx, "SELECT auto_update,interval_hours,source_url,updated_at,last_checked_at,last_error,geosite_url,geosite_updated_at FROM control.geoip WHERE singleton").Scan(&st.AutoUpdate, &st.IntervalHours, &st.SourceURL, &st.UpdatedAt, &st.LastCheckedAt, &st.LastError, &st.GeositeURL, &st.GeositeUpdatedAt)
 	return st, err
 }
 
@@ -446,16 +537,17 @@ func (s *Server) geoip(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var input struct {
-		Action        string `json:"action"`
-		AutoUpdate    *bool  `json:"auto_update"`
-		IntervalHours int    `json:"interval_hours"`
-		SourceURL     string `json:"source_url"`
+		Action        string  `json:"action"`
+		AutoUpdate    *bool   `json:"auto_update"`
+		IntervalHours int     `json:"interval_hours"`
+		SourceURL     string  `json:"source_url"`
+		GeositeURL    *string `json:"geosite_url"`
 	}
 	if !decodeLimit(w, r, &input, 64<<10) {
 		return
 	}
-	if s.rules.geo != "" {
-		fail(w, 400, "已挂载本地归属库，不支持托管更新")
+	if s.rules.geo != "" && s.rules.sites != "" {
+		fail(w, 400, "已挂载本地规则库，不支持托管更新")
 		return
 	}
 	switch input.Action {
@@ -471,7 +563,21 @@ func (s *Server) geoip(w http.ResponseWriter, r *http.Request) {
 			fail(w, 400, "更新源必须是 HTTPS 的 .dat 直链")
 			return
 		}
-		if _, err := s.db.Exec(r.Context(), "UPDATE control.geoip SET auto_update=coalesce($1,auto_update),interval_hours=$2,source_url=$3 WHERE singleton", input.AutoUpdate, input.IntervalHours, sourceURL); err != nil {
+		// Omitted keeps the persisted geosite source; an empty string resets
+		// it to the built-in default.
+		var siteURL any
+		if input.GeositeURL != nil {
+			trimmed := strings.TrimSpace(*input.GeositeURL)
+			if trimmed == "" {
+				siteURL = DefaultGeoSiteURL
+			} else if _, err := validateGeoIPURL(trimmed, false); err != nil {
+				fail(w, 400, "更新源必须是 HTTPS 的 .dat 直链")
+				return
+			} else {
+				siteURL = trimmed
+			}
+		}
+		if _, err := s.db.Exec(r.Context(), "UPDATE control.geoip SET auto_update=coalesce($1,auto_update),interval_hours=$2,source_url=$3,geosite_url=coalesce($4,geosite_url) WHERE singleton", input.AutoUpdate, input.IntervalHours, sourceURL, siteURL); err != nil {
 			fail(w, 503, "GeoIP 设置保存失败")
 			return
 		}
@@ -480,7 +586,7 @@ func (s *Server) geoip(w http.ResponseWriter, r *http.Request) {
 		// spawn an update; the download runs on the long-lived service context
 		// with its own deadline, outside this request's 10-second budget.
 		if s.rules.updating.CompareAndSwap(false, true) {
-			ctx, cancel := context.WithTimeout(s.rules.serviceContext(), 2*time.Minute)
+			ctx, cancel := context.WithTimeout(s.rules.serviceContext(), 3*time.Minute)
 			go func() {
 				defer cancel()
 				defer s.rules.updating.Store(false)

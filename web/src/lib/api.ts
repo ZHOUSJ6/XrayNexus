@@ -216,6 +216,7 @@ export interface AnalysisReport extends Usage {
   starts: number
   gaps: number
   rows: AnalysisRow[]
+  geo?: Record<string, GeoInfo>
 }
 
 export interface ManagedState {
@@ -250,6 +251,12 @@ export interface GeoIPStatus {
   last_error: string
   updating: boolean
   env_disabled: boolean
+  geosite_mode: 'local' | 'managed'
+  geosite_loaded: boolean
+  geosite_entries: number
+  geosite_sha256: string
+  geosite_url: string
+  geosite_updated_at: string | null
 }
 
 export type Edit = { op: 'add' | 'set' | 'remove'; path: string[]; value?: unknown }
@@ -396,10 +403,38 @@ export function duration(ms: number): string {
   return `${Math.floor(sec / 3600)}h ${Math.floor((sec % 3600) / 60)}m`
 }
 
+let regionNames: Intl.DisplayNames | undefined
+try {
+  regionNames = new Intl.DisplayNames(['zh-CN'], { type: 'region' })
+} catch {
+  regionNames = undefined
+}
+
+export function countryName(code: string): string {
+  if (!code) return ''
+  const upper = code.toUpperCase()
+  if (upper === 'PRIVATE') return '内网'
+  if (/^[A-Z]{2}$/.test(upper)) {
+    try {
+      return regionNames?.of(upper) || upper
+    } catch {
+      return upper
+    }
+  }
+  return code
+}
+
+export function geoBadgeText(g?: GeoInfo): string {
+  if (!g) return ''
+  const parts: string[] = []
+  for (const part of [countryName(g.country), g.region, g.isp]) {
+    if (part && !parts.includes(part)) parts.push(part)
+  }
+  return parts.join(' · ')
+}
+
 export function geoText(g?: GeoInfo): string {
-  if (!g) return '未知'
-  const parts = [g.country, g.region, g.isp].filter(Boolean)
-  return parts.length ? parts.join(' · ') : '未知'
+  return geoBadgeText(g) || '未知'
 }
 
 export function isSecretKey(key: string): boolean {

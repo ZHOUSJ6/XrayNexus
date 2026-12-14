@@ -18,6 +18,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"xraynexus/internal/classify"
 )
 
 var fields = map[string]string{
@@ -153,6 +154,48 @@ type analysisResult struct {
 	Down   int64       `json:"downlink_bytes"`
 	Starts int64       `json:"starts"`
 	Gaps   int         `json:"gaps"`
+	// Geo maps every IP the response carries to its current offline location,
+	// so historical rows light up without rewriting stored aggregates.
+	Geo map[string]classify.Location `json:"geo,omitempty"`
+}
+
+// enrichAnalysisGeo annotates the response's grouped IP keys and IP filter
+// values with the live location lookup; it never rewrites history and stays
+// silent when no location index is loaded or nothing resolves.
+func enrichAnalysisGeo(result *analysisResult, rules *Rules) {
+	if rules == nil {
+		return
+	}
+	cur := rules.current.Load()
+	if cur == nil || cur.LocationCount() == 0 {
+		return
+	}
+	geo := map[string]classify.Location{}
+	for i, column := range result.Group {
+		if column != "source_ip" && column != "target_ip" {
+			continue
+		}
+		for _, row := range result.Rows {
+			if i >= len(row.Keys) {
+				continue
+			}
+			if ip := row.Keys[i]; ip != "" {
+				if loc := cur.Locate(ip); loc != (classify.Location{}) {
+					geo[ip] = loc
+				}
+			}
+		}
+	}
+	for _, key := range []string{"source_ip", "target_ip"} {
+		if ip := result.Values[key]; ip != "" {
+			if loc := cur.Locate(ip); loc != (classify.Location{}) {
+				geo[ip] = loc
+			}
+		}
+	}
+	if len(geo) > 0 {
+		result.Geo = geo
+	}
 }
 
 // Every identifier/expression comes from a fixed allowlist. Values are bind
@@ -248,6 +291,7 @@ func (s *Server) analyze(ctx context.Context, f filter) (analysisResult, error) 
 		}
 		return tx.QueryRow(ctx, `SELECT count(*) FROM traffic.gaps WHERE observed_at>=$1 AND observed_at<$2 AND ($3='' OR node_id::text=$3)`, f.Start, f.End, f.Values["node"]).Scan(&result.Gaps)
 	})
+	enrichAnalysisGeo(&result, s.rules)
 	return result, err
 }
 
@@ -310,6 +354,8 @@ func exportAnalysis(w http.ResponseWriter, result analysisResult, filters string
 
 // Use a new key per file so deterministic labels cannot be joined across exports.
 func maskAnalysis(result *analysisResult) {
+	// Redacted exports must not carry the raw-IP location map either.
+	result.Geo = nil
 	var key [32]byte
 	rand.Read(key[:])
 	for i, r := range result.Rows {

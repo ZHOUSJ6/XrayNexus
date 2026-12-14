@@ -75,10 +75,12 @@ type matcher struct {
 	site    *site
 }
 type Set struct {
-	Version   string
-	Rules     []Rule
-	ordered   []matcher
-	locations locationIndex
+	Version          string
+	Rules            []Rule
+	ordered          []matcher
+	locations        locationIndex
+	siteEntries      int
+	geoSiteFallbacks []fallbackSite
 }
 
 // LocationCount reports how many CIDR entries the offline location index holds.
@@ -95,6 +97,118 @@ func (s *Set) LocationFormat() string {
 		return ""
 	}
 	return s.locations.format
+}
+
+// SiteCount reports how many GeoSite domain entries the set loaded from the
+// offline geosite.dat: explicit rule categories plus built-in fallback groups.
+func (s *Set) SiteCount() int {
+	if s == nil {
+		return 0
+	}
+	return s.siteEntries
+}
+
+// fallbackSite is one built-in GeoSite community category consulted when no
+// explicit rule matches. id and pattern are the lower-case rule fields,
+// precomputed so a fallback hit never allocates.
+type fallbackSite struct {
+	code     string // GeoSite group name, upper case
+	id       string // "geosite:" + lower-case code
+	pattern  string // lower-case code
+	category string
+	service  string
+	site     *site
+}
+
+func newFallback(code, category, service string) fallbackSite {
+	lower := strings.ToLower(code)
+	return fallbackSite{code: code, id: "geosite:" + lower, pattern: lower, category: category, service: service}
+}
+
+// defaultGeoSiteFallbacks orders the built-in community categories from
+// specific brands through community categories down to broad regions; the
+// first group whose site matches the domain wins. Every code exists in
+// Loyalsoldier's v2ray-rules-dat geosite.dat.
+var defaultGeoSiteFallbacks = []fallbackSite{
+	// Specific brands first.
+	newFallback("OPENAI", "AI 服务", "OpenAI"),
+	newFallback("ANTHROPIC", "AI 服务", "Anthropic"),
+	newFallback("GOOGLE-GEMINI", "AI 服务", "Google Gemini"),
+	newFallback("DEEPSEEK", "AI 服务", "DeepSeek"),
+	newFallback("PERPLEXITY", "AI 服务", "Perplexity"),
+	newFallback("XAI", "AI 服务", "xAI"),
+	newFallback("CURSOR", "AI 服务", "Cursor"),
+	newFallback("HUGGINGFACE", "AI 服务", "HuggingFace"),
+	newFallback("YOUTUBE", "视频媒体", "YouTube"),
+	newFallback("NETFLIX", "视频媒体", "Netflix"),
+	newFallback("TIKTOK", "视频媒体", "TikTok"),
+	newFallback("BILIBILI", "视频媒体", "Bilibili"),
+	newFallback("TWITCH", "视频媒体", "Twitch"),
+	newFallback("SPOTIFY", "视频媒体", "Spotify"),
+	newFallback("TELEGRAM", "社交媒体", "Telegram"),
+	newFallback("DISCORD", "社交媒体", "Discord"),
+	newFallback("TWITTER", "社交媒体", "X"),
+	newFallback("FACEBOOK", "社交媒体", "Meta"),
+	newFallback("INSTAGRAM", "社交媒体", "Instagram"),
+	newFallback("REDDIT", "社交媒体", "Reddit"),
+	newFallback("GITHUB", "开发与云", "GitHub"),
+	newFallback("GITLAB", "开发与云", "GitLab"),
+	newFallback("CLOUDFLARE", "开发与云", "Cloudflare"),
+	newFallback("AWS", "开发与云", "AWS"),
+	newFallback("AZURE", "开发与云", "Azure"),
+	newFallback("DOCKER", "开发与云", "Docker"),
+	newFallback("NPMJS", "开发与云", "npm"),
+	newFallback("STEAM", "游戏娱乐", "Steam"),
+	newFallback("GOOGLE", "综合与办公", "Google"),
+	newFallback("APPLE", "综合与办公", "Apple"),
+	newFallback("MICROSOFT", "综合与办公", "Microsoft"),
+	newFallback("AMAZON", "综合与办公", "Amazon"),
+	// Community categories next.
+	newFallback("CATEGORY-AI-!CN", "AI 服务", "AI"),
+	newFallback("CATEGORY-AI-CN", "AI 服务", "国内 AI"),
+	newFallback("CATEGORY-DEV", "开发与云", "开发工具"),
+	newFallback("CATEGORY-DEV-CN", "开发与云", "国内开发"),
+	newFallback("CATEGORY-CONTAINER", "开发与云", "容器镜像"),
+	newFallback("CATEGORY-CDN-!CN", "开发与云", "海外 CDN"),
+	newFallback("CATEGORY-CDN-CN", "开发与云", "国内 CDN"),
+	newFallback("CATEGORY-MEDIA", "视频媒体", "海外媒体"),
+	newFallback("CATEGORY-MEDIA-CN", "视频媒体", "国内媒体"),
+	newFallback("CATEGORY-ENTERTAINMENT", "视频媒体", "影音娱乐"),
+	newFallback("CATEGORY-ENTERTAINMENT-CN", "视频媒体", "国内娱乐"),
+	newFallback("CATEGORY-SOCIAL-MEDIA-!CN", "社交媒体", "海外社交"),
+	newFallback("CATEGORY-SOCIAL-MEDIA-CN", "社交媒体", "国内社交"),
+	newFallback("CATEGORY-COMMUNICATION", "社交媒体", "即时通信"),
+	newFallback("CATEGORY-FORUMS", "社交媒体", "社区论坛"),
+	newFallback("CATEGORY-GAMES", "游戏娱乐", "游戏"),
+	newFallback("CATEGORY-GAME-PLATFORMS-DOWNLOAD", "游戏娱乐", "游戏下载"),
+	newFallback("CATEGORY-ECOMMERCE", "电商购物", "电商"),
+	newFallback("CATEGORY-FINANCE", "金融财经", "金融"),
+	newFallback("CATEGORY-CRYPTOCURRENCY", "金融财经", "加密资产"),
+	newFallback("CATEGORY-SCHOLAR-!CN", "学术文档", "海外学术"),
+	newFallback("CATEGORY-SCHOLAR-CN", "学术文档", "国内学术"),
+	newFallback("CATEGORY-NETDISK-!CN", "综合与办公", "海外网盘"),
+	newFallback("CATEGORY-NETDISK-CN", "综合与办公", "国内网盘"),
+	newFallback("CATEGORY-BROWSER-!CN", "综合与办公", "浏览器服务"),
+	newFallback("CATEGORY-ADS", "广告与遥测", "广告"),
+	newFallback("CATEGORY-TELEMETRY", "广告与遥测", "遥测"),
+	// Broad regions last.
+	newFallback("GEOLOCATION-!CN", "海外服务", "其他海外"),
+	newFallback("GEOLOCATION-CN", "境内服务", "其他境内"),
+	newFallback("TLD-CN", "境内服务", "其他境内"),
+}
+
+// geoIPOrgFallbacks maps geoip.dat organization codes that belong to one
+// service provider onto the categories used when no domain rule matched.
+var geoIPOrgFallbacks = map[string][2]string{
+	"TELEGRAM":   {"社交媒体", "Telegram"},
+	"GOOGLE":     {"综合与办公", "Google"},
+	"CLOUDFLARE": {"开发与云", "Cloudflare"},
+	"CLOUDFRONT": {"开发与云", "CloudFront"},
+	"FASTLY":     {"开发与云", "Fastly"},
+	"NETFLIX":    {"视频媒体", "Netflix"},
+	"FACEBOOK":   {"社交媒体", "Meta"},
+	"TWITTER":    {"社交媒体", "X"},
+	"TOR":        {"代理与隧道", "Tor"},
 }
 
 func Compile(rules []Rule, sites, geo []byte) (*Set, error) {
@@ -118,6 +232,7 @@ func Compile(rules []Rule, sites, geo []byte) (*Set, error) {
 	}
 	seen := map[string]bool{}
 	want := map[string]*site{}
+	optional := map[string]*site{}
 	weights := map[string]int{"full": 5, "suffix": 4, "geosite": 3, "regex": 2, "cidr": 1}
 	for i, r := range rules {
 		invalid := fmt.Errorf("第 %d 条规则不合法或标识重复", i+1)
@@ -158,9 +273,29 @@ func Compile(rules []Rule, sites, geo []byte) (*Set, error) {
 		}
 		set.ordered = append(set.ordered, m)
 	}
-	if len(want) > 0 {
-		if err := readGeoSite(sites, want); err != nil {
+	// Explicit categories stay mandatory; the built-in community groups are
+	// optional, and sites are always wire-validated even without geosite rules.
+	if len(want) > 0 || len(sites) > 0 {
+		for _, fb := range defaultGeoSiteFallbacks {
+			optional[fb.code] = &site{full: map[string]bool{}, suffix: map[string]bool{}}
+		}
+		for code, m := range want {
+			if optional[code] != nil {
+				optional[code] = m // one parse per group; required and fallback share the site
+			}
+		}
+		entries, err := readGeoSite(sites, want, optional)
+		if err != nil {
 			return nil, err
+		}
+		set.siteEntries = entries
+		for _, fb := range defaultGeoSiteFallbacks {
+			m := optional[fb.code]
+			if m == nil || m.empty() {
+				continue // group missing from this geosite.dat
+			}
+			fb.site = m
+			set.geoSiteFallbacks = append(set.geoSiteFallbacks, fb)
 		}
 	}
 	sort.Slice(set.ordered, func(i, j int) bool {
@@ -183,8 +318,10 @@ func Compile(rules []Rule, sites, geo []byte) (*Set, error) {
 }
 
 // Never use a relay address or resolve a name to fill in an unknown field.
-func (s *Set) Match(domain, ip string) Rule {
-	addr, _ := netip.ParseAddr(ip)
+// Explicit rules win; the built-in GeoSite community categories come next,
+// then GeoIP organization/private/direct classification for bare addresses.
+func (s *Set) Match(domain, target string) Rule {
+	addr, _ := netip.ParseAddr(target)
 	for _, m := range s.ordered {
 		if m.rule.Match == "cidr" {
 			if addr.IsValid() && m.network.Contains(addr) {
@@ -212,6 +349,25 @@ func (s *Set) Match(domain, ip string) Rule {
 			if m.site.match(domain) {
 				return m.rule
 			}
+		}
+	}
+	if domain != "" {
+		for _, fb := range s.geoSiteFallbacks {
+			if fb.site.match(domain) {
+				return Rule{ID: fb.id, Match: "geosite", Pattern: fb.pattern, Category: fb.category, Service: fb.service}
+			}
+		}
+	}
+	if target != "" && s.locations.format == "geoip.dat" {
+		loc := s.Locate(target)
+		if pair, ok := geoIPOrgFallbacks[loc.ISP]; ok {
+			return Rule{ID: "geoip:" + strings.ToLower(loc.ISP), Match: "cidr", Category: pair[0], Service: pair[1]}
+		}
+		if loc.Country == "PRIVATE" {
+			return Rule{ID: "geoip:private", Match: "cidr", Category: "内网直连", Service: "Private"}
+		}
+		if loc.Country != "" {
+			return Rule{ID: "geoip:direct", Match: "cidr", Category: "IP 直连", Service: loc.Country}
 		}
 	}
 	return Rule{}

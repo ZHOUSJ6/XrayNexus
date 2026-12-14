@@ -30,9 +30,11 @@ import {
   ApiError,
   bytes,
   dateTime,
+  geoBadgeText,
   outcomeLabel,
   type ConfigDoc,
   type Edit,
+  type GeoInfo,
   type ManagedState,
   type NodeInfo,
   type SubjectLink,
@@ -369,6 +371,7 @@ interface AccessItem {
   max_ips: number
   max_connections: number
   alias: string
+  geo?: GeoInfo
   used: number
   first_at: string | null
   last_at: string | null
@@ -398,6 +401,14 @@ const editIsNewIP = ref(false)
 const editSubjectInput = ref('')
 const policyBusy = ref(false)
 const policyErr = ref('')
+
+const policySubtitle = computed(() => {
+  const s = editingSubject.value
+  if (!s) return ''
+  if (s.kind === 'user') return '用户标识：' + s.subject
+  const badge = geoBadgeText(s.geo)
+  return badge ? `来源 IP 准入策略 · ${badge}` : '来源 IP 准入策略'
+})
 
 async function loadAccess() {
   if (props.standalone || !selectedNode.value || tab.value !== 'access') return
@@ -1068,6 +1079,7 @@ onBeforeUnmount(() => clearInterval(mgrPoll))
               <span v-if="item.mode === 'block'" class="tag danger">已禁用</span>
               <span v-else-if="item.mode === 'allow'" class="tag ok">白名单</span>
               <span v-if="item.tags" class="tag">{{ item.tags }}</span>
+              <span v-if="item.kind === 'ip' && geoBadgeText(item.geo)" class="tag">{{ geoBadgeText(item.geo) }}</span>
             </div>
             <div class="row-meta mono">
               {{ item.subject }}
@@ -1089,7 +1101,7 @@ onBeforeUnmount(() => clearInterval(mgrPoll))
       v-if="editingSubject"
       drawer
       :title="editIsNewIP ? '新增 IP 规则' : editingSubject.alias || editingSubject.note || editingSubject.subject"
-      :subtitle="editingSubject.kind === 'user' ? '用户标识：' + editingSubject.subject : '来源 IP 准入策略'"
+      :subtitle="policySubtitle"
       @close="editingSubject = undefined"
     >
       <div class="form-grid">
@@ -1276,6 +1288,15 @@ onBeforeUnmount(() => clearInterval(mgrPoll))
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
+}
+
+.subject-row .row-title {
+  flex-wrap: wrap;
+  white-space: normal;
+}
+
+.subject-row .row-title > span:first-child {
+  overflow-wrap: anywhere;
 }
 
 .tree-box {

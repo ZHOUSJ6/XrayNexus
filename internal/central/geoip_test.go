@@ -64,26 +64,34 @@ type geoIPFixture struct {
 }
 
 func newGeoIPFixture(t *testing.T, body []byte, checksumLine string) *geoIPFixture {
+	return newDatFixture(t, "geoip.dat", body, checksumLine, true)
+}
+
+// newDatFixture serves one named library file and its checksum; withDowngrade
+// adds the HTTP-downgrading redirect path only the GeoIP tests exercise.
+func newDatFixture(t *testing.T, name string, body []byte, checksumLine string, withDowngrade bool) *geoIPFixture {
 	t.Helper()
 	f := &geoIPFixture{checksum: checksumLine}
 	if f.checksum == "" {
 		sum := sha256.Sum256(body)
-		f.checksum = hex.EncodeToString(sum[:]) + "  geoip.dat\n"
+		f.checksum = hex.EncodeToString(sum[:]) + "  " + name + "\n"
 	}
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /geoip.dat.sha256sum", func(w http.ResponseWriter, _ *http.Request) {
+	mux.HandleFunc("GET /"+name+".sha256sum", func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte(f.checksum))
 	})
-	mux.HandleFunc("GET /geoip.dat", func(w http.ResponseWriter, _ *http.Request) {
+	mux.HandleFunc("GET /"+name, func(w http.ResponseWriter, _ *http.Request) {
 		f.downloads.Add(1)
 		_, _ = w.Write(body)
 	})
-	mux.HandleFunc("GET /downgrade.dat.sha256sum", func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = w.Write([]byte(f.checksum))
-	})
-	mux.HandleFunc("GET /downgrade.dat", func(w http.ResponseWriter, r *http.Request) {
-		http.Redirect(w, r, "http://127.0.0.1:9/geoip.dat", http.StatusFound)
-	})
+	if withDowngrade {
+		mux.HandleFunc("GET /downgrade.dat.sha256sum", func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte(f.checksum))
+		})
+		mux.HandleFunc("GET /downgrade.dat", func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, "http://127.0.0.1:9/geoip.dat", http.StatusFound)
+		})
+	}
 	f.server = httptest.NewTLSServer(mux)
 	t.Cleanup(f.server.Close)
 	return f
@@ -260,5 +268,144 @@ func TestFetchAndCompileGeoIP(t *testing.T) {
 	}
 	if _, _, _, _, err = fetchAndCompileGeoIP(context.Background(), downgradeClient, downgrade.server.URL+"/downgrade.dat", "", false, true, rules, nil); err == nil {
 		t.Fatal("downgrading redirect accepted")
+	}
+}
+
+// siteDomain is one geosite.dat Domain record: type 0 plain, 1 regex,
+// 2 domain (suffix), 3 full.
+type siteDomain struct {
+	kind  uint64
+	value string
+}
+
+// buildGeoSiteDat encodes category domains as an Xray geosite.dat protobuf
+// (GeoSiteList: repeated GeoSite entry=1 {country_code=1, repeated Domain
+// domain=2 {type=1, value=2}}), the layout Loyalsoldier/v2ray-rules-dat
+// publishes.
+func buildGeoSiteDat(entries map[string][]siteDomain) []byte {
+	var list []byte
+	for _, code := range slices.Sorted(maps.Keys(entries)) {
+		var site []byte
+		site = protowire.AppendTag(site, 1, protowire.BytesType)
+		site = protowire.AppendString(site, code)
+		for _, d := range entries[code] {
+			var row []byte
+			row = protowire.AppendTag(row, 1, protowire.VarintType)
+			row = protowire.AppendVarint(row, d.kind)
+			row = protowire.AppendTag(row, 2, protowire.BytesType)
+			row = protowire.AppendString(row, d.value)
+			site = protowire.AppendTag(site, 2, protowire.BytesType)
+			site = protowire.AppendBytes(site, row)
+		}
+		list = protowire.AppendTag(list, 1, protowire.BytesType)
+		list = protowire.AppendBytes(list, site)
+	}
+	return list
+}
+
+func TestFetchVerifiedDatGeosite(t *testing.T) {
+	dat := buildGeoSiteDat(map[string][]siteDomain{
+		"GOOGLE":  {{kind: 2, value: "google.com"}, {kind: 3, value: "www.google.cn"}},
+		"PRIVATE": {{kind: 0, value: "internal"}},
+	})
+	sum := sha256.Sum256(dat)
+	want := hex.EncodeToString(sum[:])
+
+	f := newDatFixture(t, "geosite.dat", dat, "", false)
+	client, err := geoIPTestClient(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := f.server.URL + "/geosite.dat"
+
+	// The first fetch verifies the payload against its published checksum.
+	data, sha, unchanged, err := fetchVerifiedDat(context.Background(), client, source, "", false, true, "站点库")
+	if err != nil || unchanged || !bytes.Equal(data, dat) || sha != want {
+		t.Fatalf("first fetch: unchanged=%v sha=%q err=%v", unchanged, sha, err)
+	}
+	if f.downloads.Load() != 1 {
+		t.Fatalf("geosite downloaded %d times, want 1", f.downloads.Load())
+	}
+
+	// A matching checksum with the copy already loaded skips the download.
+	if _, _, unchanged, err = fetchVerifiedDat(context.Background(), client, source, want, true, true, "站点库"); err != nil || !unchanged {
+		t.Fatalf("cached fetch: unchanged=%v err=%v", unchanged, err)
+	}
+	if f.downloads.Load() != 1 {
+		t.Fatalf("cached fetch re-downloaded the geosite (%d times)", f.downloads.Load())
+	}
+
+	// Without a loaded copy even a matching checksum downloads.
+	if _, _, unchanged, err = fetchVerifiedDat(context.Background(), client, source, want, false, true, "站点库"); err != nil || unchanged {
+		t.Fatalf("cold fetch: unchanged=%v err=%v", unchanged, err)
+	}
+	if f.downloads.Load() != 2 {
+		t.Fatalf("cold fetch downloaded %d times, want 2", f.downloads.Load())
+	}
+
+	// A published checksum that disagrees with the payload — the tampered
+	// case — is rejected before the bytes are used.
+	f.checksum = strings.Repeat("c", 64) + "  geosite.dat\n"
+	if _, _, _, err = fetchVerifiedDat(context.Background(), client, source, "", false, true, "站点库"); err == nil {
+		t.Fatal("tampered geosite accepted")
+	}
+}
+
+func TestEnrichAnalysisGeo(t *testing.T) {
+	dat := buildGeoIPDat(t, map[string][]string{
+		"CN": {"1.0.1.0/24"},
+		"US": {"8.8.8.0/24"},
+	})
+	set, err := classify.Compile(classify.Defaults(), nil, dat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &Rules{}
+	r.current.Store(set)
+
+	f := filter{Group: []string{"source_ip", "target_ip"}, Values: map[string]string{"source_ip": "8.8.8.8"}}
+	result := analysisResult{filter: f, Rows: []resultRow{
+		{Keys: []string{"1.0.1.55", "9.9.9.9"}},
+		{Keys: []string{"", "8.8.8.8"}},
+		{}, // folded rows carry no keys
+	}}
+	enrichAnalysisGeo(&result, r)
+	if len(result.Geo) != 2 {
+		t.Fatalf("geo map has %d entries, want 2: %+v", len(result.Geo), result.Geo)
+	}
+	if got := result.Geo["1.0.1.55"]; got.Country != "CN" {
+		t.Errorf("Geo[1.0.1.55] = %+v, want CN", got)
+	}
+	if got := result.Geo["8.8.8.8"]; got.Country != "US" {
+		t.Errorf("Geo[8.8.8.8] = %+v, want US", got)
+	}
+	if _, ok := result.Geo["9.9.9.9"]; ok {
+		t.Error("unknown IP was annotated")
+	}
+
+	// A filter value lights up even when no row carries the key.
+	solo := analysisResult{filter: filter{Group: []string{"day"}, Values: map[string]string{"target_ip": "1.0.1.7"}}, Rows: []resultRow{{Keys: []string{"2026-12-15"}}}}
+	enrichAnalysisGeo(&solo, r)
+	if got := solo.Geo["1.0.1.7"]; got.Country != "CN" {
+		t.Errorf("filter value Geo[1.0.1.7] = %+v, want CN", got)
+	}
+
+	// Without a loaded location index the response stays untouched.
+	none := analysisResult{filter: f}
+	enrichAnalysisGeo(&none, nil)
+	if none.Geo != nil {
+		t.Errorf("nil rules annotated: %+v", none.Geo)
+	}
+	empty := &Rules{}
+	empty.current.Store(new(classify.Set))
+	enrichAnalysisGeo(&none, empty)
+	if none.Geo != nil {
+		t.Errorf("empty index annotated: %+v", none.Geo)
+	}
+
+	// Redacted exports must not leak the raw-IP location map either.
+	maskAnalysis(&result)
+	if result.Geo != nil {
+		t.Errorf("maskAnalysis kept the geo map: %+v", result.Geo)
 	}
 }

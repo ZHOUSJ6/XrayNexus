@@ -292,7 +292,7 @@ func parseGeoIPLocations(src []byte) (locationIndex, error) {
 	idx := locationIndex{format: "geoip.dat"}
 	pb := newPalette()
 	cidrs := 0
-	if err := fields(src, func(n protowire.Number, b []byte, _ uint64) error {
+	if err := fields(src, func(n protowire.Number, _ protowire.Type, b []byte, _ uint64) error {
 		if n != 1 {
 			return nil
 		}
@@ -313,7 +313,7 @@ func parseGeoIPLocations(src []byte) (locationIndex, error) {
 
 func readGeoIPEntry(b []byte, pb *paletteBuilder, idx *locationIndex, cidrs *int) error {
 	var raw string
-	if err := fields(b, func(k protowire.Number, v []byte, _ uint64) error {
+	if err := fields(b, func(k protowire.Number, _ protowire.Type, v []byte, _ uint64) error {
 		if k == 1 {
 			raw = string(v)
 		}
@@ -338,13 +338,13 @@ func readGeoIPEntry(b []byte, pb *paletteBuilder, idx *locationIndex, cidrs *int
 		t, loc = &idx.org, Location{ISP: code}
 	}
 	slot := pb.put(loc)
-	return fields(b, func(k protowire.Number, v []byte, _ uint64) error {
+	return fields(b, func(k protowire.Number, _ protowire.Type, v []byte, _ uint64) error {
 		if k != 2 {
 			return nil
 		}
 		var ip []byte
 		var prefix uint64
-		if err := fields(v, func(i protowire.Number, data []byte, num uint64) error {
+		if err := fields(v, func(i protowire.Number, _ protowire.Type, data []byte, num uint64) error {
 			switch i {
 			case 1:
 				ip = data
@@ -426,11 +426,16 @@ func (s *site) match(domain string) bool {
 	return false
 }
 
+// empty reports whether no domain entry was ever loaded into the site.
+func (s *site) empty() bool {
+	return len(s.full) == 0 && len(s.suffix) == 0 && len(s.contains) == 0 && len(s.regex) == 0
+}
+
 var badSite = errors.New("GeoSite 数据无效或超出限制")
 
 // Read only the wire fields used by Xray's GeoSiteList, GeoSite and Domain.
 // Attributes and unrelated lists are not needed for a whole-category rule.
-func fields(b []byte, visit func(protowire.Number, []byte, uint64) error) error {
+func fields(b []byte, visit func(protowire.Number, protowire.Type, []byte, uint64) error) error {
 	for len(b) > 0 {
 		tag, typ, n := protowire.ConsumeTag(b)
 		if n < 0 {
@@ -450,22 +455,31 @@ func fields(b []byte, visit func(protowire.Number, []byte, uint64) error) error 
 		if n < 0 {
 			return badSite
 		}
-		if err := visit(tag, data, number); err != nil {
+		if err := visit(tag, typ, data, number); err != nil {
 			return err
 		}
 		b = b[n:]
 	}
 	return nil
 }
-func readGeoSite(src []byte, want map[string]*site) error {
+
+// readGeoSite validates src as an Xray GeoSiteList and loads the groups named
+// by required (every one must exist in the file) and optional (groups missing
+// from a trimmed file are fine). A code present in both maps should point at
+// the same *site: each matching group is then parsed once and its entries
+// counted once. The returned count is the number of domain entries loaded.
+// A non-empty src that contains no GeoSite entry at all is rejected.
+func readGeoSite(src []byte, required, optional map[string]*site) (int, error) {
 	found := map[string]bool{}
+	groups := 0
 	entries := 0
-	err := fields(src, func(n protowire.Number, b []byte, _ uint64) error {
-		if n != 1 {
+	err := fields(src, func(n protowire.Number, typ protowire.Type, b []byte, _ uint64) error {
+		if n != 1 || typ != protowire.BytesType {
 			return nil
 		}
+		groups++
 		var code string
-		if err := fields(b, func(k protowire.Number, v []byte, _ uint64) error {
+		if err := fields(b, func(k protowire.Number, _ protowire.Type, v []byte, _ uint64) error {
 			if k == 1 {
 				code = strings.ToUpper(string(v))
 			}
@@ -473,17 +487,23 @@ func readGeoSite(src []byte, want map[string]*site) error {
 		}); err != nil {
 			return err
 		}
-		m := want[code]
-		if m == nil {
+		var targets []*site
+		if m := required[code]; m != nil {
+			targets = append(targets, m)
+		}
+		if m := optional[code]; m != nil && m != required[code] {
+			targets = append(targets, m)
+		}
+		if len(targets) == 0 {
 			return nil
 		}
-		return fields(b, func(k protowire.Number, v []byte, _ uint64) error {
+		return fields(b, func(k protowire.Number, _ protowire.Type, v []byte, _ uint64) error {
 			if k != 2 {
 				return nil
 			}
 			var kind uint64
 			var value string
-			if err := fields(v, func(i protowire.Number, text []byte, t uint64) error {
+			if err := fields(v, func(i protowire.Number, _ protowire.Type, text []byte, t uint64) error {
 				if i == 1 {
 					kind = t
 				}
@@ -500,17 +520,25 @@ func readGeoSite(src []byte, want map[string]*site) error {
 			}
 			switch kind {
 			case 0:
-				m.contains = append(m.contains, strings.ToLower(value))
+				for _, m := range targets {
+					m.contains = append(m.contains, strings.ToLower(value))
+				}
 			case 1:
 				rx, err := regexp.Compile(value)
 				if err != nil {
 					return badSite
 				}
-				m.regex = append(m.regex, rx)
+				for _, m := range targets {
+					m.regex = append(m.regex, rx)
+				}
 			case 2:
-				m.suffix[strings.ToLower(value)] = true
+				for _, m := range targets {
+					m.suffix[strings.ToLower(value)] = true
+				}
 			case 3:
-				m.full[strings.ToLower(value)] = true
+				for _, m := range targets {
+					m.full[strings.ToLower(value)] = true
+				}
 			default:
 				return badSite
 			}
@@ -519,12 +547,15 @@ func readGeoSite(src []byte, want map[string]*site) error {
 		})
 	})
 	if err != nil {
-		return err
+		return 0, err
 	}
-	for code := range want {
+	if len(src) > 0 && groups == 0 {
+		return 0, badSite
+	}
+	for code := range required {
 		if !found[code] {
-			return errors.New("GeoSite 中没有所选分类")
+			return 0, errors.New("GeoSite 中没有所选分类")
 		}
 	}
-	return nil
+	return entries, nil
 }
