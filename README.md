@@ -61,29 +61,23 @@
 
 ### 方式一：部署中央控制台（Docker Compose）
 
-需要 Docker 与 Docker Compose 2.23.1+。从当前源码构建镜像并初始化独立部署目录：
+需要 Docker 与 Docker Compose 2.23.1+。镜像已发布至 Docker Hub（[`zhousj6/xray-nexus:0.2.0-preview.1`](https://hub.docker.com/r/zhousj6/xray-nexus/tags)，支持 `linux/amd64` 与 `linux/arm64`），直接拉取即可完成首次初始化：
 
 ```sh
-# 1. 在源码根目录构建中央端镜像
-docker build -t xray-nexus:local .
-
-# 2. 初始化部署目录与随机强密码（不会覆盖已有目录）
 (
   set -eu
   umask 077
   mkdir xray-nexus
   cd xray-nexus
-  docker run --rm --network none xray-nexus:local compose > compose.yaml
-  docker run --rm --network none xray-nexus:local init-env > .env
-  printf 'NEXUS_IMAGE=xray-nexus:local\n' >> .env
-  printf 'NEXUS_INSTALL_REPO=ZHOUSJ6/XrayNexus\n' >> .env
+  image=zhousj6/xray-nexus:0.2.0-preview.1
+  docker pull "$image"
+  docker run --rm --network none "$image" compose > compose.yaml
+  docker run --rm --network none "$image" init-env > .env
   docker compose up -d --wait
 )
 ```
 
-浏览器访问 `http://127.0.0.1:8080/`，使用 `xray-nexus/.env` 中的 `NEXUS_ADMIN_PASSWORD` 登录。反向代理、HTTPS、外部 PostgreSQL 与加密备份详见 [docs/docker.md](docs/docker.md)。
-
-> 此前公开在 Docker Hub 的 [`zhousj6/xray-nexus:0.1.0-preview.1`](https://hub.docker.com/r/zhousj6/xray-nexus/tags) 仅包含早期 v1 汇总上报接口；完整功能请使用当前源码构建镜像。
+浏览器访问 `http://127.0.0.1:8080/`，使用 `xray-nexus/.env` 中的 `NEXUS_ADMIN_PASSWORD` 登录。如需自行从源码构建，可执行 `docker build -t xray-nexus:local .` 并在 `.env` 中设置 `NEXUS_IMAGE=xray-nexus:local`。反向代理、HTTPS、外部 PostgreSQL 与加密备份详见 [docs/docker.md](docs/docker.md)。
 
 ### 方式二：一键接入 Linux 节点（自动发现上线）
 
