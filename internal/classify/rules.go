@@ -79,6 +79,7 @@ type Set struct {
 	Rules            []Rule
 	ordered          []matcher
 	locations        locationIndex
+	region           xdbIndex
 	siteEntries      int
 	geoSiteFallbacks []fallbackSite
 }
@@ -89,6 +90,19 @@ func (s *Set) LocationCount() int {
 		return 0
 	}
 	return s.locations.total
+}
+
+// RegionCount reports how many index segments the offline ip2region .xdb holds.
+func (s *Set) RegionCount() int {
+	if s == nil {
+		return 0
+	}
+	return s.region.segments
+}
+
+// HasLocations reports whether any offline location source was loaded.
+func (s *Set) HasLocations() bool {
+	return s != nil && (s.locations.total > 0 || s.region.segments > 0)
 }
 
 // LocationFormat returns "" (no data), "csv" or "geoip.dat".
@@ -212,6 +226,13 @@ var geoIPOrgFallbacks = map[string][2]string{
 }
 
 func Compile(rules []Rule, sites, geo []byte) (*Set, error) {
+	return CompileWithRegion(rules, sites, geo, nil)
+}
+
+// CompileWithRegion additionally loads an ip2region .xdb image for hybrid
+// location enrichment. A nil or empty region keeps the compiled set byte
+// for byte identical to Compile, including the deterministic Version hash.
+func CompileWithRegion(rules []Rule, sites, geo, region []byte) (*Set, error) {
 	if len(rules) > 4096 {
 		return nil, errors.New("规则超过 4096 条")
 	}
@@ -225,10 +246,19 @@ func Compile(rules []Rule, sites, geo []byte) (*Set, error) {
 		sum := sha256.Sum256(blob)
 		h.Write(sum[:])
 	}
+	if len(region) > 0 {
+		sum := sha256.Sum256(region)
+		h.Write(sum[:])
+	}
 	set := &Set{Version: hex.EncodeToString(h.Sum(nil)[:16]), Rules: append([]Rule{}, rules...)}
 	set.locations, err = parseLocations(geo)
 	if err != nil {
 		return nil, err
+	}
+	if len(region) > 0 {
+		if set.region, err = parseXDB(region); err != nil {
+			return nil, err
+		}
 	}
 	seen := map[string]bool{}
 	want := map[string]*site{}
@@ -319,7 +349,8 @@ func Compile(rules []Rule, sites, geo []byte) (*Set, error) {
 
 // Never use a relay address or resolve a name to fill in an unknown field.
 // Explicit rules win; the built-in GeoSite community categories come next,
-// then GeoIP organization/private/direct classification for bare addresses.
+// then GeoIP organization classification and finally ip2region/GeoIP
+// private and direct classification for bare addresses.
 func (s *Set) Match(domain, target string) Rule {
 	addr, _ := netip.ParseAddr(target)
 	for _, m := range s.ordered {
@@ -358,16 +389,26 @@ func (s *Set) Match(domain, target string) Rule {
 			}
 		}
 	}
-	if target != "" && s.locations.format == "geoip.dat" {
-		loc := s.Locate(target)
-		if pair, ok := geoIPOrgFallbacks[loc.ISP]; ok {
-			return Rule{ID: "geoip:" + strings.ToLower(loc.ISP), Match: "cidr", Category: pair[0], Service: pair[1]}
+	if target != "" {
+		// Consult the geoip organization table directly: ip2region may enrich
+		// Locate's ISP with a vendor name ("Google LLC") that is not an
+		// organization code and would miss the fallback mapping.
+		if s.locations.format == "geoip.dat" && addr.IsValid() {
+			if i := s.locations.org.lookup(addr); i != 0 {
+				org := s.locations.palette[i].ISP
+				if pair, ok := geoIPOrgFallbacks[org]; ok {
+					return Rule{ID: "geoip:" + strings.ToLower(org), Match: "cidr", Category: pair[0], Service: pair[1]}
+				}
+			}
 		}
-		if loc.Country == "PRIVATE" {
-			return Rule{ID: "geoip:private", Match: "cidr", Category: "内网直连", Service: "Private"}
-		}
-		if loc.Country != "" {
-			return Rule{ID: "geoip:direct", Match: "cidr", Category: "IP 直连", Service: loc.Country}
+		if s.locations.format == "geoip.dat" || s.region.segments > 0 {
+			loc := s.Locate(target)
+			if loc.Country == "PRIVATE" {
+				return Rule{ID: "geoip:private", Match: "cidr", Category: "内网直连", Service: "Private"}
+			}
+			if loc.Country != "" {
+				return Rule{ID: "geoip:direct", Match: "cidr", Category: "IP 直连", Service: loc.Country}
+			}
 		}
 	}
 	return Rule{}

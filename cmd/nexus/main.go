@@ -185,11 +185,14 @@ func run() error {
 	if geoAuto != "" && geoAuto != "true" && geoAuto != "false" {
 		return errors.New("NEXUS_GEOIP_AUTO must be true or false")
 	}
-	rules, err := central.LoadRules(boot, db, os.Getenv("NEXUS_GEOSITE"), os.Getenv("NEXUS_LOCATIONS"))
+	rules, err := central.LoadRulesWithRegion(boot, db, os.Getenv("NEXUS_GEOSITE"), os.Getenv("NEXUS_LOCATIONS"), os.Getenv("NEXUS_IP2REGION"))
 	if err != nil {
 		return err
 	}
 	if err = rules.ConfigureGeoIP(boot, geoAuto == "false", os.Getenv("NEXUS_GEOIP_URL"), os.Getenv("NEXUS_GEOSITE_URL")); err != nil {
+		return err
+	}
+	if err = rules.ConfigureRegionURL(boot, os.Getenv("NEXUS_REGION_URL")); err != nil {
 		return err
 	}
 	vault, err := central.OpenVault(boot, db, configKey)

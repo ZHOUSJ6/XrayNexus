@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -157,6 +158,10 @@ type analysisResult struct {
 	// Geo maps every IP the response carries to its current offline location,
 	// so historical rows light up without rewriting stored aggregates.
 	Geo map[string]classify.Location `json:"geo,omitempty"`
+	// IPNotes maps the response's source IPs to the administrator note
+	// control.access holds for them, so the ranking card can show the
+	// label beside the location; only source-IP responses carry it.
+	IPNotes map[string]string `json:"ip_notes,omitempty"`
 }
 
 // enrichAnalysisGeo annotates the response's grouped IP keys and IP filter
@@ -167,7 +172,7 @@ func enrichAnalysisGeo(result *analysisResult, rules *Rules) {
 		return
 	}
 	cur := rules.current.Load()
-	if cur == nil || cur.LocationCount() == 0 {
+	if cur == nil || !cur.HasLocations() {
 		return
 	}
 	geo := map[string]classify.Location{}
@@ -196,6 +201,58 @@ func enrichAnalysisGeo(result *analysisResult, rules *Rules) {
 	if len(geo) > 0 {
 		result.Geo = geo
 	}
+}
+
+// analysisSourceIPs lists the distinct non-empty source IPs the response
+// carries, from grouped keys and the source_ip filter value.
+func analysisSourceIPs(result *analysisResult) []string {
+	var ips []string
+	seen := map[string]bool{}
+	add := func(ip string) {
+		if ip == "" || seen[ip] {
+			return
+		}
+		seen[ip] = true
+		ips = append(ips, ip)
+	}
+	for i, column := range result.Group {
+		if column != "source_ip" {
+			continue
+		}
+		for _, row := range result.Rows {
+			if i < len(row.Keys) {
+				add(row.Keys[i])
+			}
+		}
+	}
+	add(result.Values["source_ip"])
+	return ips
+}
+
+// ipNotes returns the administrator note control.access holds for each listed
+// source IP; IPs without a non-empty note stay absent from the map. A node
+// filter narrows notes to that node's own access rows, otherwise the latest
+// row per subject wins — control.access has no updated_at column, so the
+// fallback orders by note itself.
+func ipNotes(ctx context.Context, tx pgx.Tx, node string, ips []string) (map[string]string, error) {
+	query, args := `SELECT DISTINCT ON (subject) subject,note FROM control.access WHERE kind='ip' AND note<>'' AND subject=ANY($1) ORDER BY subject,note`, []any{ips}
+	if node != "" {
+		query, args = `SELECT subject,note FROM control.access WHERE kind='ip' AND note<>'' AND node_id=$1::uuid AND subject=ANY($2)`, []any{node, ips}
+	}
+	rows, err := tx.Query(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	notes := map[string]string{}
+	for rows.Next() {
+		var subject, note string
+		if err := rows.Scan(&subject, &note); err != nil {
+			return nil, err
+		}
+		notes[subject] = note
+	}
+	return notes, rows.Err()
 }
 
 // Every identifier/expression comes from a fixed allowlist. Values are bind
@@ -289,6 +346,19 @@ func (s *Server) analyze(ctx context.Context, f filter) (analysisResult, error) 
 				result.Rows[i].Share = float64(r.value(f.Metric)) / float64(denominator)
 			}
 		}
+		// Source-IP responses also carry each IP's administrator note, so the
+		// ranking card can show the label beside the GeoIP location.
+		if slices.Contains(f.Group, "source_ip") || f.Values["source_ip"] != "" {
+			if ips := analysisSourceIPs(&result); len(ips) > 0 && s.db != nil {
+				notes, err := ipNotes(ctx, tx, f.Values["node"], ips)
+				if err != nil {
+					return err
+				}
+				if len(notes) > 0 {
+					result.IPNotes = notes
+				}
+			}
+		}
 		return tx.QueryRow(ctx, `SELECT count(*) FROM traffic.gaps WHERE observed_at>=$1 AND observed_at<$2 AND ($3='' OR node_id::text=$3)`, f.Start, f.End, f.Values["node"]).Scan(&result.Gaps)
 	})
 	enrichAnalysisGeo(&result, s.rules)
@@ -356,6 +426,8 @@ func exportAnalysis(w http.ResponseWriter, result analysisResult, filters string
 func maskAnalysis(result *analysisResult) {
 	// Redacted exports must not carry the raw-IP location map either.
 	result.Geo = nil
+	// Notes name raw IPs, so redacted exports must not carry them either.
+	result.IPNotes = nil
 	var key [32]byte
 	rand.Read(key[:])
 	for i, r := range result.Rows {

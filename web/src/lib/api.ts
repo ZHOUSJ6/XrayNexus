@@ -217,6 +217,7 @@ export interface AnalysisReport extends Usage {
   gaps: number
   rows: AnalysisRow[]
   geo?: Record<string, GeoInfo>
+  ip_notes?: Record<string, string>
 }
 
 export interface ManagedState {
@@ -268,11 +269,17 @@ export interface GeoIPStatus {
   geosite_sha256: string
   geosite_url: string
   geosite_updated_at: string | null
+  region_mode?: 'local' | 'managed'
+  region_loaded?: boolean
+  region_entries?: number
+  region_sha256?: string
+  region_url?: string
+  region_updated_at?: string | null
 }
 
 export type Edit = { op: 'add' | 'set' | 'remove'; path: string[]; value?: unknown }
 export type SubjectLink = { node: string; kind: 'user' | 'ip'; subject: string }
-export type RangeHandoff = { node?: string; start?: string; end?: string; group?: string; note?: string }
+export type RangeHandoff = { node?: string; start?: string; end?: string; group?: string; note?: string; filters?: Record<string, string> }
 
 export const roleLabel: Record<string, string> = {
   entry: '入口',
@@ -377,6 +384,20 @@ export function bytes(n: number | null | undefined): string {
   return (n < 0 ? '-' : '') + s + ' ' + units[i]
 }
 
+/** 拆分字节数为 { value, unit }，与 bytes() 保持同一 1000 进制口径，供环形图中心两行排版。 */
+export function bytesParts(n: number): { value: string; unit: string } {
+  if (n == null || !Number.isFinite(n)) return { value: '—', unit: '' }
+  const units = ['B', 'KB', 'MB', 'GB', 'TB', 'PB']
+  let v = Math.abs(n)
+  let i = 0
+  while (v >= 1000 && i < units.length - 1) {
+    v /= 1000
+    i++
+  }
+  const s = v.toLocaleString('zh-CN', { maximumFractionDigits: i ? 2 : 0 })
+  return { value: (n < 0 ? '-' : '') + s, unit: units[i] }
+}
+
 export function speed(bps: number | null | undefined): string {
   if (bps == null || !Number.isFinite(bps)) return '—'
   return bytes(bps) + '/s'
@@ -421,10 +442,17 @@ try {
   regionNames = undefined
 }
 
+const SHORT_REGION_NAMES: Record<string, string> = {
+  PRIVATE: '内网',
+  HK: '香港',
+  MO: '澳门',
+  TW: '台湾',
+}
+
 export function countryName(code: string): string {
   if (!code) return ''
   const upper = code.toUpperCase()
-  if (upper === 'PRIVATE') return '内网'
+  if (SHORT_REGION_NAMES[upper]) return SHORT_REGION_NAMES[upper]
   if (/^[A-Z]{2}$/.test(upper)) {
     try {
       return regionNames?.of(upper) || upper
@@ -437,8 +465,11 @@ export function countryName(code: string): string {
 
 export function geoBadgeText(g?: GeoInfo): string {
   if (!g) return ''
+  const code = (g.country || '').toUpperCase()
   const parts: string[] = []
-  for (const part of [countryName(g.country), g.region, g.isp]) {
+  // 中国大陆有具体省市时直接展示「省市 · 运营商」（如「上海 · 电信」「江苏 南京 · 电信」），不重复「中国 · 」前缀。
+  const raw = code === 'CN' && g.region ? [g.region, g.isp] : [countryName(g.country), g.region, g.isp]
+  for (const part of raw) {
     if (part && !parts.includes(part)) parts.push(part)
   }
   return parts.join(' · ')

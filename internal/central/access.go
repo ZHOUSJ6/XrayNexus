@@ -198,7 +198,7 @@ func (s *Server) listSubjects(w http.ResponseWriter, r *http.Request, node uuid.
 	// IP subjects carry their current offline location so the panel can show
 	// ownership even for entries stored before the database existed.
 	if kind == "ip" && s.rules != nil {
-		if cur := s.rules.current.Load(); cur != nil && cur.LocationCount() > 0 {
+		if cur := s.rules.current.Load(); cur != nil && cur.HasLocations() {
 			for i := range items {
 				if loc := cur.Locate(items[i].Subject); loc != (classify.Location{}) {
 					l := loc

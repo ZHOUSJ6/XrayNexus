@@ -13,6 +13,9 @@ import {
   TrendingUp,
 } from '@lucide/vue'
 import TrendChart from '../components/TrendChart.vue'
+import ShareDonut from '../components/ShareDonut.vue'
+import type { DonutSlice } from '../components/ShareDonut.vue'
+import IpRankList from '../components/IpRankList.vue'
 import {
   api,
   ApiError,
@@ -20,6 +23,8 @@ import {
   roleLabel,
   speed,
   total,
+  type AnalysisReport,
+  type AnalysisRow,
   type HostResource,
   type LiveNode,
   type Overview,
@@ -45,11 +50,29 @@ const emit = defineEmits<{
 const chartVariant = ref<'area' | 'bar'>('area')
 const liveNodes = ref<LiveNode[]>([])
 const hosts = ref<HostResource[]>([])
+const catReport = ref<AnalysisReport>()
+const svcReport = ref<AnalysisReport>()
+const ipPeriod = ref<'today' | '24h' | '7d' | '30d' | 'month'>('today')
 
 let loadSeq = 0
+function analysisPath(group: string, limit: number): string {
+  const q = new URLSearchParams({ group, period: props.period, limit: String(limit) })
+  if (props.selectedNode) q.set('f.node', props.selectedNode)
+  return 'analysis?' + q.toString()
+}
+
 async function loadExtras() {
   const id = ++loadSeq
   const q = props.selectedNode ? '?node=' + encodeURIComponent(props.selectedNode) : ''
+  // 轻量分析接口静默容错：401 走 expired，其余失败不阻塞概览渲染
+  const light = api<AnalysisReport>(analysisPath('category', 20)).catch((e) => {
+    if (e instanceof ApiError && e.status === 401) emit('expired')
+    return undefined
+  })
+  const svcTask = api<AnalysisReport>(analysisPath('service', 6)).catch((e) => {
+    if (e instanceof ApiError && e.status === 401) emit('expired')
+    return undefined
+  })
   try {
     const [live, sys] = await Promise.all([
       api<{ nodes: LiveNode[] }>('live' + q),
@@ -61,9 +84,13 @@ async function loadExtras() {
   } catch (e) {
     if (e instanceof ApiError && e.status === 401) emit('expired')
   }
+  const [cat, svc] = await Promise.all([light, svcTask])
+  if (id !== loadSeq) return
+  catReport.value = cat
+  svcReport.value = svc
 }
 
-watch(() => [props.data.now, props.selectedNode], loadExtras, { immediate: true })
+watch(() => [props.data.now, props.selectedNode, props.period], loadExtras, { immediate: true })
 
 const visibleNodes = computed(() =>
   props.selectedNode ? props.data.nodes.filter((n) => n.id === props.selectedNode) : props.data.nodes,
@@ -128,6 +155,66 @@ function onPickBucket(at: string) {
 }
 
 const pct = (part: number, whole: number) => (whole > 0 ? ((part / whole) * 100).toFixed(1) + '%' : '0%')
+
+// ---- 业务流量分类（环形占比 + 细分服务排行） ----
+const catItems = computed<DonutSlice[]>(() => {
+  const r = catReport.value
+  if (!r) return []
+  return r.rows.map((row, idx) => ({
+    key: String(idx),
+    label:
+      row.kind === 'unknown'
+        ? '未知'
+        : row.kind === 'other'
+          ? '其余已知项'
+          : row.keys[0] || '未知',
+    value: total(row),
+    share: row.share,
+    muted: row.kind !== 'known',
+    clickable: row.kind === 'known',
+  }))
+})
+
+const catTotal = computed(() => (catReport.value ? total(catReport.value) : 0))
+
+function onPickCategory(item: DonutSlice) {
+  const row = catReport.value?.rows[Number(item.key)]
+  if (!row || !row.keys[0]) return
+  emit('openTraffic', {
+    node: props.selectedNode || undefined,
+    group: 'service',
+    filters: { category: row.keys[0] },
+  })
+}
+
+const svcRows = computed<AnalysisRow[]>(() => (svcReport.value?.rows || []).slice(0, 6))
+const svcMaxShare = computed(() => Math.max(0.01, ...svcRows.value.map((r) => r.share || 0)))
+
+const svcLabel = (row: AnalysisRow): string =>
+  row.kind === 'other' ? '其余已知项' : row.keys[0] || '未知'
+
+const svcPct = (share: number): string => {
+  if (!share || share <= 0) return '0%'
+  if (share < 0.01) return '<1%'
+  return Math.round(share * 100) + '%'
+}
+
+function onPickService(row: AnalysisRow) {
+  if (!row.keys[0]) return
+  emit('openTraffic', {
+    node: props.selectedNode || undefined,
+    group: 'domain',
+    filters: { service: row.keys[0] },
+  })
+}
+
+function onDrillIp(ip: string) {
+  emit('openTraffic', {
+    node: props.selectedNode || undefined,
+    group: 'domain',
+    filters: { source_ip: ip },
+  })
+}
 </script>
 
 <template>
@@ -249,6 +336,56 @@ const pct = (part: number, whole: number) => (whole > 0 ? ((part / whole) * 100)
       <h3>{{ data.nodes.length ? '该时段暂无流量上报' : '还没有接入节点' }}</h3>
       <p>{{ data.nodes.length ? '代理产生流量后将每秒同步至此。' : '点击右上角「添加节点」生成上报令牌开始采集。' }}</p>
     </div>
+  </section>
+
+  <!-- Visual Analysis: Category Donut + Source IP Rank -->
+  <section class="bento-2">
+    <div class="card cat-card">
+      <div class="card-head">
+        <h2 class="card-title"><Layers :size="16" />业务流量分类</h2>
+        <span class="field-hint">点击切片或服务可下钻多维分析</span>
+      </div>
+
+      <div class="cat-section">
+        <h3 class="sec-title">业务流量占比</h3>
+        <ShareDonut
+          :items="catItems"
+          :total-bytes="catTotal"
+          empty-text="该周期暂无分类流量"
+          @pick="onPickCategory"
+        />
+      </div>
+
+      <div class="cat-divider"></div>
+
+      <div class="cat-section">
+        <h3 class="sec-title">细分服务排行</h3>
+        <div v-if="!svcRows.length" class="svc-none">当前范围暂无服务流量</div>
+        <button
+          v-for="row in svcRows"
+          :key="row.keys[0]"
+          class="svc-row"
+          :disabled="row.kind !== 'known'"
+          @click="onPickService(row)"
+        >
+          <span class="svc-name" :title="svcLabel(row)">{{ svcLabel(row) }}</span>
+          <span class="svc-bar"><i :style="{ width: Math.max(3, ((row.share || 0) / svcMaxShare) * 100) + '%' }"></i></span>
+          <span class="svc-right num">
+            <span class="svc-pct">{{ svcPct(row.share) }}</span>
+            <span class="svc-bytes">{{ bytes(total(row)) }}</span>
+          </span>
+        </button>
+      </div>
+    </div>
+
+    <IpRankList
+      :node="selectedNode"
+      :period="ipPeriod"
+      show-period-tabs
+      :tick="data.now"
+      @drill="onDrillIp"
+      @expired="emit('expired')"
+    />
   </section>
 
   <!-- Bottom Bento: Nodes & Attribution -->
@@ -388,5 +525,89 @@ const pct = (part: number, whole: number) => (whole > 0 ? ((part / whole) * 100)
 .attr-item small {
   font-size: 11.5px;
   color: var(--muted);
+}
+.cat-card {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.cat-section {
+  min-width: 0;
+}
+.sec-title {
+  margin: 0 0 10px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+  letter-spacing: 0.01em;
+}
+.cat-divider {
+  height: 1px;
+  background: var(--border);
+  margin: 14px 0;
+}
+.svc-none {
+  font-size: 12.5px;
+  color: var(--muted);
+  padding: 6px 0;
+}
+.svc-row {
+  display: grid;
+  grid-template-columns: minmax(58px, 26%) minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-width: 0;
+  padding: 6px 4px;
+  border-radius: 8px;
+  text-align: left;
+  transition: background 0.12s ease;
+}
+.svc-row:hover:not(:disabled) {
+  background: var(--surface-2);
+}
+.svc-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12.5px;
+  font-weight: 550;
+  color: var(--ink-2);
+}
+.svc-bar {
+  display: block;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--bg-soft, rgba(148, 163, 184, 0.18));
+  overflow: hidden;
+  min-width: 0;
+}
+.svc-bar i {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--accent, #5b7ce6), #47a3c7);
+  transition: width 0.3s ease;
+}
+.svc-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+  font-variant-numeric: tabular-nums;
+}
+.svc-pct {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-2);
+  white-space: nowrap;
+  min-width: 34px;
+  text-align: right;
+}
+.svc-bytes {
+  font-size: 12px;
+  color: var(--muted);
+  white-space: nowrap;
 }
 </style>

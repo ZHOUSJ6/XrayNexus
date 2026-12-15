@@ -133,7 +133,7 @@ func TestGeoIPBackfillRequiresConfirm(t *testing.T) {
 		t.Errorf("backfill without confirm: code=%d body=%s, want 400 confirm guard", rec.Code, rec.Body.String())
 	}
 
-	local := &Rules{geo: "/tmp/geoip.dat", sites: "/tmp/geosite.dat"}
+	local := &Rules{geo: "/tmp/geoip.dat", sites: "/tmp/geosite.dat", region: "/tmp/ip2region.xdb"}
 	rec = post(local, `{"action":"backfill"}`)
 	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "请确认后再补全历史记录") {
 		t.Errorf("backfill without confirm under local mount: code=%d body=%s, want 400 confirm guard, not the mount refusal", rec.Code, rec.Body.String())
@@ -150,6 +150,75 @@ func TestGeoIPBackfillRequiresConfirm(t *testing.T) {
 	rec = post(busy, `{"action":"backfill","confirm":true}`)
 	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "规则库正在更新") {
 		t.Errorf("backfill during rule update: code=%d body=%s, want 409 busy", rec.Code, rec.Body.String())
+	}
+}
+
+// regionTestSet compiles the default suffix rules against a tiny CSV GeoIP
+// database whose rows carry region and ISP, so applyBackfill exercises the
+// ip2region-style upgrade path (country-only historical rows gaining region
+// and ISP) through real Locate behavior without a vendor xdb file.
+func regionTestSet(t *testing.T) *classify.Set {
+	t.Helper()
+	csv := "cidr,country,region,isp,asn\n" +
+		"1.0.1.0/24,CN,江苏 南京,电信,\n" +
+		"8.8.8.0/24,US,Mountain View,Google,AS15169\n"
+	set, err := classify.CompileWithRegion(classify.Defaults(), nil, []byte(csv), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return set
+}
+
+// TestApplyBackfillUpgradesCountryOnlyRows covers the ip2region upgrade path:
+// a stored CN-only row gains region and ISP in place, the same lookup never
+// mixes countries (a stored JP row plus a US lookup stays byte-identical), a
+// second pass over the upgraded row reports no hit (idempotence), and a
+// complete row with nothing to learn is never rewritten.
+func TestApplyBackfillUpgradesCountryOnlyRows(t *testing.T) {
+	cur := regionTestSet(t)
+	newCat, newSvc, newRuleID, newRuleVer, newSrc, newDst, geoHit, catHit := applyBackfill(
+		cur, "1.0.1.55", "", "", "", "", "", "", classify.Location{Country: "CN"}, classify.Location{})
+	if !geoHit || catHit {
+		t.Fatalf("geoHit=%v catHit=%v, want geoHit only", geoHit, catHit)
+	}
+	if newSrc != (classify.Location{Country: "CN", Region: "江苏 南京", ISP: "电信"}) {
+		t.Errorf("source geo = %+v, want the CN row upgraded with region and ISP", newSrc)
+	}
+	if newDst != (classify.Location{}) {
+		t.Errorf("target geo = %+v, want untouched", newDst)
+	}
+	if newCat != "" || newSvc != "" || newRuleID != "" || newRuleVer != "" {
+		t.Errorf("classification changed: cat=%q svc=%q id=%q ver=%q", newCat, newSvc, newRuleID, newRuleVer)
+	}
+	upgraded := newSrc
+
+	// The second pass over the upgraded row learns nothing new, so repeated
+	// backfills converge instead of rewriting the same rows forever.
+	if _, _, _, _, _, _, geoHit, _ := applyBackfill(cur, "1.0.1.55", "", "", "", "", "", "", upgraded, classify.Location{}); geoHit {
+		t.Error("second pass re-reported a geo hit")
+	}
+
+	// A lookup from a different country never grafts its region or ISP onto a
+	// stored row.
+	jp := classify.Location{Country: "JP", ISP: "NTT"}
+	if merged, changed := mergeLocation(jp, classify.Location{Country: "US", Region: "Mountain View", ISP: "Google"}); changed || merged != jp {
+		t.Errorf("mergeLocation mixed countries: %+v changed=%v", merged, changed)
+	}
+	if _, _, _, _, _, gotDst, geoHit, _ := applyBackfill(cur, "", "", "8.8.8.8", "", "", "", "", classify.Location{}, jp); geoHit || gotDst != jp {
+		t.Errorf("mismatched-country row rewritten: dst=%+v geoHit=%v", gotDst, geoHit)
+	}
+
+	// mergeLocation edge cases: an empty lookup never touches anything, an
+	// empty stored row adopts the whole lookup, and only empty fields fill in.
+	if merged, changed := mergeLocation(jp, classify.Location{}); changed || merged != jp {
+		t.Errorf("empty lookup changed the row: %+v changed=%v", merged, changed)
+	}
+	if merged, changed := mergeLocation(classify.Location{}, classify.Location{Country: "CN", Region: "江苏 南京", ISP: "电信"}); !changed || merged.Region != "江苏 南京" || merged.ISP != "电信" {
+		t.Errorf("empty row did not adopt the lookup: %+v changed=%v", merged, changed)
+	}
+	partial := classify.Location{Country: "CN", ASN: "AS4134"}
+	if merged, changed := mergeLocation(partial, classify.Location{Country: "CN", Region: "江苏 南京", ISP: "电信", ASN: "AS9808"}); !changed || merged.Country != "CN" || merged.Region != "江苏 南京" || merged.ISP != "电信" || merged.ASN != "AS4134" {
+		t.Errorf("partial row merged wrongly: %+v changed=%v", merged, changed)
 	}
 }
 

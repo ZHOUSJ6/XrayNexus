@@ -377,22 +377,52 @@ func readGeoIPEntry(b []byte, pb *paletteBuilder, idx *locationIndex, cidrs *int
 	})
 }
 
+// Locate resolves an IP offline. CSV rows are authoritative; with geoip.dat
+// the two-letter country table wins over the PRIVATE fallback, and the
+// ip2region .xdb fills in region and ISP while never overriding a real
+// country code already known from GeoIP.
 func (s *Set) Locate(ip string) Location {
 	addr, err := netip.ParseAddr(ip)
-	if err != nil || s.locations.format == "" {
+	if err != nil || !s.HasLocations() {
 		return Location{}
 	}
 	if s.locations.format == "csv" {
-		return s.locations.palette[s.locations.primary.lookup(addr)]
+		if i := s.locations.primary.lookup(addr); i != 0 {
+			return s.locations.palette[i]
+		}
+		if s.region.segments > 0 {
+			return s.region.lookup(addr)
+		}
+		return Location{}
+	}
+	var geo, reg Location
+	if s.locations.format != "" {
+		if i := s.locations.primary.lookup(addr); i != 0 {
+			geo.Country = s.locations.palette[i].Country
+		} else if i := s.locations.fallback.lookup(addr); i != 0 {
+			geo.Country = s.locations.palette[i].Country
+		}
+		if i := s.locations.org.lookup(addr); i != 0 {
+			geo.ISP = s.locations.palette[i].ISP
+		}
+	}
+	if s.region.segments > 0 {
+		reg = s.region.lookup(addr)
 	}
 	var loc Location
-	if i := s.locations.primary.lookup(addr); i != 0 {
-		loc.Country = s.locations.palette[i].Country
-	} else if i := s.locations.fallback.lookup(addr); i != 0 {
-		loc.Country = s.locations.palette[i].Country
+	if geo.Country != "" {
+		loc.Country = geo.Country
+	} else {
+		loc.Country = reg.Country
 	}
-	if i := s.locations.org.lookup(addr); i != 0 {
-		loc.ISP = s.locations.palette[i].ISP
+	if loc.Country == "PRIVATE" {
+		return Location{Country: "PRIVATE"}
+	}
+	loc.Region = reg.Region
+	if reg.ISP != "" {
+		loc.ISP = reg.ISP
+	} else {
+		loc.ISP = geo.ISP
 	}
 	return loc
 }

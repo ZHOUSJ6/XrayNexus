@@ -1,6 +1,6 @@
 # Xray Nexus
 
-> **版本说明 · 2026-12-15**　旧版 `v0.2.0-preview.1` 节点包已停用（新安装脚本会在注册前自动拒绝其摘要），请使用 **`0.2.0-preview.5`**（或 `:latest`）中央端镜像与 **`v0.2.0-preview.3`** 节点包：中央端内置 [Loyalsoldier/geoip](https://github.com/Loyalsoldier/geoip) 与 [Loyalsoldier/v2ray-rules-dat](https://github.com/Loyalsoldier/v2ray-rules-dat)（`geosite.dat`）离线解析、PostgreSQL 持久化与安全自动更新，提供全站 IP 中文归属地标注、GeoSite/GeoIP 智能兜底分类与管理员一键「补全历史」缺失归属/分类回填；节点包内嵌 `Xray-core v26.6.27`（兼容 mihomo 等第三方 REALITY 客户端），双端均基于 Go 1.27.5 且 `govulncheck` 零漏洞。详见[安全复核报告](docs/security-review.md)。
+> **版本说明 · 2026-12-15**　旧版 `v0.2.0-preview.1` 节点包已停用（新安装脚本会在注册前自动拒绝其摘要），请使用 **`0.2.0-preview.6`**（或 `:latest`）中央端镜像与 **`v0.2.0-preview.3`** 节点包：中央端内置 [Loyalsoldier/geoip](https://github.com/Loyalsoldier/geoip)、[lionsoul2014/ip2region](https://github.com/lionsoul2014/ip2region)（`ip2region_v4.xdb`）与 [Loyalsoldier/v2ray-rules-dat](https://github.com/Loyalsoldier/v2ray-rules-dat)（`geosite.dat`）三库离线解析、PostgreSQL 持久化与安全自动更新——中国大陆 IP 细化至省市与运营商（如 `上海 · 电信`、`江苏 南京 · 电信`、`北京 · 移动`），海外 IP 融合城市与组织标签（如 `美国 · Los Angeles`、`荷兰 · Amsterdam · TELEGRAM`、`澳大利亚 · Brisbane · CLOUDFLARE`）；概览与多维分析新增纯 SVG 业务占比环形图、细分服务排行与可原地展开的来源 IP 流量排行卡片，并支持管理员一键「补全历史」回填省市/运营商与缺失分类；节点包内嵌 `Xray-core v26.6.27`（兼容 mihomo 等第三方 REALITY 客户端），双端均基于 Go 1.27.5 且 `govulncheck` 零漏洞。详见[安全复核报告](docs/security-review.md)。
 
 面向自托管 Linux VPS 的 **Xray-core 节点管理、可视化配置与连接级流量分析平台**。
 
@@ -17,7 +17,7 @@
 ### 连接级流量计量与多维分析
 - **内核级精确观测**：通过 Go overlay 在 [Xray-core v26.6.27](https://github.com/XTLS/Xray-core/releases/tag/v26.6.27) 的分发与 Linux `splice` 路径植入计量观测点（[corepatch/](corepatch/)），支持活跃连接实时增量、关闭终值与本地持久化离线队列（`0600` 同步落盘，队列容量内补报，按代次和序号去重，未持久化窗口仍有丢失风险）。
 - **实时连接与选择性断连**：查看每个节点的活跃逻辑流、瞬时速率、来源/目标归属地与业务分类，支持针对单条 TCP 连接下发精准断开指令。
-- **多维交叉分析与离线 GeoIP / GeoSite**：支持按节点、来源 IP、用户身份别名、域名、目标 IP、国家/地区、运营商/组织、业务分类、服务、入站、出站等 20+ 维度交叉下钻与趋势图点击联动，全站所有 IP 位置实时附带中文国家/地区与组织标注，支持 CSV 及脱敏 CSV 导出与分层保留压缩（分钟 / 小时 / 日）。内置原生 `geoip.dat` 与 `geosite.dat` 紧凑解析引擎，自动校验 `.sha256sum` 持久化入库并热更新，提供 60+ 社区域名分组及纯 IP 组织/直连兜底分类，适配只读根文件系统容器。
+- **多维交叉分析与离线 GeoIP / ip2region / GeoSite**：支持按节点、来源 IP、用户身份别名、域名、目标 IP、国家/地区、省市地区、运营商/组织、业务分类、服务、入站、出站等 20+ 维度交叉下钻与趋势图点击联动，概览与分析页内置纯 SVG 业务流量占比环形图、细分服务横条排行与可原地展开的来源 IP 流量排行卡片（附归属地与管理员备注）；支持 CSV 及脱敏 CSV 导出与分层保留压缩（分钟 / 小时 / 日）。内置原生 `geoip.dat`、`ip2region_v4.xdb`（兼容 v2/v3 IPv4 与 IPv6）与 `geosite.dat` 紧凑解析引擎，自动校验 `.sha256sum` / `ETag` 持久化入库并热更新，提供中国大陆省市+运营商、海外城市+组织标注与 60+ 社区域名分组兜底分类，适配只读根文件系统容器。
 - **多节点流量归属口径**：按节点角色（纯入口 `entry` / 纯中转 `relay` / 未设定 `unknown`）按时间生效拆分全网流量，不回溯改写历史账目，避免入口与中转重复计费。
 
 ### Xray 可视化配置与安全托管
@@ -63,7 +63,7 @@
 
 ### 方式一：部署中央控制台（Docker Compose）
 
-需要 Docker 与 Docker Compose 2.23.1+。镜像已发布至 Docker Hub（[`zhousj6/xray-nexus:latest`](https://hub.docker.com/r/zhousj6/xray-nexus/tags)，当前指向 `0.2.0-preview.2`，支持 `linux/amd64` 与 `linux/arm64`）。
+需要 Docker 与 Docker Compose 2.23.1+。镜像已发布至 Docker Hub（[`zhousj6/xray-nexus:latest`](https://hub.docker.com/r/zhousj6/xray-nexus/tags)，当前指向 `0.2.0-preview.6`，支持 `linux/amd64` 与 `linux/arm64`）。
 
 #### 方式 A：一行命令自动初始化（推荐，自动生成 4 组强随机密钥）
 

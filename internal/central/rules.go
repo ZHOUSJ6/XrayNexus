@@ -31,6 +31,16 @@ type Rules struct {
 	// managed geosite.dat copy currently serving. Raw bytes stay in
 	// control.geoip.geosite_data and are read on demand only.
 	sitesSHA string
+	// region is the local ip2region .xdb file mounted over the managed copy,
+	// and regionSHA/regionETag mirror that managed copy's checksum and the
+	// ETag the source published, enabling If-None-Match conditional fetches.
+	region string
+	// regionSHA is the ip2region counterpart of geoSHA. Raw bytes stay in
+	// control.geoip.region_data and are read on demand only.
+	regionSHA string
+	// regionETag is the last ETag the ip2region source returned for the
+	// managed copy currently serving.
+	regionETag string
 	// geoPrevVersion remembers the pre-GeoIP-refresh version while rules
 	// themselves have not changed, so a background GeoIP refresh never causes
 	// a spurious 409 when an admin saves classification rules.
@@ -111,6 +121,27 @@ func (r *Rules) sitesSource(ctx context.Context) ([]byte, error) {
 	return data, nil
 }
 
+// regionSource resolves the ip2region bytes for a compile: the local file
+// wins over the managed database cache. Callers hold mu or run before
+// publication.
+func (r *Rules) regionSource(ctx context.Context) ([]byte, error) {
+	if r.region != "" {
+		return readLibrary(r.region)
+	}
+	if r.db == nil || r.regionSHA == "" {
+		return nil, nil
+	}
+	var data []byte
+	err := r.db.QueryRow(ctx, "SELECT region_data FROM control.geoip WHERE singleton").Scan(&data)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, errors.New("无法读取已缓存的 ip2region 数据")
+	}
+	return data, nil
+}
+
 func (r *Rules) compile(input []classify.Rule) (*classify.Set, error) {
 	return r.compileContext(context.Background(), input)
 }
@@ -124,20 +155,28 @@ func (r *Rules) compileContext(ctx context.Context, input []classify.Rule) (*cla
 	if err != nil {
 		return nil, err
 	}
-	return classify.Compile(input, sites, geo)
+	region, err := r.regionSource(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return classify.CompileWithRegion(input, sites, geo, region)
 }
 
 func LoadRules(ctx context.Context, db *pgxpool.Pool, sites, geo string) (*Rules, error) {
-	r := &Rules{sites: sites, geo: geo, db: db}
+	return LoadRulesWithRegion(ctx, db, sites, geo, "")
+}
+
+func LoadRulesWithRegion(ctx context.Context, db *pgxpool.Pool, sites, geo, region string) (*Rules, error) {
+	r := &Rules{sites: sites, geo: geo, region: region, db: db}
 	rules := classify.Defaults()
 	err := db.QueryRow(ctx, "SELECT rules FROM control.rule_sets ORDER BY id DESC LIMIT 1").Scan(&rules)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return nil, errors.New("cannot read classification settings")
 	}
-	var cached, cachedSites []byte
-	if db != nil && (geo == "" || sites == "") {
-		var sha, sitesSHA string
-		err := db.QueryRow(ctx, "SELECT data,sha256,geosite_data,geosite_sha256 FROM control.geoip WHERE singleton").Scan(&cached, &sha, &cachedSites, &sitesSHA)
+	var cached, cachedSites, cachedRegion []byte
+	if db != nil && (geo == "" || sites == "" || region == "") {
+		var sha, sitesSHA, regionSHA, regionETag string
+		err := db.QueryRow(ctx, "SELECT data,sha256,geosite_data,geosite_sha256,region_data,region_sha256,region_etag FROM control.geoip WHERE singleton").Scan(&cached, &sha, &cachedSites, &sitesSHA, &cachedRegion, &regionSHA, &regionETag)
 		switch {
 		case err == nil:
 			if geo == "" && len(cached) > 0 {
@@ -146,8 +185,12 @@ func LoadRules(ctx context.Context, db *pgxpool.Pool, sites, geo string) (*Rules
 			if sites == "" && len(cachedSites) > 0 {
 				r.sitesSHA = sitesSHA
 			}
+			if region == "" && len(cachedRegion) > 0 {
+				r.regionSHA = regionSHA
+				r.regionETag = regionETag
+			}
 		case errors.Is(err, pgx.ErrNoRows):
-			cached, cachedSites = nil, nil
+			cached, cachedSites, cachedRegion = nil, nil, nil
 		default:
 			return nil, errors.New("cannot read the managed GeoIP cache")
 		}
@@ -168,8 +211,17 @@ func LoadRules(ctx context.Context, db *pgxpool.Pool, sites, geo string) (*Rules
 	} else {
 		geoBytes = cached
 	}
-	set, err := classify.Compile(rules, sitesBytes, geoBytes)
-	if err != nil && (geo == "" && len(cached) > 0 || sites == "" && len(cachedSites) > 0) {
+	var regionBytes []byte
+	if region != "" {
+		regionBytes, err = readLibrary(region)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		regionBytes = cachedRegion
+	}
+	set, err := classify.CompileWithRegion(rules, sitesBytes, geoBytes, regionBytes)
+	if err != nil && (geo == "" && len(cached) > 0 || sites == "" && len(cachedSites) > 0 || region == "" && len(cachedRegion) > 0) {
 		// A corrupted stored cache must not keep the panel from starting:
 		// test each managed copy alone, keep only the sides that compile and
 		// let the background updater refetch what was dropped. Rules that
@@ -177,15 +229,20 @@ func LoadRules(ctx context.Context, db *pgxpool.Pool, sites, geo string) (*Rules
 		// remains — the same as a deleted local library file.
 		badSites := false
 		if sites == "" && len(cachedSites) > 0 {
-			_, e := classify.Compile(rules, sitesBytes, nil)
+			_, e := classify.CompileWithRegion(rules, sitesBytes, nil, nil)
 			badSites = e != nil
 		}
 		badGeo := false
 		if geo == "" && len(cached) > 0 {
-			_, e := classify.Compile(rules, nil, geoBytes)
+			_, e := classify.CompileWithRegion(rules, nil, geoBytes, nil)
 			badGeo = e != nil
 		}
-		if badSites || badGeo {
+		badRegion := false
+		if region == "" && len(cachedRegion) > 0 {
+			_, e := classify.CompileWithRegion(rules, nil, nil, regionBytes)
+			badRegion = e != nil
+		}
+		if badSites || badGeo || badRegion {
 			log.Print("geoip: a stored cache failed to compile, starting without the bad copy")
 			if badSites {
 				r.sitesSHA, sitesBytes = "", nil
@@ -193,7 +250,10 @@ func LoadRules(ctx context.Context, db *pgxpool.Pool, sites, geo string) (*Rules
 			if badGeo {
 				r.geoSHA, geoBytes = "", nil
 			}
-			set, err = classify.Compile(rules, sitesBytes, geoBytes)
+			if badRegion {
+				r.regionSHA, r.regionETag, regionBytes = "", "", nil
+			}
+			set, err = classify.CompileWithRegion(rules, sitesBytes, geoBytes, regionBytes)
 		}
 	}
 	if err != nil {
@@ -233,10 +293,29 @@ func (r *Rules) ConfigureGeoIP(ctx context.Context, autoDisabled bool, geoURL, g
 	return nil
 }
 
+// ConfigureRegionURL persists the environment's ip2region source override the
+// same way ConfigureGeoIP persists the .dat sources: validated once at boot so
+// restarts keep the operator's choice. A local .xdb mount keeps it ignored.
+func (r *Rules) ConfigureRegionURL(ctx context.Context, regionURL string) error {
+	if r.db == nil {
+		return nil
+	}
+	if regionURL != "" && r.region == "" {
+		sourceURL, err := validateRegionURL(regionURL, false)
+		if err != nil {
+			return errors.New("NEXUS_REGION_URL must be a valid HTTPS .xdb URL")
+		}
+		if _, err := r.db.Exec(ctx, "UPDATE control.geoip SET region_url=$1 WHERE singleton", sourceURL); err != nil {
+			return errors.New("cannot persist NEXUS_REGION_URL")
+		}
+	}
+	return nil
+}
+
 func (s *Server) classification(w http.ResponseWriter, r *http.Request) {
 	if r.Method == "GET" {
 		cur := s.rules.current.Load()
-		reply(w, 200, map[string]any{"version": cur.Version, "rules": cur.Rules, "geosite": s.rules.sites != "" || cur.SiteCount() > 0, "geo": cur.LocationCount() > 0})
+		reply(w, 200, map[string]any{"version": cur.Version, "rules": cur.Rules, "geosite": s.rules.sites != "" || cur.SiteCount() > 0, "geo": cur.HasLocations()})
 		return
 	}
 	var input struct {

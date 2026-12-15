@@ -17,6 +17,8 @@ import {
 } from '@lucide/vue'
 import TrendChart from '../components/TrendChart.vue'
 import ModalDrawer from '../components/ModalDrawer.vue'
+import ShareDonut from '../components/ShareDonut.vue'
+import type { DonutSlice } from '../components/ShareDonut.vue'
 import {
   api,
   ApiError,
@@ -66,6 +68,8 @@ const QUICK_DIMS = [
   { id: 'inbound', label: '入站' },
   { id: 'outbound', label: '出站' },
   { id: 'country', label: '国家/地区' },
+  { id: 'region', label: '省市地区' },
+  { id: 'isp', label: '运营商' },
 ]
 
 const ALL_DIMS: Record<string, string> = {
@@ -81,7 +85,7 @@ const ALL_DIMS: Record<string, string> = {
   outbound: '出站',
   network: '传输协议',
   country: '来源国家',
-  region: '来源省份',
+  region: '省市地区',
   isp: '运营商',
   asn: 'ASN',
   node: '节点',
@@ -99,7 +103,9 @@ const DRILL_NEXT: Record<string, string> = {
   user_id: 'source_ip',
   inbound: 'source_ip',
   outbound: 'category',
-  country: 'source_ip',
+  country: 'region',
+  region: 'isp',
+  isp: 'source_ip',
 }
 
 const nodeFilter = ref(props.handoff?.node || '')
@@ -113,7 +119,7 @@ const group2 = ref('')
 const sortBy = ref<'total' | 'down' | 'up' | 'starts'>('total')
 const limit = ref(20)
 const search = ref('')
-const filters = ref<Record<string, string>>({})
+const filters = ref<Record<string, string>>(props.handoff?.filters ? { ...props.handoff.filters } : {})
 const handoffNote = ref(props.handoff?.note || '')
 
 const report = ref<AnalysisReport>()
@@ -132,6 +138,7 @@ function applyHandoff(h?: RangeHandoff) {
     customStart.value = h.start
     customEnd.value = h.end
   }
+  if (h.filters) filters.value = { ...h.filters }
   handoffNote.value = h.note || ''
 }
 
@@ -162,6 +169,7 @@ const activeGroups = computed(() =>
 let aSeq = 0
 async function loadAnalysis() {
   if (tab.value !== 'analysis') return
+  void loadServiceTop()
   const id = ++aSeq
   analysisBusy.value = true
   try {
@@ -176,6 +184,24 @@ async function loadAnalysis() {
     else analysisErr.value = (e as Error).message
   } finally {
     if (id === aSeq) analysisBusy.value = false
+  }
+}
+
+// 「业务流量占比」双栏卡片的右栏：细分服务 Top 6（同节点/时间/筛选条件）
+const svcTopReport = ref<AnalysisReport>()
+let svcSeq = 0
+async function loadServiceTop() {
+  if (tab.value !== 'analysis') return
+  if (group1.value !== 'category' || group2.value) return
+  const id = ++svcSeq
+  try {
+    const q = buildQuery({ group: 'service', sort: 'total', limit: '6' })
+    const res = await api<AnalysisReport>('analysis?' + q)
+    if (id !== svcSeq) return
+    svcTopReport.value = res
+  } catch (e) {
+    if (e instanceof ApiError && e.status === 401) emit('expired')
+    /* 其余失败静默，不影响主排行渲染 */
   }
 }
 
@@ -307,6 +333,73 @@ function rowGeoBadges(row: AnalysisRow): string[] {
     if (badge && !out.includes(badge)) out.push(badge)
   })
   return out
+}
+
+function rowNoteBadges(row: AnalysisRow): string[] {
+  const notes = report.value?.ip_notes
+  if (!notes) return []
+  const out: string[] = []
+  ;(report.value?.group || []).forEach((col, i) => {
+    if (col !== 'source_ip' && col !== 'target_ip') return
+    const note = notes[row.keys[i]]
+    if (note && !out.includes(note)) out.push(note)
+  })
+  return out
+}
+
+const pctText = (share: number): string => {
+  if (!share || share <= 0) return '0%'
+  if (share < 0.01) return '<1%'
+  return Math.round(share * 100) + '%'
+}
+
+// ---- 占比分布环形图（仅非时间维度展示） ----
+const TIME_DIMS = ['minute', 'hour', 'day', 'month']
+
+const showSplit = computed(
+  () => !!report.value && report.value.rows.length > 0 && !TIME_DIMS.includes(group1.value),
+)
+const showCategorySplit = computed(() => showSplit.value && group1.value === 'category' && !group2.value)
+
+const dimSlices = computed<DonutSlice[]>(() => {
+  const r = report.value
+  if (!showSplit.value || !r) return []
+  return r.rows.map((row, idx) => ({
+    key: String(idx),
+    label:
+      row.kind === 'unknown'
+        ? '未知'
+        : row.kind === 'other'
+          ? '其余已知项'
+          : row.kind === 'unknown_remainder'
+            ? '其余未知项'
+            : rowTitle(row),
+    value: sortBy.value === 'starts' ? row.starts : total(row),
+    share: row.share,
+    muted: row.kind !== 'known',
+    clickable: row.kind === 'known' || row.kind === 'unknown',
+  }))
+})
+
+const dimTotal = computed(() =>
+  report.value ? (sortBy.value === 'starts' ? report.value.starts : total(report.value)) : 0,
+)
+const dimTotalLabel = computed(() => (sortBy.value === 'starts' ? '次连接' : undefined))
+
+function onPickDim(item: DonutSlice) {
+  const row = report.value?.rows[Number(item.key)]
+  if (row) drillRow(row)
+}
+
+const svcTopRows = computed<AnalysisRow[]>(() => (svcTopReport.value?.rows || []).slice(0, 6))
+const svcTopMax = computed(() => Math.max(0.01, ...svcTopRows.value.map((r) => r.share || 0)))
+
+const svcTopLabel = (row: AnalysisRow): string =>
+  row.kind === 'other' ? '其余已知项' : row.keys[0] || '未知'
+
+function pickServiceTop(row: AnalysisRow) {
+  if (!row.keys[0]) return
+  filters.value = { ...filters.value, service: row.keys[0] }
 }
 
 function chipLabel(key: string, val: string): string {
@@ -468,6 +561,7 @@ const geoAuto = ref(false)
 const geoInterval = ref(168)
 const geoUrl = ref('')
 const geositeUrl = ref('')
+const regionUrl = ref('')
 const geoErr = ref('')
 const geoNotice = ref('')
 const geoSaving = ref(false)
@@ -476,33 +570,42 @@ const geoBackfilling = ref(false)
 let backfillPending = false
 let geoTimer = 0
 
+const geoManagedAny = computed(() => {
+  const g = geoip.value
+  if (!g) return false
+  return g.mode === 'managed' || g.geosite_mode === 'managed' || g.region_mode === 'managed'
+})
+
 const geoBadge = computed(() => {
   const g = geoip.value
   if (!g) return ''
   if (g.updating) return '更新中…'
-  if (!g.loaded && !g.geosite_loaded) return '未加载'
-  return [
+  if (!g.loaded && !g.geosite_loaded && !g.region_loaded) return '未加载'
+  const parts = [
     g.loaded ? `GeoIP ${g.entries.toLocaleString()} 条` : 'GeoIP 未加载',
+    g.region_loaded ? `ip2region ${(g.region_entries || 0).toLocaleString()} 段` : 'ip2region 未加载',
     g.geosite_loaded ? `GeoSite ${(g.geosite_entries || 0).toLocaleString()} 条` : 'GeoSite 未加载',
-  ].join(' · ')
+  ]
+  return parts.join(' · ')
 })
 
 const geoBadgeClass = computed(() => {
   const g = geoip.value
   if (!g) return ''
   if (g.updating) return 'accent'
-  return g.loaded || g.geosite_loaded ? 'ok' : ''
+  return g.loaded || g.geosite_loaded || g.region_loaded ? 'ok' : ''
 })
 
 function applyGeoStatus(geo: GeoIPStatus, resetForm = false) {
   geoip.value = geo
-  hasGeo.value = geo.loaded
+  hasGeo.value = geo.loaded || !!geo.region_loaded
   hasGeosite.value = geo.geosite_loaded
   if (resetForm) {
     geoAuto.value = geo.auto_update
     geoInterval.value = geo.interval_hours
     geoUrl.value = geo.source_url
     geositeUrl.value = geo.geosite_url
+    regionUrl.value = geo.region_url || ''
   }
   if (geo.backfilling) backfillPending = true
   if (geo.updating || geo.backfilling) startGeoPolling()
@@ -562,6 +665,7 @@ async function saveGeo() {
       interval_hours: geoInterval.value,
       source_url: geoUrl.value.trim(),
       geosite_url: geositeUrl.value.trim(),
+      region_url: regionUrl.value.trim(),
     })
     applyGeoStatus(res, true)
     geoNotice.value = '归属地库自动更新设置已保存'
@@ -595,7 +699,7 @@ async function updateGeoNow() {
 async function backfillHistory() {
   if (
     !window.confirm(
-      '将使用当前已加载的 GeoIP、GeoSite 与分类规则，仅补全历史记录中缺失的「国家/地区、运营商」和「未知」业务分类；已分类记录及所有流量字节总量保持不变。是否继续？',
+      '将使用当前已加载的 GeoIP、ip2region（省市/运营商）、GeoSite 与分类规则，仅补全历史记录中缺失的「国家/省市/运营商」和「未知」业务分类；已分类记录及所有流量字节总量保持不变。是否继续？',
     )
   )
     return
@@ -845,6 +949,56 @@ onBeforeUnmount(() => {
       </div>
     </section>
 
+    <!-- 占比分布（非时间维度） -->
+    <section v-if="showCategorySplit" class="card">
+      <div class="split-grid">
+        <div class="split-col">
+          <h3 class="split-title">业务流量占比</h3>
+          <ShareDonut
+            :items="dimSlices"
+            :total-bytes="dimTotal"
+            :total-label="dimTotalLabel"
+            empty-text="当前范围暂无分类流量"
+            @pick="onPickDim"
+          />
+        </div>
+        <div class="split-divider"></div>
+        <div class="split-col">
+          <h3 class="split-title">细分服务排行</h3>
+          <div v-if="!svcTopRows.length" class="split-none">当前范围暂无服务流量</div>
+          <button
+            v-for="row in svcTopRows"
+            :key="row.keys[0]"
+            class="svc-top-row"
+            :disabled="row.kind !== 'known'"
+            @click="pickServiceTop(row)"
+          >
+            <span class="svc-top-name" :title="svcTopLabel(row)">{{ svcTopLabel(row) }}</span>
+            <span class="svc-top-bar"><i :style="{ width: Math.max(3, ((row.share || 0) / svcTopMax) * 100) + '%' }"></i></span>
+            <span class="svc-top-right num">
+              <span class="svc-top-pct">{{ pctText(row.share) }}</span>
+              <span class="svc-top-bytes">{{ bytes(total(row)) }}</span>
+            </span>
+          </button>
+          <span v-if="svcTopRows.length" class="field-hint" style="margin-top: 8px">点击服务可筛选后下钻</span>
+        </div>
+      </div>
+    </section>
+    <section v-else-if="showSplit && dimSlices.length" class="card card-tight">
+      <div class="compact-donut">
+        <h3 class="split-title">
+          占比分布 · {{ sortBy === 'starts' ? '按连接数' : '按流量' }}
+        </h3>
+        <ShareDonut
+          :items="dimSlices"
+          :total-bytes="dimTotal"
+          :total-label="dimTotalLabel"
+          empty-text="暂无数据"
+          @pick="onPickDim"
+        />
+      </div>
+    </section>
+
     <!-- Breakdown List -->
     <section class="card">
       <div v-if="report" class="toolbar" style="margin-bottom: 14px">
@@ -867,7 +1021,7 @@ onBeforeUnmount(() => {
         <h3>{{ analysisBusy ? '正在汇总…' : '暂无匹配流量记录' }}</h3>
       </div>
 
-      <div v-else class="list">
+      <div v-else class="list breakdown-list">
         <button
           v-for="(row, idx) in report.rows"
           :key="idx"
@@ -875,29 +1029,28 @@ onBeforeUnmount(() => {
           :disabled="row.kind === 'other' || row.kind === 'unknown_remainder'"
           @click="drillRow(row)"
         >
-          <div class="row-main">
-            <div class="row-title">
-              <span :class="{ mono: group1 === 'source_ip' || group1 === 'domain' || group1 === 'user_id' }">
-                {{ rowTitle(row) }}
-              </span>
-              <span v-for="badge in rowGeoBadges(row)" :key="badge" class="tag">{{ badge }}</span>
-              <span v-if="row.kind === 'unknown'" class="tag">未知</span>
-              <span v-if="row.partial" class="tag warn">不完整</span>
+          <div class="bd-top">
+            <div class="bd-main">
+              <div class="row-title">
+                <span :class="{ mono: group1 === 'source_ip' || group1 === 'domain' || group1 === 'user_id' }">
+                  {{ rowTitle(row) }}
+                </span>
+                <span v-for="badge in rowGeoBadges(row)" :key="badge" class="tag">{{ badge }}</span>
+                <span v-for="note in rowNoteBadges(row)" :key="'note-' + note" class="tag">{{ note }}</span>
+                <span v-if="row.kind === 'unknown'" class="tag">未知</span>
+                <span v-if="row.partial" class="tag warn">不完整</span>
+              </div>
+              <div class="row-meta num">
+                ↓ {{ bytes(row.downlink_bytes) }} · ↑ {{ bytes(row.uplink_bytes) }} · {{ row.starts }} 次连接
+              </div>
             </div>
-            <div class="row-meta num">
-              ↓ {{ bytes(row.downlink_bytes) }} · ↑ {{ bytes(row.uplink_bytes) }} · {{ row.starts }} 次连接
+            <div class="bd-right num">
+              <span class="bd-bytes">{{ bytes(total(row)) }}</span>
+              <span class="bd-pct">{{ pctText(row.share) }}</span>
             </div>
           </div>
-
-          <div class="share-cell">
-            <div class="bar-track" style="height: 6px">
-              <div class="bar-fill" :style="{ width: Math.max(2, row.share * 100) + '%' }"></div>
-            </div>
-            <span class="share-pct">{{ (row.share * 100).toFixed(1) }}%</span>
-          </div>
-
-          <div class="row-right num" style="min-width: 82px; font-weight: 650">
-            {{ bytes(total(row)) }}
+          <div class="bd-bar">
+            <i :style="{ width: Math.max(2, row.share * 100) + '%' }"></i>
           </div>
         </button>
       </div>
@@ -1070,13 +1223,15 @@ onBeforeUnmount(() => {
       <div class="card-head">
         <div class="geo-head">
           <h2 class="card-title geo-title">
-            <Globe :size="16" />GeoIP &amp; GeoSite 离线规则库
+            <Globe :size="16" />GeoIP / ip2region / GeoSite 离线规则库
             <span v-if="geoip" class="tag" :class="geoBadgeClass">{{ geoBadge }}</span>
           </h2>
-          <p class="card-sub">默认来源 Loyalsoldier/geoip 与 v2ray-rules-dat · 默认仅影响新入账流量，可点「补全历史」回填缺失项</p>
+          <p class="card-sub">
+            默认来源 Loyalsoldier/geoip、lionsoul2014/ip2region（国内省市运营商 + 海外城市）与 v2ray-rules-dat · 可点「补全历史」回填缺失项
+          </p>
         </div>
         <div v-if="geoip" class="toolbar">
-          <template v-if="geoip.mode === 'managed' || geoip.geosite_mode === 'managed'">
+          <template v-if="geoManagedAny">
             <button class="btn btn-sm" :disabled="geoSaving" @click="saveGeo">保存设置</button>
             <button
               class="btn-primary btn-sm"
@@ -1121,6 +1276,18 @@ onBeforeUnmount(() => {
           <span class="geo-val">{{ geoip?.updated_at ? dateTime(geoip.updated_at) : '尚未更新' }}</span>
         </div>
         <div class="geo-cell">
+          <span class="field-label">ip2region 分段数</span>
+          <span class="geo-val num">{{ geoip?.region_loaded ? (geoip.region_entries || 0).toLocaleString() : '—' }}</span>
+        </div>
+        <div class="geo-cell">
+          <span class="field-label">ip2region SHA-256 前 12 位</span>
+          <span class="geo-val mono">{{ geoip?.region_sha256 ? geoip.region_sha256.slice(0, 12) : '—' }}</span>
+        </div>
+        <div class="geo-cell">
+          <span class="field-label">ip2region 上次更新</span>
+          <span class="geo-val">{{ geoip?.region_updated_at ? dateTime(geoip.region_updated_at) : '尚未更新' }}</span>
+        </div>
+        <div class="geo-cell">
           <span class="field-label">GeoSite 域名数</span>
           <span class="geo-val num">{{ geoip?.geosite_loaded ? (geoip.geosite_entries || 0).toLocaleString() : '—' }}</span>
         </div>
@@ -1138,7 +1305,7 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
-      <div v-if="geoip?.mode === 'managed' || geoip?.geosite_mode === 'managed'" class="geo-form">
+      <div v-if="geoManagedAny" class="geo-form">
         <label class="field geo-check">
           <span class="field-label">后台自动更新</span>
           <span class="geo-check-row">
@@ -1165,6 +1332,19 @@ onBeforeUnmount(() => {
             aria-label="GeoIP 数据源 URL"
           />
           <span class="field-hint">支持留空恢复默认，或填写 HTTPS 加速镜像；更新时自动校验 .sha256sum</span>
+        </label>
+        <label class="field geo-span">
+          <span class="field-label">ip2region 省市运营商库 URL</span>
+          <input
+            v-model.trim="regionUrl"
+            class="input mono"
+            :disabled="geoip?.region_mode !== 'managed'"
+            placeholder="https://raw.githubusercontent.com/lionsoul2014/ip2region/master/data/ip2region_v4.xdb"
+            aria-label="ip2region 省市运营商库 URL"
+          />
+          <span class="field-hint">
+            {{ geoip?.region_mode === 'managed' ? 'lionsoul2014/ip2region v4 库（中国省市运营商 + 海外城市）· 支持留空恢复默认或填写 HTTPS .xdb 镜像' : 'ip2region 为本地挂载模式，在线更新已停用' }}
+          </span>
         </label>
         <label class="field geo-span">
           <span class="field-label">GeoSite 数据源 URL</span>
@@ -1275,6 +1455,186 @@ onBeforeUnmount(() => {
 .flow-row .row-title > span:first-child {
   overflow-wrap: anywhere;
 }
+
+/* ---- 占比分布卡片 ---- */
+.split-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.1fr) auto minmax(0, 1fr);
+  gap: 20px;
+  align-items: start;
+  min-width: 0;
+}
+.split-col {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+.split-divider {
+  width: 1px;
+  align-self: stretch;
+  background: var(--border);
+}
+.split-title {
+  margin: 0 0 12px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+  letter-spacing: 0.01em;
+}
+.split-none {
+  font-size: 12.5px;
+  color: var(--muted);
+  padding: 6px 0;
+}
+.svc-top-row {
+  display: grid;
+  grid-template-columns: minmax(58px, 30%) minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-width: 0;
+  padding: 6px 4px;
+  border-radius: 8px;
+  text-align: left;
+  transition: background 0.12s ease;
+}
+.svc-top-row:hover:not(:disabled) {
+  background: var(--surface-2);
+}
+.svc-top-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12.5px;
+  font-weight: 550;
+  color: var(--ink-2);
+}
+.svc-top-bar {
+  display: block;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--bg-soft, rgba(148, 163, 184, 0.18));
+  overflow: hidden;
+  min-width: 0;
+}
+.svc-top-bar i {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--accent, #5b7ce6), #47a3c7);
+  transition: width 0.3s ease;
+}
+.svc-top-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+  font-variant-numeric: tabular-nums;
+}
+.svc-top-pct {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-2);
+  white-space: nowrap;
+  min-width: 34px;
+  text-align: right;
+}
+.svc-top-bytes {
+  font-size: 12px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.compact-donut {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 4px;
+  min-width: 0;
+}
+.compact-donut .split-title {
+  margin-bottom: 4px;
+}
+
+/* ---- 排行卡片行：两段式（标题/数值 + 全宽细进度条） ---- */
+.breakdown-list {
+  gap: 8px;
+}
+.list-row.breakdown-row {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+  padding: 11px 12px 11px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  border-bottom: 1px solid var(--border);
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+.list-row.breakdown-row:hover:not(:disabled) {
+  background: var(--surface-2);
+  border-color: var(--border-strong);
+}
+.bd-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  min-width: 0;
+  width: 100%;
+}
+.bd-main {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.bd-right {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex: none;
+  min-width: 0;
+  text-align: right;
+}
+.bd-bytes {
+  font-weight: 650;
+  font-size: 13px;
+  white-space: nowrap;
+  color: var(--ink);
+}
+.bd-pct {
+  font-size: 12px;
+  color: var(--muted);
+  white-space: nowrap;
+  min-width: 36px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.bd-bar {
+  width: 100%;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--bg-soft, rgba(148, 163, 184, 0.18));
+  overflow: hidden;
+}
+.bd-bar i {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--accent, #5b7ce6), #47a3c7);
+  transition: width 0.3s ease;
+}
+@media (max-width: 820px) {
+  .split-grid {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 14px;
+  }
+  .split-divider {
+    width: 100%;
+    height: 1px;
+  }
+}
 .geo-title {
   flex-wrap: wrap;
   min-width: 0;
@@ -1285,7 +1645,7 @@ onBeforeUnmount(() => {
 }
 .geo-grid {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 12px;
 }
 .geo-cell {

@@ -54,7 +54,7 @@ func (s *Server) live(w http.ResponseWriter, r *http.Request) {
 	// empty locations; fill them from the current offline lookup at read
 	// time instead of rewriting stored cursors.
 	if s.rules != nil {
-		if cur := s.rules.current.Load(); cur != nil && cur.LocationCount() > 0 {
+		if cur := s.rules.current.Load(); cur != nil && cur.HasLocations() {
 			for i := range list {
 				for j := range list[i].Flows {
 					f := &list[i].Flows[j]

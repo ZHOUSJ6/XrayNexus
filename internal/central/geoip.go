@@ -28,6 +28,10 @@ const (
 	// DefaultGeoSiteURL is the managed geosite source preloaded into
 	// control.geoip next to the GeoIP one.
 	DefaultGeoSiteURL = "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat"
+	// DefaultRegionURL is the managed ip2region .xdb source preloaded into
+	// control.geoip: it carries the region and ISP fields the .dat libraries
+	// lack.
+	DefaultRegionURL = "https://raw.githubusercontent.com/lionsoul2014/ip2region/master/data/ip2region_v4.xdb"
 	// maxGeoIPBytes caps one downloaded database at 64 MiB.
 	maxGeoIPBytes = 64 << 20
 	// maxChecksumBytes caps one downloaded checksum file at 4 KiB.
@@ -78,6 +82,29 @@ func validateGeoIPURL(raw string, allowLoopback bool) (string, error) {
 	if u.Scheme != "https" || u.User != nil || u.RawQuery != "" || u.Fragment != "" ||
 		u.Hostname() == "" || !strings.HasSuffix(strings.ToLower(u.Path), ".dat") {
 		return "", errors.New("更新源必须是 HTTPS 的 .dat 直链")
+	}
+	if ip, err := netip.ParseAddr(u.Hostname()); err == nil {
+		if !(allowLoopback && ip.IsLoopback()) && !isPublicIP(ip) {
+			return "", errors.New("更新源地址不是公网 IP")
+		}
+	}
+	return raw, nil
+}
+
+// validateRegionURL applies the same strict HTTPS + SSRF policy as
+// validateGeoIPURL to an ip2region source, requiring a plain HTTPS .xdb
+// direct link instead of a .dat one.
+func validateRegionURL(raw string, allowLoopback bool) (string, error) {
+	if raw == "" || len(raw) > 512 {
+		return "", errors.New("更新源地址无效")
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "", errors.New("更新源地址无法解析")
+	}
+	if u.Scheme != "https" || u.User != nil || u.RawQuery != "" || u.Fragment != "" ||
+		u.Hostname() == "" || !strings.HasSuffix(strings.ToLower(u.Path), ".xdb") {
+		return "", errors.New("更新源必须是 HTTPS 的 .xdb 直链")
 	}
 	if ip, err := netip.ParseAddr(u.Hostname()); err == nil {
 		if !(allowLoopback && ip.IsLoopback()) && !isPublicIP(ip) {
@@ -242,12 +269,63 @@ func fetchAndCompileGeoIP(ctx context.Context, client *http.Client, sourceURL, c
 	return data, sha, set, false, nil
 }
 
+// fetchVerifiedXDB downloads one ip2region .xdb database. ip2region publishes
+// no checksum files, so a strict ETag conditional GET replaces the .dat
+// checksum pipeline: with a known ETag the fetch sends If-None-Match and a
+// 304 answer skips the body entirely; without one the payload itself decides,
+// and a download whose SHA-256 matches the copy already serving counts as
+// unchanged too. The same bounded HTTPS GET, SSRF dialer and size cap as the
+// .dat sides apply.
+func fetchVerifiedXDB(ctx context.Context, client *http.Client, sourceURL, currentSHA, currentETag string, currentLoaded, allowLoopback bool) (data []byte, sha, etag string, unchanged bool, err error) {
+	sourceURL, err = validateRegionURL(sourceURL, allowLoopback)
+	if err != nil {
+		return nil, "", "", false, err
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, sourceURL, nil)
+	if err != nil {
+		return nil, "", "", false, fmt.Errorf("归属地下载失败: %w", err)
+	}
+	if currentLoaded && currentETag != "" {
+		req.Header.Set("If-None-Match", currentETag)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, "", "", false, fmt.Errorf("归属地下载失败: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotModified {
+		return nil, currentSHA, currentETag, true, nil
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, "", "", false, fmt.Errorf("归属地下载返回 %d", resp.StatusCode)
+	}
+	data, err = io.ReadAll(io.LimitReader(resp.Body, maxGeoIPBytes+1))
+	if err != nil {
+		return nil, "", "", false, fmt.Errorf("归属地下载失败: %w", err)
+	}
+	if int64(len(data)) > maxGeoIPBytes {
+		return nil, "", "", false, errors.New("归属地超过大小限制")
+	}
+	sum := sha256.Sum256(data)
+	sha = hex.EncodeToString(sum[:])
+	etag = strings.TrimSpace(resp.Header.Get("ETag"))
+	if len(etag) > 128 {
+		etag = ""
+	}
+	if sha == currentSHA && currentLoaded {
+		return nil, sha, etag, true, nil
+	}
+	return data, sha, etag, false, nil
+}
+
 // UpdateGeoIP runs one managed refresh of every side that is not mounted
 // from a local file: single-flight, download and verify without holding mu,
 // then publish the compiled set and the database row together. Failures only
 // touch last_error.
 func (r *Rules) UpdateGeoIP(ctx context.Context) (bool, error) {
-	if r.geo != "" && r.sites != "" {
+	if r.geo != "" && r.sites != "" && r.region != "" {
 		return false, errors.New("已挂载本地规则库，未启用在线更新")
 	}
 	if !r.updating.CompareAndSwap(false, true) {
@@ -258,62 +336,85 @@ func (r *Rules) UpdateGeoIP(ctx context.Context) (bool, error) {
 }
 
 // runGeoIPUpdate is the update body once the single-flight slot is held. It
-// refreshes the managed geoip.dat and geosite.dat sources in one pass so
-// both sides are always published against one compiled set: download and
-// verify without holding mu, compile the combined result, then write the
-// updated columns and the serving set together. Failures only touch
-// last_error.
+// refreshes every managed source — geoip.dat, geosite.dat and the ip2region
+// .xdb — in one pass so all changed sides publish against one compiled set.
+// Each side downloads and verifies without holding mu and fails on its own:
+// one blocked source never keeps the other sides from updating. The changed
+// sides publish together and last_error records the failed side's sanitized
+// message (or stays empty when every side succeeded), so the next attempt
+// still retries only what is stale.
 func (r *Rules) runGeoIPUpdate(ctx context.Context) (bool, error) {
 	if r.db == nil {
 		return false, errors.New("数据库不可用")
 	}
-	managedGeo, managedSites := r.geo == "", r.sites == ""
-	if !managedGeo && !managedSites {
+	managedGeo, managedSites, managedRegion := r.geo == "", r.sites == "", r.region == ""
+	if !managedGeo && !managedSites && !managedRegion {
 		return false, errors.New("已挂载本地规则库，未启用在线更新")
 	}
-	var sourceURL, siteURL string
-	if err := r.db.QueryRow(ctx, "SELECT source_url,geosite_url FROM control.geoip WHERE singleton").Scan(&sourceURL, &siteURL); err != nil {
+	var sourceURL, siteURL, regionURL string
+	if err := r.db.QueryRow(ctx, "SELECT source_url,geosite_url,region_url FROM control.geoip WHERE singleton").Scan(&sourceURL, &siteURL, &regionURL); err != nil {
 		return false, r.failGeoIP(err)
 	}
 	// The "unchanged" decision compares against the in-memory copy so every
 	// replica converges on what it actually serves, not just what the row says.
 	r.mu.Lock()
-	currentSHA, currentSitesSHA := r.geoSHA, r.sitesSHA
+	currentSHA, currentSitesSHA, currentRegionSHA, currentRegionETag := r.geoSHA, r.sitesSHA, r.regionSHA, r.regionETag
 	r.mu.Unlock()
 	cur := r.current.Load()
 	currentLoaded := cur.LocationCount() > 0 && currentSHA != ""
 	currentSitesLoaded := cur.SiteCount() > 0 && currentSitesSHA != ""
+	currentRegionLoaded := cur.RegionCount() > 0 && currentRegionSHA != ""
 	client := r.httpClient
 	if client == nil {
 		client = geoIPClient(r.allowTestLoopback)
 	}
-	var geoBytes, sitesBytes []byte
-	var geoSHA, sitesSHA string
-	geoChanged, sitesChanged := false, false
+	var geoBytes, sitesBytes, regionBytes []byte
+	var geoSHA, sitesSHA, regionSHA, regionETag string
+	geoChanged, sitesChanged, regionChanged, regionETagFresh := false, false, false, false
+	var firstErr error
 	if managedGeo {
 		data, sha, unchanged, err := fetchVerifiedDat(ctx, client, sourceURL, currentSHA, currentLoaded, r.allowTestLoopback, "归属库")
 		if err != nil {
-			return false, r.failGeoIP(err)
-		}
-		if !unchanged {
+			firstErr = err
+		} else if !unchanged {
 			geoBytes, geoSHA, geoChanged = data, sha, true
 		}
 	}
 	if managedSites {
 		data, sha, unchanged, err := fetchVerifiedDat(ctx, client, siteURL, currentSitesSHA, currentSitesLoaded, r.allowTestLoopback, "站点库")
 		if err != nil {
-			return false, r.failGeoIP(err)
-		}
-		if !unchanged {
+			if firstErr == nil {
+				firstErr = err
+			}
+		} else if !unchanged {
 			sitesBytes, sitesSHA, sitesChanged = data, sha, true
 		}
 	}
-	if !geoChanged && !sitesChanged {
+	if managedRegion {
+		data, sha, etag, unchanged, err := fetchVerifiedXDB(ctx, client, regionURL, currentRegionSHA, currentRegionETag, currentRegionLoaded, r.allowTestLoopback)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+		} else if !unchanged {
+			regionBytes, regionSHA, regionETag, regionChanged = data, sha, etag, true
+		} else if etag != "" && etag != currentRegionETag {
+			// The unchanged payload newly carries an ETag; persist it so the
+			// next refresh can send If-None-Match and skip the body entirely.
+			regionETag, regionETagFresh = etag, true
+		}
+	}
+	if !geoChanged && !sitesChanged && !regionChanged && !regionETagFresh {
+		if firstErr != nil {
+			return false, r.failGeoIP(firstErr)
+		}
 		if _, err := r.db.Exec(ctx, "UPDATE control.geoip SET last_checked_at=now(), last_error='' WHERE singleton"); err != nil {
 			return false, err
 		}
 		return false, nil
 	}
+	// Load the currently serving bytes for every side that did not change so
+	// the combined compile stays one atomic set.
 	var err error
 	if geoBytes == nil {
 		if geoBytes, err = r.geoSource(ctx); err != nil {
@@ -325,10 +426,15 @@ func (r *Rules) runGeoIPUpdate(ctx context.Context) (bool, error) {
 			return false, r.failGeoIP(err)
 		}
 	}
+	if regionBytes == nil {
+		if regionBytes, err = r.regionSource(ctx); err != nil {
+			return false, r.failGeoIP(err)
+		}
+	}
 	// Prove the combined result compiles and each updated side carries data
 	// before touching the database or the serving set.
 	curRules := r.current.Load().Rules
-	set, err := classify.Compile(curRules, sitesBytes, geoBytes)
+	set, err := classify.CompileWithRegion(curRules, sitesBytes, geoBytes, regionBytes)
 	if err != nil {
 		return false, r.failGeoIP(err)
 	}
@@ -338,15 +444,48 @@ func (r *Rules) runGeoIPUpdate(ctx context.Context) (bool, error) {
 	if sitesChanged && set.SiteCount() <= 0 {
 		return false, r.failGeoIP(errors.New("站点库没有可用站点"))
 	}
+	if regionChanged && set.RegionCount() <= 0 {
+		return false, r.failGeoIP(errors.New("归属地库没有可用网段"))
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if cur := r.current.Load(); !sameRules(cur.Rules, set.Rules) {
 		// Rules changed while downloading; recompile once against the latest
 		// set so publication never rolls a rule edit back.
-		if set, err = classify.Compile(cur.Rules, sitesBytes, geoBytes); err != nil {
+		if set, err = classify.CompileWithRegion(cur.Rules, sitesBytes, geoBytes, regionBytes); err != nil {
 			return false, r.failGeoIP(err)
 		}
 	}
+	// Update only the columns of sides that actually changed, next to the
+	// bookkeeping every pass writes. last_error carries the sanitized message
+	// of a side that failed this pass so the panel shows it until the next
+	// attempt clears it.
+	lastErrMsg := ""
+	if firstErr != nil {
+		msg := firstErr.Error()
+		if len(msg) > 200 {
+			msg = strings.ToValidUTF8(msg[:200], "")
+		}
+		lastErrMsg = msg
+	}
+	sets := []string{"last_checked_at=now()"}
+	var args []any
+	placeholder := func(v any) string {
+		args = append(args, v)
+		return fmt.Sprintf("$%d", len(args))
+	}
+	if geoChanged {
+		sets = append(sets, "data="+placeholder(geoBytes), "sha256="+placeholder(geoSHA), "entries="+placeholder(set.LocationCount()), "updated_at=now()")
+	}
+	if sitesChanged {
+		sets = append(sets, "geosite_data="+placeholder(sitesBytes), "geosite_sha256="+placeholder(sitesSHA), "geosite_entries="+placeholder(set.SiteCount()), "geosite_updated_at=now()")
+	}
+	if regionChanged {
+		sets = append(sets, "region_data="+placeholder(regionBytes), "region_sha256="+placeholder(regionSHA), "region_etag="+placeholder(regionETag), "region_entries="+placeholder(set.RegionCount()), "region_updated_at=now()")
+	} else if regionETagFresh {
+		sets = append(sets, "region_etag="+placeholder(regionETag))
+	}
+	sets = append(sets, "last_error="+placeholder(lastErrMsg))
 	err = pgx.BeginFunc(ctx, r.db, func(tx pgx.Tx) error {
 		var locked bool
 		if err := tx.QueryRow(ctx, "SELECT pg_try_advisory_xact_lock($1)", geoIPAdvisoryLock).Scan(&locked); err != nil {
@@ -355,15 +494,7 @@ func (r *Rules) runGeoIPUpdate(ctx context.Context) (bool, error) {
 		if !locked {
 			return errGeoIPBusy
 		}
-		if geoChanged && sitesChanged {
-			_, err := tx.Exec(ctx, "UPDATE control.geoip SET data=$1,sha256=$2,entries=$3,updated_at=now(),geosite_data=$4,geosite_sha256=$5,geosite_entries=$6,geosite_updated_at=now(),last_checked_at=now(),last_error='' WHERE singleton", geoBytes, geoSHA, set.LocationCount(), sitesBytes, sitesSHA, set.SiteCount())
-			return err
-		}
-		if geoChanged {
-			_, err := tx.Exec(ctx, "UPDATE control.geoip SET data=$1,sha256=$2,entries=$3,updated_at=now(),last_checked_at=now(),last_error='' WHERE singleton", geoBytes, geoSHA, set.LocationCount())
-			return err
-		}
-		_, err := tx.Exec(ctx, "UPDATE control.geoip SET geosite_data=$1,geosite_sha256=$2,geosite_entries=$3,geosite_updated_at=now(),last_checked_at=now(),last_error='' WHERE singleton", sitesBytes, sitesSHA, set.SiteCount())
+		_, err := tx.Exec(ctx, "UPDATE control.geoip SET "+strings.Join(sets, ",")+" WHERE singleton", args...)
 		return err
 	})
 	if err != nil {
@@ -376,8 +507,13 @@ func (r *Rules) runGeoIPUpdate(ctx context.Context) (bool, error) {
 	if sitesChanged {
 		r.sitesSHA = sitesSHA
 	}
+	if regionChanged {
+		r.regionSHA, r.regionETag = regionSHA, regionETag
+	} else if regionETagFresh {
+		r.regionETag = regionETag
+	}
 	r.current.Store(set)
-	return true, nil
+	return true, firstErr
 }
 
 // failGeoIP records a short sanitized failure for the status endpoint on a
@@ -411,13 +547,13 @@ func (r *Rules) serviceContext() context.Context {
 }
 
 // RunGeoIPUpdater drives the scheduled managed updates until shutdown. With
-// both library files mounted locally or NEXUS_GEOIP_AUTO=false it makes no
+// every library file mounted locally or NEXUS_GEOIP_AUTO=false it makes no
 // outbound requests at all.
 func (r *Rules) RunGeoIPUpdater(ctx context.Context, db *pgxpool.Pool) {
 	r.mu.Lock()
 	r.serviceCtx = ctx
 	r.mu.Unlock()
-	if r.geo != "" && r.sites != "" || r.envDisabled || db == nil {
+	if r.geo != "" && r.sites != "" && r.region != "" || r.envDisabled || db == nil {
 		return
 	}
 	timer := time.NewTimer(5 * time.Second)
@@ -441,8 +577,8 @@ func (r *Rules) RunGeoIPUpdater(ctx context.Context, db *pgxpool.Pool) {
 func (r *Rules) geoIPCheck(ctx context.Context) time.Duration {
 	var auto bool
 	var hours int
-	var updated, siteUpdated, checked *time.Time
-	err := r.db.QueryRow(ctx, "SELECT auto_update,interval_hours,updated_at,geosite_updated_at,last_checked_at FROM control.geoip WHERE singleton").Scan(&auto, &hours, &updated, &siteUpdated, &checked)
+	var updated, siteUpdated, regionUpdated, checked *time.Time
+	err := r.db.QueryRow(ctx, "SELECT auto_update,interval_hours,updated_at,geosite_updated_at,region_updated_at,last_checked_at FROM control.geoip WHERE singleton").Scan(&auto, &hours, &updated, &siteUpdated, &regionUpdated, &checked)
 	if err != nil {
 		log.Print("geoip schedule check failed, will retry")
 		return 10 * time.Minute
@@ -450,7 +586,7 @@ func (r *Rules) geoIPCheck(ctx context.Context) time.Duration {
 	if !auto {
 		return time.Hour
 	}
-	firstFetch := r.geo == "" && updated == nil || r.sites == "" && siteUpdated == nil
+	firstFetch := r.geo == "" && updated == nil || r.sites == "" && siteUpdated == nil || r.region == "" && regionUpdated == nil
 	due := false
 	if firstFetch {
 		due = checked == nil || time.Since(*checked) >= 10*time.Minute
@@ -463,7 +599,7 @@ func (r *Rules) geoIPCheck(ctx context.Context) time.Duration {
 		}
 		return time.Hour
 	}
-	workCtx, cancel := context.WithTimeout(ctx, 3*time.Minute)
+	workCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
 	if _, err := r.UpdateGeoIP(workCtx); err != nil && !errors.Is(err, errGeoIPBusy) {
 		log.Print("geoip scheduled update failed, will retry")
@@ -475,7 +611,8 @@ func (r *Rules) geoIPCheck(ctx context.Context) time.Duration {
 }
 
 // GeoIPStatus is the /api/v1/geoip payload: what is serving now plus the
-// persisted schedule, one block for the GeoIP database and one for geosite.
+// persisted schedule, one block for the GeoIP database, one for geosite and
+// one for the ip2region region database.
 type GeoIPStatus struct {
 	Mode             string          `json:"mode"`
 	Loaded           bool            `json:"loaded"`
@@ -488,6 +625,12 @@ type GeoIPStatus struct {
 	GeositeSHA256    string          `json:"geosite_sha256"`
 	GeositeURL       string          `json:"geosite_url"`
 	GeositeUpdatedAt *time.Time      `json:"geosite_updated_at"`
+	RegionMode       string          `json:"region_mode"`
+	RegionLoaded     bool            `json:"region_loaded"`
+	RegionEntries    int             `json:"region_entries"`
+	RegionSHA256     string          `json:"region_sha256"`
+	RegionURL        string          `json:"region_url"`
+	RegionUpdatedAt  *time.Time      `json:"region_updated_at"`
 	AutoUpdate       bool            `json:"auto_update"`
 	IntervalHours    int             `json:"interval_hours"`
 	SourceURL        string          `json:"source_url"`
@@ -511,6 +654,9 @@ func (s *Server) geoipStatus(ctx context.Context) (GeoIPStatus, error) {
 		GeositeMode:    "managed",
 		GeositeLoaded:  cur.SiteCount() > 0,
 		GeositeEntries: cur.SiteCount(),
+		RegionMode:     "managed",
+		RegionLoaded:   cur.RegionCount() > 0,
+		RegionEntries:  cur.RegionCount(),
 		Updating:       s.rules.updating.Load(),
 		EnvDisabled:    s.rules.envDisabled,
 	}
@@ -520,16 +666,20 @@ func (s *Server) geoipStatus(ctx context.Context) (GeoIPStatus, error) {
 	if s.rules.sites != "" {
 		st.GeositeMode = "local"
 	}
+	if s.rules.region != "" {
+		st.RegionMode = "local"
+	}
 	s.rules.mu.Lock()
 	st.SHA256 = s.rules.geoSHA
 	st.GeositeSHA256 = s.rules.sitesSHA
+	st.RegionSHA256 = s.rules.regionSHA
 	st.Backfilling = s.rules.backfilling.Load()
 	if s.rules.lastBackfill != nil {
 		last := *s.rules.lastBackfill
 		st.LastBackfill = &last
 	}
 	s.rules.mu.Unlock()
-	err := s.db.QueryRow(ctx, "SELECT auto_update,interval_hours,source_url,updated_at,last_checked_at,last_error,geosite_url,geosite_updated_at FROM control.geoip WHERE singleton").Scan(&st.AutoUpdate, &st.IntervalHours, &st.SourceURL, &st.UpdatedAt, &st.LastCheckedAt, &st.LastError, &st.GeositeURL, &st.GeositeUpdatedAt)
+	err := s.db.QueryRow(ctx, "SELECT auto_update,interval_hours,source_url,updated_at,last_checked_at,last_error,geosite_url,geosite_updated_at,region_url,region_updated_at FROM control.geoip WHERE singleton").Scan(&st.AutoUpdate, &st.IntervalHours, &st.SourceURL, &st.UpdatedAt, &st.LastCheckedAt, &st.LastError, &st.GeositeURL, &st.GeositeUpdatedAt, &st.RegionURL, &st.RegionUpdatedAt)
 	return st, err
 }
 
@@ -549,6 +699,7 @@ func (s *Server) geoip(w http.ResponseWriter, r *http.Request) {
 		IntervalHours int     `json:"interval_hours"`
 		SourceURL     string  `json:"source_url"`
 		GeositeURL    *string `json:"geosite_url"`
+		RegionURL     *string `json:"region_url"`
 		Confirm       bool    `json:"confirm"`
 	}
 	if !decodeLimit(w, r, &input, 64<<10) {
@@ -556,7 +707,7 @@ func (s *Server) geoip(w http.ResponseWriter, r *http.Request) {
 	}
 	switch input.Action {
 	case "save":
-		if s.rules.geo != "" && s.rules.sites != "" {
+		if s.rules.geo != "" && s.rules.sites != "" && s.rules.region != "" {
 			fail(w, 400, "已挂载本地规则库，不支持托管更新")
 			return
 		}
@@ -585,12 +736,26 @@ func (s *Server) geoip(w http.ResponseWriter, r *http.Request) {
 				siteURL = trimmed
 			}
 		}
-		if _, err := s.db.Exec(r.Context(), "UPDATE control.geoip SET auto_update=coalesce($1,auto_update),interval_hours=$2,source_url=$3,geosite_url=coalesce($4,geosite_url) WHERE singleton", input.AutoUpdate, input.IntervalHours, sourceURL, siteURL); err != nil {
+		// Same contract for the ip2region source: omitted keeps the persisted
+		// one; an empty string resets it to the built-in default.
+		var regionURL any
+		if input.RegionURL != nil {
+			trimmed := strings.TrimSpace(*input.RegionURL)
+			if trimmed == "" {
+				regionURL = DefaultRegionURL
+			} else if _, err := validateRegionURL(trimmed, false); err != nil {
+				fail(w, 400, "更新源必须是 HTTPS 的 .xdb 直链")
+				return
+			} else {
+				regionURL = trimmed
+			}
+		}
+		if _, err := s.db.Exec(r.Context(), "UPDATE control.geoip SET auto_update=coalesce($1,auto_update),interval_hours=$2,source_url=$3,geosite_url=coalesce($4,geosite_url),region_url=coalesce($5,region_url) WHERE singleton", input.AutoUpdate, input.IntervalHours, sourceURL, siteURL, regionURL); err != nil {
 			fail(w, 503, "GeoIP 设置保存失败")
 			return
 		}
 	case "update":
-		if s.rules.geo != "" && s.rules.sites != "" {
+		if s.rules.geo != "" && s.rules.sites != "" && s.rules.region != "" {
 			fail(w, 400, "已挂载本地规则库，不支持托管更新")
 			return
 		}
@@ -598,7 +763,7 @@ func (s *Server) geoip(w http.ResponseWriter, r *http.Request) {
 		// spawn an update; the download runs on the long-lived service context
 		// with its own deadline, outside this request's 10-second budget.
 		if s.rules.updating.CompareAndSwap(false, true) {
-			ctx, cancel := context.WithTimeout(s.rules.serviceContext(), 3*time.Minute)
+			ctx, cancel := context.WithTimeout(s.rules.serviceContext(), 5*time.Minute)
 			go func() {
 				defer cancel()
 				defer s.rules.updating.Store(false)

@@ -157,6 +157,131 @@ func TestValidateGeoIPURL(t *testing.T) {
 	}
 }
 
+func TestValidateRegionURL(t *testing.T) {
+	for _, raw := range []string{DefaultRegionURL, "https://mirror.example.com/files/ip2region_v4.xdb"} {
+		got, err := validateRegionURL(raw, false)
+		if err != nil || got != raw {
+			t.Errorf("validateRegionURL(%q) = %q, %v; want accepted unchanged", raw, got, err)
+		}
+	}
+	for _, raw := range []string{
+		"",
+		"http://example.com/ip2region_v4.xdb",
+		"https://user:pass@example.com/ip2region_v4.xdb",
+		"https://user@example.com/ip2region_v4.xdb",
+		"https://example.com/ip2region_v4.xdb?x=1",
+		"https://example.com/ip2region_v4.xdb#frag",
+		"https://example.com/ip2region_v4.dat",
+		"https://example.com/ip2region_v4.xdb.gz",
+		"https://example.com/",
+		"https:///ip2region_v4.xdb",
+		"https://" + strings.Repeat("host", 130) + "/ip2region_v4.xdb",
+		"https://10.0.0.5/ip2region_v4.xdb",
+		"https://172.16.0.9/ip2region_v4.xdb",
+		"https://192.168.1.2/ip2region_v4.xdb",
+		"https://100.100.1.5/ip2region_v4.xdb",
+		"https://169.254.3.4/ip2region_v4.xdb",
+		"https://0.0.0.0/ip2region_v4.xdb",
+		"https://224.0.0.1/ip2region_v4.xdb",
+		"https://[fe80::1]/ip2region_v4.xdb",
+		"https://[fd00::1]/ip2region_v4.xdb",
+		"https://[::ffff:10.0.0.5]/ip2region_v4.xdb",
+	} {
+		if _, err := validateRegionURL(raw, false); err == nil {
+			t.Errorf("validateRegionURL(%q) accepted", raw)
+		}
+	}
+	if _, err := validateRegionURL("https://127.0.0.1/ip2region_v4.xdb", false); err == nil {
+		t.Error("loopback accepted without the test flag")
+	}
+	if _, err := validateRegionURL("https://127.0.0.1:8443/ip2region_v4.xdb", true); err != nil {
+		t.Errorf("loopback rejected with the test flag: %v", err)
+	}
+	if _, err := validateRegionURL("https://[::ffff:10.0.0.5]/ip2region_v4.xdb", true); err == nil {
+		t.Error("IPv4-mapped private address accepted with the test flag")
+	}
+}
+
+// TestFetchVerifiedXDB exercises the ip2region fetch pipeline over a local
+// TLS server that publishes an ETag and honors If-None-Match: the first
+// fetch downloads the payload, a matching ETag turns the next one into a
+// 304 answer with no body read at all, a matching checksum with no stored
+// ETag still skips republishing the same bytes, and an HTTP-downgrading
+// redirect is refused by the redirect policy before any request is made.
+func TestFetchVerifiedXDB(t *testing.T) {
+	xdb := []byte("synthetic ip2region v4 database payload — fetch never parses it")
+	sum := sha256.Sum256(xdb)
+	want := hex.EncodeToString(sum[:])
+	var downloads atomic.Int32
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /ip2region_v4.xdb", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("If-None-Match") == `"v4-1"` {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		downloads.Add(1)
+		w.Header().Set("ETag", `"v4-1"`)
+		_, _ = w.Write(xdb)
+	})
+	mux.HandleFunc("GET /downgrade.xdb", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "http://127.0.0.1:9/ip2region_v4.xdb", http.StatusFound)
+	})
+	server := httptest.NewTLSServer(mux)
+	t.Cleanup(server.Close)
+	tr, ok := server.Client().Transport.(*http.Transport)
+	if !ok {
+		t.Fatal("unexpected test transport")
+	}
+	tr = tr.Clone()
+	tr.DialContext = geoIPDialContext(true)
+	if tr.TLSClientConfig == nil {
+		tr.TLSClientConfig = &tls.Config{}
+	}
+	tr.TLSClientConfig.MinVersion = tls.VersionTLS12
+	client := &http.Client{Transport: tr, Timeout: 30 * time.Second, CheckRedirect: geoIPCheckRedirect}
+	source := server.URL + "/ip2region_v4.xdb"
+
+	data, sha, etag, unchanged, err := fetchVerifiedXDB(context.Background(), client, source, "", "", false, true)
+	if err != nil || unchanged {
+		t.Fatalf("first fetch: unchanged=%v err=%v", unchanged, err)
+	}
+	if !bytes.Equal(data, xdb) || sha != want || etag != `"v4-1"` {
+		t.Fatalf("first fetch returned sha=%q etag=%q len=%d", sha, etag, len(data))
+	}
+	if downloads.Load() != 1 {
+		t.Fatalf("database downloaded %d times, want 1", downloads.Load())
+	}
+
+	// A matching stored ETag sends If-None-Match and the 304 answer skips
+	// the body entirely — zero extra downloads.
+	data, sha, etag, unchanged, err = fetchVerifiedXDB(context.Background(), client, source, want, `"v4-1"`, true, true)
+	if err != nil || !unchanged || data != nil || sha != want || etag != `"v4-1"` {
+		t.Fatalf("etag fetch: unchanged=%v sha=%q etag=%q err=%v", unchanged, sha, etag, err)
+	}
+	if downloads.Load() != 1 {
+		t.Fatalf("etag fetch re-downloaded the database (%d times)", downloads.Load())
+	}
+
+	// Without a stored ETag the payload itself decides: a matching SHA-256
+	// counts as unchanged even after a full download.
+	data, sha, etag, unchanged, err = fetchVerifiedXDB(context.Background(), client, source, want, "", true, true)
+	if err != nil || !unchanged || data != nil || sha != want || etag != `"v4-1"` {
+		t.Fatalf("same-sha fetch: unchanged=%v sha=%q etag=%q err=%v", unchanged, sha, etag, err)
+	}
+	if downloads.Load() != 2 {
+		t.Fatalf("same-sha fallback downloaded %d times, want 2", downloads.Load())
+	}
+
+	// A redirect that downgrades to plain HTTP is refused by the redirect
+	// policy before any request is made.
+	if _, _, _, _, err = fetchVerifiedXDB(context.Background(), client, server.URL+"/downgrade.xdb", "", "", false, true); err == nil {
+		t.Fatal("downgrading redirect accepted")
+	}
+	if downloads.Load() != 2 {
+		t.Fatalf("downgrade path downloaded %d times, want 2", downloads.Load())
+	}
+}
+
 func TestParseSHA256Sum(t *testing.T) {
 	sum := strings.Repeat("ab", 32)
 	for _, tc := range []struct {
@@ -403,9 +528,14 @@ func TestEnrichAnalysisGeo(t *testing.T) {
 		t.Errorf("empty index annotated: %+v", none.Geo)
 	}
 
-	// Redacted exports must not leak the raw-IP location map either.
+	// Redacted exports must not leak the raw-IP location map or the
+	// administrator notes, which name raw IPs, either.
+	result.IPNotes = map[string]string{"8.8.8.8": "dns", "1.0.1.55": "gateway"}
 	maskAnalysis(&result)
 	if result.Geo != nil {
 		t.Errorf("maskAnalysis kept the geo map: %+v", result.Geo)
+	}
+	if result.IPNotes != nil {
+		t.Errorf("maskAnalysis kept the IP notes: %+v", result.IPNotes)
 	}
 }
