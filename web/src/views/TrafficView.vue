@@ -576,24 +576,22 @@ const geoManagedAny = computed(() => {
   return g.mode === 'managed' || g.geosite_mode === 'managed' || g.region_mode === 'managed'
 })
 
-const geoBadge = computed(() => {
+const geoBadges = computed<{ text: string; cls: string }[]>(() => {
   const g = geoip.value
-  if (!g) return ''
-  if (g.updating) return '更新中…'
-  if (!g.loaded && !g.geosite_loaded && !g.region_loaded) return '未加载'
-  const parts = [
-    g.loaded ? `GeoIP ${g.entries.toLocaleString()} 条` : 'GeoIP 未加载',
-    g.region_loaded ? `ip2region ${(g.region_entries || 0).toLocaleString()} 段` : 'ip2region 未加载',
-    g.geosite_loaded ? `GeoSite ${(g.geosite_entries || 0).toLocaleString()} 条` : 'GeoSite 未加载',
+  if (!g) return []
+  if (g.updating) return [{ text: '更新中…', cls: 'accent' }]
+  if (!g.loaded && !g.geosite_loaded && !g.region_loaded) return [{ text: '未加载', cls: '' }]
+  return [
+    { text: g.loaded ? `GeoIP ${g.entries.toLocaleString()} 条` : 'GeoIP 未加载', cls: g.loaded ? 'ok' : '' },
+    {
+      text: g.region_loaded ? `ip2region ${(g.region_entries || 0).toLocaleString()} 段` : 'ip2region 未加载',
+      cls: g.region_loaded ? 'ok' : '',
+    },
+    {
+      text: g.geosite_loaded ? `GeoSite ${(g.geosite_entries || 0).toLocaleString()} 条` : 'GeoSite 未加载',
+      cls: g.geosite_loaded ? 'ok' : '',
+    },
   ]
-  return parts.join(' · ')
-})
-
-const geoBadgeClass = computed(() => {
-  const g = geoip.value
-  if (!g) return ''
-  if (g.updating) return 'accent'
-  return g.loaded || g.geosite_loaded || g.region_loaded ? 'ok' : ''
 })
 
 function applyGeoStatus(geo: GeoIPStatus, resetForm = false) {
@@ -1224,7 +1222,7 @@ onBeforeUnmount(() => {
         <div class="geo-head">
           <h2 class="card-title geo-title">
             <Globe :size="16" />GeoIP / ip2region / GeoSite 离线规则库
-            <span v-if="geoip" class="tag" :class="geoBadgeClass">{{ geoBadge }}</span>
+            <span v-for="b in geoBadges" :key="b.text" class="tag" :class="b.cls">{{ b.text }}</span>
           </h2>
           <p class="card-sub">
             默认来源 Loyalsoldier/geoip、lionsoul2014/ip2region（国内省市运营商 + 海外城市）与 v2ray-rules-dat · 可点「补全历史」回填缺失项
@@ -1639,6 +1637,16 @@ onBeforeUnmount(() => {
   flex-wrap: wrap;
   min-width: 0;
   row-gap: 4px;
+}
+.geo-title .tag,
+.breakdown-row .tag,
+.flow-row .tag {
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.geo-head .card-sub {
+  overflow-wrap: anywhere;
 }
 .geo-break {
   word-break: break-word;
