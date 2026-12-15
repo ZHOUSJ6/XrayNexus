@@ -23,6 +23,7 @@ import (
 type Agent struct {
 	commands        atomic.Pointer[[]meter.Disconnect]
 	queue           *Queue
+	merger          *merger
 	client          *http.Client
 	endpoint, token string
 	wake            chan struct{}
@@ -40,8 +41,12 @@ func New(q *Queue, server, token string) (*Agent, error) {
 	if !strings.HasPrefix(token, "nx_") || len(token) != 46 || strings.ContainsAny(token, " \t\n\r") {
 		return nil, errors.New("invalid node token")
 	}
+	m, err := openMerger(q.dir)
+	if err != nil {
+		return nil, err
+	}
 	client := &http.Client{Timeout: 15 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	return &Agent{queue: q, client: client, endpoint: strings.TrimSuffix(server, "/") + "/api/v2/batches", token: token, wake: make(chan struct{}, 1)}, nil
+	return &Agent{queue: q, merger: m, client: client, endpoint: strings.TrimSuffix(server, "/") + "/api/v2/batches", token: token, wake: make(chan struct{}, 1)}, nil
 }
 
 func (a *Agent) accept(w http.ResponseWriter, r *http.Request) {
@@ -51,7 +56,12 @@ func (a *Agent) accept(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid batch", 400)
 		return
 	}
-	if err = a.queue.Push(data); err != nil {
+	err = a.merger.ingest(batch, a.queue.Push)
+	if errors.Is(err, errBadBatch) {
+		http.Error(w, "invalid batch", 400)
+		return
+	}
+	if err != nil {
 		log.Print("local storage unavailable or full, withholding acknowledgement")
 		http.Error(w, "queue unavailable", 503)
 		return
@@ -60,9 +70,11 @@ func (a *Agent) accept(w http.ResponseWriter, r *http.Request) {
 	case a.wake <- struct{}{}:
 	default:
 	}
-	if commands := a.commands.Load(); commands != nil {
-		if data, err := json.Marshal(*commands); err == nil && len(data) <= 4096 {
-			w.Header().Set("X-Nexus-Disconnect", string(data))
+	if commands := a.commands.Load(); commands != nil && len(*commands) > 0 {
+		if translated := a.merger.translateDisconnects(batch.Epoch, *commands); len(translated) > 0 {
+			if raw, err := json.Marshal(translated); err == nil && len(raw) <= 4096 {
+				w.Header().Set("X-Nexus-Disconnect", string(raw))
+			}
 		}
 	}
 	w.WriteHeader(204)

@@ -2,6 +2,12 @@
 
 package supervisor
 
-import "os/exec"
+import (
+	"os"
+	"os/exec"
+	"syscall"
+)
 
 func bindChild(c *exec.Cmd) {}
+
+func drainChild(p *os.Process) error { return p.Signal(syscall.SIGTERM) }

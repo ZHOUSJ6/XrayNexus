@@ -17,8 +17,21 @@ import (
 	"xraynexus/internal/xconfig"
 )
 
+const (
+	defaultDrainTimeout = 5 * time.Minute
+	maxDraining         = 4
+)
+
 type Settings struct {
 	Directory, MeterSocket, Core, Workdir string
+	DrainTimeout                          time.Duration
+}
+type drainingProc struct {
+	cmd      *exec.Cmd
+	done     chan struct{}
+	deadline time.Time
+	signaled bool
+	killAt   time.Time
 }
 type Manager struct {
 	settings Settings
@@ -30,6 +43,7 @@ type Manager struct {
 	retry    time.Time
 	failures int
 	version  string
+	draining []*drainingProc
 }
 
 func Open(settings Settings) (*Manager, error) {
@@ -69,7 +83,7 @@ func Open(settings Settings) (*Manager, error) {
 	return m, nil
 }
 
-func (m *Manager) Close() { m.stop(); m.db.dir.Close() }
+func (m *Manager) Close() { m.stop(); m.stopDraining(); m.db.dir.Close() }
 
 func (m *Manager) command(ctx context.Context, text string, test bool) *exec.Cmd {
 	args := []string{"run", "-format", "json", "-c", "stdin:"}
@@ -103,12 +117,10 @@ func (m *Manager) check(text string) bool {
 	return m.command(ctx, text, true).Run() == nil
 }
 
-// Only inspect sockets owned by the new process. A successful dial to an
-// unrelated process already on the same port would be a false positive.
-func listenerReady(pid int, text string) bool {
+func configuredPorts(text string) (map[int]bool, bool) {
 	doc, err := xconfig.Parse(text)
 	if err != nil {
-		return false
+		return nil, false
 	}
 	var config struct {
 		Inbounds []struct {
@@ -118,7 +130,7 @@ func listenerReady(pid int, text string) bool {
 		}
 	}
 	if json.Unmarshal(doc.JSON, &config) != nil {
-		return false
+		return nil, false
 	}
 	wanted := map[int]bool{}
 	for _, in := range config.Inbounds {
@@ -130,13 +142,14 @@ func listenerReady(pid int, text string) bool {
 			wanted[port] = true
 		}
 	}
-	if len(wanted) == 0 {
-		return true
-	}
+	return wanted, true
+}
+
+func listeningPorts(pid int) (map[int]bool, bool) {
 	root := fmt.Sprintf("/proc/%d", pid)
 	fds, err := os.ReadDir(root + "/fd")
 	if err != nil {
-		return false
+		return nil, false
 	}
 	sockets := map[string]bool{}
 	for _, fd := range fds {
@@ -145,6 +158,7 @@ func listenerReady(pid int, text string) bool {
 			sockets[link] = true
 		}
 	}
+	bound := map[int]bool{}
 	for _, name := range []string{"tcp", "tcp6", "udp", "udp6"} {
 		data, err := os.ReadFile(root + "/net/" + name)
 		if err != nil {
@@ -163,58 +177,253 @@ func listenerReady(pid int, text string) bool {
 			if found {
 				port, err := strconv.ParseInt(raw, 16, 32)
 				if err == nil {
-					delete(wanted, int(port))
+					bound[int(port)] = true
 				}
 			}
 		}
 	}
-	return len(wanted) == 0
+	return bound, true
+}
+
+// Only inspect sockets owned by the new process. A successful dial to an
+// unrelated process already on the same port would be a false positive.
+func listenerReady(pid int, text string) bool {
+	wanted, ok := configuredPorts(text)
+	if !ok {
+		return false
+	}
+	if len(wanted) == 0 {
+		return true
+	}
+	bound, ok := listeningPorts(pid)
+	if !ok {
+		return false
+	}
+	for port := range wanted {
+		if !bound[port] {
+			return false
+		}
+	}
+	return true
+}
+
+// waitListenersClosed briefly waits for a draining core to drop its listening
+// sockets after SIGUSR2 so immediate new connections never race onto the old
+// SO_REUSEPORT listener.
+func waitListenersClosed(pid int, done <-chan struct{}, text string, timeout time.Duration) {
+	wanted, ok := configuredPorts(text)
+	if !ok || len(wanted) == 0 {
+		return
+	}
+	deadline := time.Now().Add(timeout)
+	for {
+		select {
+		case <-done:
+			return
+		default:
+		}
+		bound, ok := listeningPorts(pid)
+		if !ok {
+			return
+		}
+		stillListening := false
+		for port := range wanted {
+			if bound[port] {
+				stillListening = true
+				break
+			}
+		}
+		if !stillListening || !time.Now().Before(deadline) {
+			return
+		}
+		select {
+		case <-done:
+			return
+		case <-time.After(15 * time.Millisecond):
+		}
+	}
+}
+
+// usesUnixSocket reports whether any inbound listens on a filesystem or
+// abstract socket. Such listeners cannot be shared by two live cores, so
+// switching them falls back to the classic stop-and-start handover.
+func usesUnixSocket(text string) bool {
+	if text == "" {
+		return false
+	}
+	doc, err := xconfig.Parse(text)
+	if err != nil {
+		return false
+	}
+	var config struct {
+		Inbounds []struct {
+			Listen string
+		}
+	}
+	if json.Unmarshal(doc.JSON, &config) != nil {
+		return false
+	}
+	for _, in := range config.Inbounds {
+		if strings.HasPrefix(in.Listen, "/") || strings.HasPrefix(in.Listen, "@") {
+			return true
+		}
+	}
+	return false
+}
+
+func stopProcess(cmd *exec.Cmd, done <-chan struct{}) {
+	_ = cmd.Process.Signal(syscall.SIGTERM)
+	select {
+	case <-done:
+	case <-time.After(4 * time.Second):
+		_ = cmd.Process.Kill()
+		<-done
+	}
+}
+
+func (m *Manager) startProcess(text string) (*exec.Cmd, chan struct{}, bool) {
+	cmd := m.command(context.Background(), text, false)
+	if cmd.Start() != nil {
+		return nil, nil, false
+	}
+	done := make(chan struct{})
+	go func() { _ = cmd.Wait(); close(done) }()
+	// Xray -test does not bind listeners. Verify both survival and ownership.
+	for i := 0; i < 20; i++ {
+		select {
+		case <-done:
+			return nil, nil, false
+		case <-time.After(150 * time.Millisecond):
+			if i >= 3 && listenerReady(cmd.Process.Pid, text) {
+				return cmd, done, true
+			}
+		}
+	}
+	stopProcess(cmd, done)
+	return nil, nil, false
 }
 
 func (m *Manager) launch(text string) bool {
 	if text == "" || m.cmd != nil {
 		return false
 	}
-	cmd := m.command(context.Background(), text, false)
-	if cmd.Start() != nil {
+	cmd, done, ok := m.startProcess(text)
+	if !ok {
 		return false
 	}
-	done := make(chan struct{})
-	go func() { _ = cmd.Wait(); close(done) }()
 	m.cmd = cmd
 	m.done = done
 	m.start = time.Now()
-	// Xray -test does not bind listeners. Verify both survival and ownership.
-	for i := 0; i < 20; i++ {
-		select {
-		case <-done:
-			m.cmd = nil
-			return false
-		case <-time.After(150 * time.Millisecond):
-			if i >= 3 && listenerReady(cmd.Process.Pid, text) {
-				return true
-			}
-		}
-	}
-	m.stop()
-	return false
+	return true
 }
 func (m *Manager) stop() {
 	if m.cmd == nil {
 		return
 	}
-	_ = m.cmd.Process.Signal(syscall.SIGTERM)
-	select {
-	case <-m.done:
-	case <-time.After(4 * time.Second):
-		m.cmd.Process.Kill()
-		<-m.done
-	}
+	stopProcess(m.cmd, m.done)
 	m.cmd = nil
+}
+
+func (m *Manager) drainTimeout() time.Duration {
+	if m.settings.DrainTimeout > 0 {
+		return m.settings.DrainTimeout
+	}
+	return defaultDrainTimeout
+}
+
+// drain signals a superseded core to finish its flows and exit on its own,
+// keeping it bounded alongside at most maxDraining predecessors.
+func (m *Manager) drain(cmd *exec.Cmd, done chan struct{}, text string) {
+	m.reapDraining()
+	select {
+	case <-done:
+		return
+	default:
+	}
+	if drainChild(cmd.Process) != nil {
+		stopProcess(cmd, done)
+		return
+	}
+	waitListenersClosed(cmd.Process.Pid, done, text, 500*time.Millisecond)
+	select {
+	case <-done:
+		return
+	default:
+	}
+	m.draining = append(m.draining, &drainingProc{cmd: cmd, done: done, deadline: time.Now().Add(m.drainTimeout())})
+	for len(m.draining) > maxDraining {
+		oldest := m.draining[0]
+		m.draining = m.draining[1:]
+		stopProcess(oldest.cmd, oldest.done)
+	}
+}
+
+// reapDraining drops finished procs and force-stops those past their deadline,
+// first with SIGTERM then, after four more seconds, with SIGKILL.
+func (m *Manager) reapDraining() {
+	now := time.Now()
+	kept := m.draining[:0]
+	for _, p := range m.draining {
+		select {
+		case <-p.done:
+			continue
+		default:
+		}
+		if now.After(p.deadline) {
+			if !p.signaled {
+				_ = p.cmd.Process.Signal(syscall.SIGTERM)
+				p.signaled = true
+				p.killAt = now.Add(4 * time.Second)
+			} else if now.After(p.killAt) {
+				_ = p.cmd.Process.Kill()
+				<-p.done
+				continue
+			}
+		}
+		kept = append(kept, p)
+	}
+	m.draining = kept
+}
+
+// stopDraining synchronously terminates every leftover draining core.
+func (m *Manager) stopDraining() {
+	if len(m.draining) == 0 {
+		return
+	}
+	for _, p := range m.draining {
+		select {
+		case <-p.done:
+		default:
+			_ = p.cmd.Process.Signal(syscall.SIGTERM)
+		}
+	}
+	deadline := time.Now().Add(4 * time.Second)
+	for _, p := range m.draining {
+		select {
+		case <-p.done:
+			continue
+		default:
+		}
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			_ = p.cmd.Process.Kill()
+			<-p.done
+			continue
+		}
+		select {
+		case <-p.done:
+		case <-time.After(rem):
+			_ = p.cmd.Process.Kill()
+			<-p.done
+		}
+	}
+	m.draining = nil
 }
 
 // Maintain and Execute are called serially by the supervision loop.
 func (m *Manager) Maintain() {
+	// Reap draining procs even while the active core is healthy.
+	m.reapDraining()
 	if m.cmd != nil {
 		select {
 		case <-m.done:
@@ -292,7 +501,53 @@ func (m *Manager) Execute(job Job) error {
 	if err := m.db.save(intent); err != nil {
 		return err
 	}
+	if m.cmd != nil {
+		select {
+		case <-m.done:
+			m.cmd = nil
+		default:
+		}
+	}
+	if m.cmd != nil && next.Enabled && !usesUnixSocket(old.Active.Text) && !usesUnixSocket(next.Active.Text) {
+		// Zero-drop handover: the new core shares the old core's ports via
+		// SO_REUSEPORT, so it accepts new flows before the old one exits.
+		newCmd, newDone, ok := m.startProcess(next.Active.Text)
+		if !ok {
+			next = old
+			next.Last = job.ID
+			select {
+			case <-m.done:
+				m.cmd = nil
+			default:
+			}
+			if m.cmd != nil {
+				return commit("rolled_back")
+			}
+			if old.Enabled {
+				if !m.launch(old.Active.Text) {
+					return commit("rollback_failed")
+				}
+				return commit("rolled_back")
+			}
+			return commit("start_failed")
+		}
+		if err := commit("confirmed"); err != nil {
+			stopProcess(newCmd, newDone)
+			return err
+		}
+		oldCmd, oldDone := m.cmd, m.done
+		m.cmd = newCmd
+		m.done = newDone
+		m.start = time.Now()
+		m.retry = time.Time{}
+		m.failures = 0
+		m.drain(oldCmd, oldDone, old.Active.Text)
+		return nil
+	}
 	m.stop()
+	if !next.Enabled {
+		m.stopDraining()
+	}
 	if next.Enabled && !m.launch(next.Active.Text) {
 		next = old
 		next.Last = job.ID

@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"xraynexus/internal/agent"
 	"xraynexus/internal/supervisor"
@@ -39,7 +40,15 @@ func run() error {
 		if !filepath.IsAbs(work) {
 			return errors.New("use an absolute NEXUS_WORKDIR")
 		}
-		m, err := supervisor.Open(supervisor.Settings{Core: core, Directory: dir, Workdir: work, MeterSocket: filepath.Join(state, "meter.sock")})
+		var drainTimeout time.Duration
+		if value := os.Getenv("NEXUS_DRAIN_TIMEOUT"); value != "" {
+			d, err := time.ParseDuration(value)
+			if err != nil || d < 5*time.Second || d > 30*time.Minute {
+				return errors.New("NEXUS_DRAIN_TIMEOUT must be 5s to 30m")
+			}
+			drainTimeout = d
+		}
+		m, err := supervisor.Open(supervisor.Settings{Core: core, Directory: dir, Workdir: work, MeterSocket: filepath.Join(state, "meter.sock"), DrainTimeout: drainTimeout})
 		if err != nil {
 			return err
 		}

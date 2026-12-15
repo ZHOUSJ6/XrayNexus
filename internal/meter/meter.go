@@ -148,6 +148,13 @@ func (r *Registry) Start(l Labels) *Flow {
 	return f
 }
 
+// ActiveCount reports flows still open or awaiting final batch acknowledgement.
+func (r *Registry) ActiveCount() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.active)
+}
+
 func (r *Registry) capture() Batch {
 	r.mu.Lock()
 	flows := make([]*Flow, 0, len(r.active))

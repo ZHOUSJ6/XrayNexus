@@ -904,6 +904,140 @@ def managed_node(stack):
     )
 
 
+def verify_graceful_switch(stack):
+    n = node("零中断热切换")
+    path = "/api/v1/nodes/" + n["id"]
+    uri = path + "/manager"
+    access = request(uri, {"action": "control_key", "confirm": True})["token"]
+    state = pathlib.Path(stack.enter_context(tempfile.TemporaryDirectory()))
+    (state / "control.token").write_text(access)
+    (state / "reporter.token").write_text(n["token"])
+    env = {
+        "NEXUS_STATE": str(state),
+        "NEXUS_CONTROL_TOKEN_FILE": str(state / "control.token"),
+        "NEXUS_XRAY": "/lab/xray",
+        "NEXUS_CENTRAL": "http://127.0.0.1:8080",
+        "NEXUS_DRAIN_TIMEOUT": "20s",
+    }
+    reporter = process(
+        stack,
+        "agent",
+        {
+            **env,
+            "NEXUS_NODE_TOKEN_FILE": str(state / "reporter.token"),
+            "NEXUS_INTERFACE": "lo",
+        },
+    )
+    proc = subprocess.Popen(["/bin/nx/agent", "supervise"], env=env)
+    stack.callback(stop, proc)
+    wait(lambda: request(uri)["state"] == "stopped")
+
+    def command(action, outcome, revision=None):
+        body = {"action": action, "confirm": True, "revision": revision}
+        request(uri, body, status=202)
+        wait(lambda: request(uri)["applied"] == revision and request(uri)["result"] == outcome, 20)
+        return request(uri)
+
+    with core["listener"]("127.0.0.1") as tmp:
+        port = tmp.getsockname()[1]
+
+    def save_cfg(tag, users, old):
+        cfg = {
+            "log": {"loglevel": "none"},
+            "inbounds": [
+                {
+                    "tag": tag,
+                    "listen": "127.0.0.1",
+                    "port": port,
+                    "protocol": "socks",
+                    "settings": {
+                        "auth": "password",
+                        "accounts": [{"user": u, "pass": core["PASS"]} for u in users],
+                    },
+                }
+            ],
+            "outbounds": [{"protocol": "freedom"}],
+        }
+        return request(
+            path + "/configs",
+            {"text": json.dumps(cfg), "save": True},
+            status=201,
+            version=old,
+        )["revision"]
+
+    v1 = save_cfg("in-v1", [core["USER"]], 0)
+    assert command("apply", "confirmed", v1)["state"] == "running"
+
+    t1 = stack.enter_context(core["listener"]("127.0.0.6"))
+    t2 = stack.enter_context(core["listener"]("127.0.0.7"))
+    c1, p1 = core["connect"](stack, port, "127.0.0.2", core["USER"], t1)
+    core["transfer"](c1, p1, 333)
+    core["transfer"](p1, c1, 1111)
+    wait(
+        lambda: (
+            overview(n)["active_connections"] == 1
+            and overview(n)["downlink_bytes"] == 1111
+        )
+    )
+
+    # Apply v2 on the EXACT same port with a new inbound tag and second account.
+    v2 = save_cfg("in-v2", [core["SECOND"]], v1)
+    assert command("apply", "confirmed", v2)["state"] == "running"
+
+    # Existing connection c1 on the draining v1 core must continue without drop.
+    core["transfer"](c1, p1, 444)
+    core["transfer"](p1, c1, 2222)
+
+    # New connection c2 on the same port must immediately route to the new v2 core.
+    c2, p2 = core["connect"](stack, port, "127.0.0.3", core["SECOND"], t2)
+    core["transfer"](c2, p2, 555)
+    core["transfer"](p2, c2, 3333)
+    wait(
+        lambda: (
+            overview(n)["active_connections"] == 2
+            and overview(n)["downlink_bytes"] == 6666
+        )
+    )
+
+    live = request("/api/v1/live?node=" + n["id"])["nodes"][0]
+    by_ip = {f["source_ip"]: f for f in live["flows"]}
+    assert by_ip["127.0.0.2"]["inbound"] == "in-v1", by_ip
+    assert by_ip["127.0.0.3"]["inbound"] == "in-v2", by_ip
+    assert by_ip["127.0.0.2"]["can_disconnect"] and by_ip["127.0.0.3"]["can_disconnect"]
+
+    # Disconnect must reach the draining v1 flow specifically while v2 flow survives.
+    request(
+        path + "/disconnect",
+        {"epoch": live["epoch"], "id": by_ip["127.0.0.2"]["id"]},
+        status=202,
+    )
+    c1.settimeout(7)
+    assert c1.recv(16) == b"", "draining v1 flow was not disconnected"
+    core["transfer"](c2, p2, 111)
+    core["transfer"](p2, c2, 222)
+    wait(lambda: overview(n)["active_connections"] == 1)
+    c2.close()
+    p2.close()
+    c1.close()
+    p1.close()
+    wait(
+        lambda: (
+            overview(n)["active_connections"] == 0
+            and overview(n)["downlink_bytes"] == 6888
+        )
+    )
+    assert overview(n)["uplink_bytes"] == 1443
+    analysis = request("/api/v1/analysis?group=inbound&f.node=" + n["id"])
+    rows = {r["keys"][0]: (r["uplink_bytes"], r["downlink_bytes"]) for r in analysis["rows"]}
+    assert rows == {"in-v1": (777, 3333), "in-v2": (666, 3555)}, rows
+    assert analysis["gaps"] == 0, analysis
+    stop(proc)
+    stop(reporter)
+    print(
+        "PASS zero-drop graceful switch: active flow survived, new flow hit v2, draining disconnect & exact bytes (1443 up / 6888 down, 0 gaps)"
+    )
+
+
 def verify_auth():
     global cookie
     uri = "/api/v1/security"
@@ -1146,6 +1280,7 @@ def test():
         check_offline_closed()
         cfg_url, original = configs()
         managed_node(stack)
+        verify_graceful_switch(stack)
         n = node("真实采集")
         state = pathlib.Path(stack.enter_context(tempfile.TemporaryDirectory()))
         (state / "token").write_text(n["token"])

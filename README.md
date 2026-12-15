@@ -1,6 +1,6 @@
 # Xray Nexus
 
-> **版本说明 · 2026-12-15**　旧版 `v0.2.0-preview.1` 节点包已停用（新安装脚本会在注册前自动拒绝其摘要），请使用 **`0.2.0-preview.6`**（或 `:latest`）中央端镜像与 **`v0.2.0-preview.3`** 节点包：中央端内置 [Loyalsoldier/geoip](https://github.com/Loyalsoldier/geoip)、[lionsoul2014/ip2region](https://github.com/lionsoul2014/ip2region)（`ip2region_v4.xdb`）与 [Loyalsoldier/v2ray-rules-dat](https://github.com/Loyalsoldier/v2ray-rules-dat)（`geosite.dat`）三库离线解析、PostgreSQL 持久化与安全自动更新——中国大陆 IP 细化至省市与运营商（如 `上海 · 电信`、`江苏 南京 · 电信`、`北京 · 移动`），海外 IP 融合城市与组织标签（如 `美国 · Los Angeles`、`荷兰 · Amsterdam · TELEGRAM`、`澳大利亚 · Brisbane · CLOUDFLARE`）；概览与多维分析新增纯 SVG 业务占比环形图、细分服务排行与可原地展开的来源 IP 流量排行卡片，并支持管理员一键「补全历史」回填省市/运营商与缺失分类；节点包内嵌 `Xray-core v26.6.27`（兼容 mihomo 等第三方 REALITY 客户端），双端均基于 Go 1.27.5 且 `govulncheck` 零漏洞。详见[安全复核报告](docs/security-review.md)。
+> **版本说明 · 2026-12-15**　旧版 `v0.2.0-preview.1` 节点包已停用（新安装脚本会在注册前自动拒绝其摘要），请使用 **`0.2.0-preview.6`**（或 `:latest`）中央端镜像与 **`v0.2.0-preview.4`** 节点包：节点端新增**配置应用/重启零中断优雅热切换**（`SO_REUSEPORT` 先启新核心、等待旧监听释放再对旧核心发送 `SIGUSR2` 优雅排空，默认排空上限 5 分钟可经 `NEXUS_DRAIN_TIMEOUT` 配置；Agent 内置多 Epoch 统一流合并与状态持久化，不改动中央端协议即可精准守恒新旧核心流量并支持断开排空中的存量连接）；中央端内置 [Loyalsoldier/geoip](https://github.com/Loyalsoldier/geoip)、[lionsoul2014/ip2region](https://github.com/lionsoul2014/ip2region)（`ip2region_v4.xdb`）与 [Loyalsoldier/v2ray-rules-dat](https://github.com/Loyalsoldier/v2ray-rules-dat)（`geosite.dat`）三库离线解析、PostgreSQL 持久化与安全自动更新——中国大陆 IP 细化至省市与运营商（如 `上海 · 电信`、`江苏 南京 · 电信`、`北京 · 移动`），海外 IP 融合城市与组织标签；概览与多维分析新增纯 SVG 业务占比环形图、细分服务排行与可原地展开的来源 IP 流量排行卡片，支持管理员一键「补全历史」回填省市/运营商与缺失分类；节点包内嵌 `Xray-core v26.6.27`（兼容 mihomo 等第三方 REALITY 客户端），双端均基于 Go 1.27.5 且 `govulncheck` 零漏洞。详见[安全复核报告](docs/security-review.md)。
 
 面向自托管 Linux VPS 的 **Xray-core 节点管理、可视化配置与连接级流量分析平台**。
 
@@ -26,7 +26,7 @@
   - **快捷向导**：表单化快速新增入站（`VLESS` / `Trojan` / `Shadowsocks` / `SOCKS` / `HTTP`）、客户端凭据、出站、路由规则与 DNS。
   - **结构编辑**：树形逐字段修改，自动对私钥/密码等敏感字段打码脱敏，大整数防精度丢失。
   - **JSON 原文与导入**：支持 JSONC 注释导入，局部改写时原样保留原文件注释、大整数和高级传输参数。
-- **加密版本与失败自动回滚**：配置使用 `NEXUS_CONFIG_KEY`（AES-GCM，绑定节点与版本号）加密落库；应用前先由节点侧托管进程执行同版核心 `run -test` 校验并以标准输入启动、核对端口归属，任何失败自动恢复上一份已确认版本。
+- **加密版本、零中断热切换与失败自动回滚**：配置使用 `NEXUS_CONFIG_KEY`（AES-GCM，绑定节点与版本号）加密落库；应用前先由节点侧托管进程执行同版核心 `run -test` 校验并以标准输入启动新核心（通过 Linux `SO_REUSEPORT` 共享端口并核对新进程端口归属），确认就绪后向旧核心发送 `SIGUSR2` 仅关闭监听套接字并等待存量连接自然排空退出（默认上限 5 分钟，可通过 `NEXUS_DRAIN_TIMEOUT` 在 `5s`–`30m` 内调整；Unix 域套接字监听配置自动回退受控重启），新核心绑定失败时旧核心保持运行零中断自动回滚。
 - **离线迁移预检**：内置 [cmd/migrate](cmd/migrate/main.go) 工具，支持对既有 Xray 服务做只读配置/证书/地理库检查，并生成带恢复指引的切换现场。
 
 ### 一键脚本接入与自动发现
