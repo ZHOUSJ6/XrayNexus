@@ -32,6 +32,8 @@ import {
   dateTime,
   geoBadgeText,
   outcomeLabel,
+  parseLocalDateEndUnix,
+  toLocalDateInput,
   type ConfigDoc,
   type Edit,
   type GeoInfo,
@@ -440,7 +442,7 @@ function openPolicyEditor(item: AccessItem, isNew = false) {
   editQuotaGB.value = item.quota ? Math.round((item.quota / 1e9) * 100) / 100 : 0
   editMaxIPs.value = item.max_ips || 0
   editMaxConns.value = item.max_connections || 0
-  editExpiryDate.value = item.expiry ? new Date(item.expiry * 1000).toISOString().slice(0, 10) : ''
+  editExpiryDate.value = item.expiry ? toLocalDateInput(item.expiry * 1000) : ''
   editResetUsage.value = false
   editConfirmAllow.value = item.mode === 'allow'
   policyErr.value = ''
@@ -483,7 +485,7 @@ async function savePolicy() {
     const aliasChanged = item.kind === 'user' && editAlias.value.trim() !== editOriginAlias.value.trim()
     const nextQuota = item.kind === 'user' ? Math.max(0, Math.round(editQuotaGB.value * 1e9)) : 0
     const nextExpiry =
-      item.kind === 'user' && editExpiryDate.value ? Math.floor(Date.parse(editExpiryDate.value + 'T23:59:59Z') / 1000) : 0
+      item.kind === 'user' && editExpiryDate.value ? parseLocalDateEndUnix(editExpiryDate.value) : 0
     const nextMaxIPs = item.kind === 'user' ? Math.max(0, Math.floor(editMaxIPs.value)) : 0
     const nextMaxConns = item.kind === 'user' ? Math.max(0, Math.floor(editMaxConns.value)) : 0
 
@@ -1145,7 +1147,7 @@ onBeforeUnmount(() => clearInterval(mgrPoll))
             <input v-model.number="editQuotaGB" type="number" min="0" step="1" class="input num" />
           </div>
           <div class="field">
-            <label class="field-label">到期日（UTC，留空不限）</label>
+            <label class="field-label">到期日（本地时间，留空不限）</label>
             <input v-model="editExpiryDate" type="date" class="input" />
           </div>
           <div class="field">

@@ -13,6 +13,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -39,7 +40,12 @@ func (s *localServer) localOverview(w http.ResponseWriter, r *http.Request) {
 		}
 		filter = &id
 	}
-	snapshot, err := s.localSnapshot(r.Context(), period, filter)
+	loc, _, err := parseTimezone(r.URL.Query().Get("tz"))
+	if err != nil {
+		fail(w, 400, "时区无效")
+		return
+	}
+	snapshot, err := s.localSnapshot(r.Context(), period, filter, loc)
 	if err != nil {
 		fail(w, 503, "暂时无法读取数据，请稍后重试")
 		return
@@ -52,8 +58,13 @@ func (s *localServer) localOverview(w http.ResponseWriter, r *http.Request) {
 }
 
 // One known entry node, hour series for 24h and day series for 7d/30d —
-// the same window and bucket rules as the central snapshot.
-func (s *localServer) localSnapshot(ctx context.Context, period string, filter *uuid.UUID) (Snapshot, error) {
+// the same window and bucket rules as the central snapshot. Day buckets
+// follow the requester's IANA calendar (parseTimezone output); hourly
+// buckets stay on the fixed UTC grid.
+func (s *localServer) localSnapshot(ctx context.Context, period string, filter *uuid.UUID, loc *time.Location) (Snapshot, error) {
+	if loc == nil {
+		loc = time.UTC
+	}
 	var result Snapshot
 	result.Nodes = []Node{}
 	result.Operations = []Operation{}
@@ -67,6 +78,11 @@ func (s *localServer) localSnapshot(ctx context.Context, period string, filter *
 		width, count = 24*time.Hour, 30
 	}
 	start := now.Truncate(width).Add(-time.Duration(count-1) * width)
+	var startLocal time.Time
+	if count != 24 {
+		startLocal = localDayStart(now, loc).AddDate(0, 0, -(count - 1))
+		start = startLocal.UTC()
+	}
 	startMs := start.UnixMilli()
 	node := s.node.String()
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -110,28 +126,54 @@ func (s *localServer) localSnapshot(ctx context.Context, period string, filter *
 	if filter != nil && *filter != s.node {
 		return result, nil
 	}
-	widthMs := width.Milliseconds()
-	rows, err := tx.QueryContext(ctx, `SELECT (bucket_ms/?)*? AS aligned,sum(uplink),sum(downlink) FROM traffic_node_hour
-		WHERE bucket_ms>=? GROUP BY aligned ORDER BY aligned`, widthMs, widthMs, startMs)
+	result.Series = make([]Bucket, count)
+	// Day buckets follow the requester's calendar (DST included), so hourly
+	// rows fold into days by absolute midnight instants.
+	var indexByUnix map[int64]int
+	if count == 24 {
+		for i := range result.Series {
+			result.Series[i].At = start.Add(time.Duration(i) * width)
+		}
+	} else {
+		indexByUnix = make(map[int64]int, count)
+		for i := range result.Series {
+			at := startLocal.AddDate(0, 0, i).UTC()
+			result.Series[i].At = at
+			indexByUnix[at.Unix()] = i
+		}
+	}
+	var rows *sql.Rows
+	if indexByUnix == nil {
+		widthMs := width.Milliseconds()
+		rows, err = tx.QueryContext(ctx, `SELECT (bucket_ms/?)*? AS aligned,sum(uplink),sum(downlink) FROM traffic_node_hour
+			WHERE bucket_ms>=? GROUP BY aligned ORDER BY aligned`, widthMs, widthMs, startMs)
+	} else {
+		rows, err = tx.QueryContext(ctx, `SELECT bucket_ms,uplink,downlink FROM traffic_node_hour WHERE bucket_ms>=? ORDER BY bucket_ms`, startMs)
+	}
 	if err != nil {
 		return result, err
 	}
 	defer rows.Close()
-	result.Series = make([]Bucket, count)
-	for i := range result.Series {
-		result.Series[i].At = start.Add(time.Duration(i) * width)
-	}
 	for rows.Next() {
 		var atMs int64
 		var b Bucket
 		if err := rows.Scan(&atMs, &b.Up, &b.Down); err != nil {
 			return result, err
 		}
-		b.At = time.UnixMilli(atMs).UTC()
-		if i := int(b.At.Sub(start) / width); i >= 0 && i < count {
+		if indexByUnix == nil {
+			b.At = time.UnixMilli(atMs).UTC()
+			if i := int(b.At.Sub(start) / width); i >= 0 && i < count {
+				result.Series[i].Reported = true
+				result.Series[i].Up = b.Up
+				result.Series[i].Down = b.Down
+			}
+			continue
+		}
+		dayAt := localDayStart(time.UnixMilli(atMs), loc).UTC()
+		if i, ok := indexByUnix[dayAt.Unix()]; ok {
 			result.Series[i].Reported = true
-			result.Series[i].Up = b.Up
-			result.Series[i].Down = b.Down
+			result.Series[i].Up += b.Up
+			result.Series[i].Down += b.Down
 		}
 	}
 	return result, rows.Err()
@@ -250,10 +292,31 @@ func localPrecision(ctx context.Context, tx *sql.Tx, f filter) (string, error) {
 // TopN with unknown folding, translated from the central query to SQLite:
 // group keys travel as a JSON array, the fold placeholder is the empty
 // string, and kind keeps folded known rows apart from folded unknown rows.
+// A non-UTC timezone shifts time-key labels by the fixed offset at the
+// window end (a window crossing a DST switch folds to one offset); the
+// offset travels as a bound modifier argument in exact placeholder order —
+// SELECT group expressions first, then the WHERE range, each filtered value,
+// then search and the fold limits.
 func localAnalysisQuery(f filter) (string, []any) {
+	offset := 0
+	if f.loc != nil && f.loc != time.UTC {
+		_, offset = f.End.In(f.loc).Zone()
+	}
+	localExpr := func(key string, args *[]any) string {
+		if offset == 0 {
+			return localFields[key]
+		}
+		switch key {
+		case "minute", "hour", "day", "month":
+			*args = append(*args, fmt.Sprintf("%+d seconds", offset))
+			return strings.Replace(localFields[key], "'unixepoch'", "'unixepoch',?", 1)
+		}
+		return localFields[key]
+	}
 	var groupCols, foldCols, emptyTests, groupRefs, jsonKeys []string
+	var selectArgs []any
 	for i, key := range f.Group {
-		expr := localFields[key]
+		expr := localExpr(key, &selectArgs)
 		name := "g" + strconv.Itoa(i)
 		groupRefs = append(groupRefs, name)
 		groupCols = append(groupCols, expr+" "+name)
@@ -261,11 +324,11 @@ func localAnalysisQuery(f filter) (string, []any) {
 		foldCols = append(foldCols, "CASE WHEN rn<=? THEN "+name+" ELSE '' END f"+strconv.Itoa(i))
 		jsonKeys = append(jsonKeys, "f"+strconv.Itoa(i))
 	}
-	whereArgs := []any{f.Start.UnixMilli(), f.End.UnixMilli()}
+	whereArgs := append(selectArgs, f.Start.UnixMilli(), f.End.UnixMilli())
 	where := "bucket_ms>=? AND bucket_ms<?"
 	for k, v := range f.Values {
+		where += " AND " + localExpr(k, &whereArgs) + "=?"
 		whereArgs = append(whereArgs, v)
-		where += " AND " + localFields[k] + "=?"
 	}
 	if f.Search != "" {
 		whereArgs = append(whereArgs, f.Search)

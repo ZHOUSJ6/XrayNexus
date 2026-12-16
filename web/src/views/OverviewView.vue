@@ -19,9 +19,13 @@ import IpRankList from '../components/IpRankList.vue'
 import {
   api,
   ApiError,
+  browserTimeZone,
+  browserTimeZoneLabel,
   bytes,
+  nextLocalDayStart,
   roleLabel,
   speed,
+  toLocalInput,
   total,
   type AnalysisReport,
   type AnalysisRow,
@@ -53,10 +57,11 @@ const hosts = ref<HostResource[]>([])
 const catReport = ref<AnalysisReport>()
 const svcReport = ref<AnalysisReport>()
 const ipPeriod = ref<'today' | '24h' | '7d' | '30d' | 'month'>('today')
+const tzLabel = browserTimeZoneLabel()
 
 let loadSeq = 0
 function analysisPath(group: string, limit: number): string {
-  const q = new URLSearchParams({ group, period: props.period, limit: String(limit) })
+  const q = new URLSearchParams({ group, period: props.period, limit: String(limit), tz: browserTimeZone() })
   if (props.selectedNode) q.set('f.node', props.selectedNode)
   return 'analysis?' + q.toString()
 }
@@ -76,7 +81,7 @@ async function loadExtras() {
   try {
     const [live, sys] = await Promise.all([
       api<{ nodes: LiveNode[] }>('live' + q),
-      api<{ nodes: HostResource[] }>('systems'),
+      api<{ nodes: HostResource[] }>('systems?tz=' + encodeURIComponent(browserTimeZone())),
     ])
     if (id !== loadSeq) return
     liveNodes.value = live.nodes || []
@@ -144,12 +149,12 @@ const reportedBuckets = computed(() => props.data.series.filter((p) => p.reporte
 function onPickBucket(at: string) {
   const begin = Date.parse(at)
   if (!Number.isFinite(begin)) return
-  const width = props.period === '24h' ? 3600_000 : 86400_000
+  const endMs = props.period === '24h' ? begin + 3600_000 : nextLocalDayStart(begin)
   const bucket = props.data.series.find((p) => p.at === at)
   emit('openTraffic', {
     node: props.selectedNode || undefined,
-    start: at.slice(0, 16),
-    end: new Date(begin + width).toISOString().slice(0, 16),
+    start: toLocalInput(begin),
+    end: toLocalInput(endMs),
     note: bucket && !bucket.reported ? '所选时段无节点上报（缺失），空结果不代表流量为 0。' : undefined,
   })
 }
@@ -305,7 +310,7 @@ function onDrillIp(ip: string) {
       <div>
         <h2 class="card-title">流量趋势</h2>
         <p class="card-sub">
-          UTC {{ period === '24h' ? '按小时' : '按自然日' }} · 已上报 {{ reportedBuckets }}/{{ data.series.length }} 时段 · 点击任意时段下钻分析
+          本地时间 ({{ tzLabel }}) {{ period === '24h' ? '按小时' : '按自然日' }} · 已上报 {{ reportedBuckets }}/{{ data.series.length }} 时段 · 点击任意时段下钻分析
         </p>
       </div>
       <div class="toolbar">

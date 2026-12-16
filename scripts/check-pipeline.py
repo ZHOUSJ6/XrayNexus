@@ -434,7 +434,18 @@ def check_analysis(n):
     assert read(group="network", q="127.0.0.3")["starts"] == 1
     request("/api/v1/analysis?group=unknown", status=400)
     request("/api/v1/analysis?f.node=bad", status=400)
-    print("PASS 8 cross groups, specific IP totals, Top N, unknown, search and CSV")
+    request("/api/v1/analysis?tz=Local", status=400)
+    request("/api/v1/overview?period=7d&tz=Local", status=400)
+    request("/api/v1/systems?tz=Local", status=400)
+    tz_day = read(group="day", period="today", tz="Asia/Shanghai")
+    assert tz_day["timezone"] == "Asia/Shanghai" and tz_day["downlink_bytes"] == 1114293, tz_day
+    tz_hour = read(group="hour", period="today", tz="Asia/Shanghai")
+    assert tz_hour["downlink_bytes"] == 1114293 and len(tz_hour["rows"]) >= 1, tz_hour
+    tz_ov = request("/api/v1/overview?period=7d&tz=Asia/Shanghai&node=" + n["id"])
+    assert len(tz_ov["series"]) == 7 and tz_ov["series"][-1]["reported"] and tz_ov["series"][-1]["downlink_bytes"] == 1114293, tz_ov
+    tz_sys = next(row for row in request("/api/v1/systems?tz=Asia/Shanghai")["nodes"] if row["id"] == n["id"])
+    assert tz_sys["today"] == 9211 + 1114293 and tz_sys["month"] == 9211 + 1114293, tz_sys
+    print("PASS 8 cross groups, specific IP totals, Top N, unknown, search, CSV and IANA timezone queries")
 
 
 def system(n):

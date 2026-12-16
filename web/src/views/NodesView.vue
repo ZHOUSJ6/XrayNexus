@@ -22,10 +22,12 @@ import {
   ago,
   api,
   ApiError,
+  browserTimeZone,
   bytes,
   outcomeLabel,
   roleLabel,
   speed,
+  toLocalDateInput,
   total,
   type BillingPlan,
   type HostResource,
@@ -58,7 +60,7 @@ let hostSeq = 0
 async function loadHosts() {
   const id = ++hostSeq
   try {
-    const res = await api<{ nodes: HostResource[] }>('systems')
+    const res = await api<{ nodes: HostResource[] }>('systems?tz=' + encodeURIComponent(browserTimeZone()))
     if (id !== hostSeq) return
     hosts.value = res.nodes || []
     loadErr.value = ''
@@ -96,10 +98,22 @@ function barTone(pct: number | null): string {
   return ''
 }
 
-function fmtShortDate(iso: string): string {
+function fmtShortDate(iso: string, tz?: string): string {
   const d = new Date(iso)
   if (Number.isNaN(d.getTime())) return iso.slice(0, 10)
-  return `${d.getUTCMonth() + 1}/${d.getUTCDate()}`
+  try {
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone: tz || browserTimeZone(),
+      month: 'numeric',
+      day: 'numeric',
+    }).formatToParts(d)
+    const m = parts.find((p) => p.type === 'month')?.value
+    const day = parts.find((p) => p.type === 'day')?.value
+    if (m && day) return `${m}/${day}`
+  } catch {
+    /* fallback to local */
+  }
+  return `${d.getMonth() + 1}/${d.getDate()}`
 }
 
 function prevDeltaText(used: number, prevUsed: number): string {
@@ -150,10 +164,10 @@ const planQuotaGB = ref(1000)
 const planCost = ref(0)
 const planCurrency = ref('USD')
 const planDir = ref<'both' | 'tx' | 'rx'>('both')
-const planTz = ref('UTC')
+const planTz = ref(browserTimeZone())
 const planResetDay = ref(1)
 const planCycleDays = ref(30)
-const planAnchor = ref(new Date().toISOString().slice(0, 10))
+const planAnchor = ref(toLocalDateInput(Date.now()))
 const planBusy = ref(false)
 const planErr = ref('')
 
@@ -166,11 +180,11 @@ function openPlan(n: NodeInfo) {
     planCost.value = existing.cost || 0
     planCurrency.value = existing.currency || 'USD'
     planDir.value = existing.direction || 'both'
-    planTz.value = existing.timezone || 'UTC'
+    planTz.value = existing.timezone || browserTimeZone()
     if (existing.cycle_days > 0) {
       planMode.value = 'fixed'
       planCycleDays.value = existing.cycle_days
-      planAnchor.value = existing.anchor || new Date().toISOString().slice(0, 10)
+      planAnchor.value = existing.anchor || toLocalDateInput(Date.now())
     } else {
       planMode.value = 'monthly'
       planResetDay.value = existing.reset_day || 1
@@ -181,10 +195,10 @@ function openPlan(n: NodeInfo) {
     planCost.value = 0
     planCurrency.value = 'USD'
     planDir.value = 'both'
-    planTz.value = 'UTC'
+    planTz.value = browserTimeZone()
     planResetDay.value = 1
     planCycleDays.value = 30
-    planAnchor.value = new Date().toISOString().slice(0, 10)
+    planAnchor.value = toLocalDateInput(Date.now())
   }
 }
 
@@ -200,7 +214,7 @@ async function savePlan(clear = false) {
         cost: Number(planCost.value) || 0,
         currency: planCurrency.value.trim() || 'USD',
         direction: planDir.value,
-        timezone: planTz.value.trim() || 'UTC',
+        timezone: planTz.value.trim() || browserTimeZone(),
         reset_day: planMode.value === 'monthly' ? Number(planResetDay.value) || 1 : 0,
         cycle_days: planMode.value === 'fixed' ? Number(planCycleDays.value) || 30 : 0,
         anchor: planMode.value === 'fixed' ? planAnchor.value : '',
@@ -515,7 +529,7 @@ onBeforeUnmount(() => clearInterval(fleetPoll))
             <Wallet :size="13" style="color: var(--accent)" />
             <span>账期用量</span>
             <span class="field-hint num">
-              {{ fmtShortDate(hostMap.get(n.id)!.forecast!.start) }} – {{ fmtShortDate(hostMap.get(n.id)!.forecast!.end) }}
+              {{ fmtShortDate(hostMap.get(n.id)!.forecast!.start, hostMap.get(n.id)!.plan?.timezone) }} – {{ fmtShortDate(hostMap.get(n.id)!.forecast!.end, hostMap.get(n.id)!.plan?.timezone) }}
             </span>
           </div>
           <span class="tag num" :class="barTone(hostMap.get(n.id)!.forecast!.percent) || 'accent'">
@@ -557,8 +571,8 @@ onBeforeUnmount(() => clearInterval(fleetPoll))
 
           <div v-if="hostMap.get(n.id)!.forecast!.previous" class="prev-row">
             <span>
-              上一账期（{{ fmtShortDate(hostMap.get(n.id)!.forecast!.previous!.start) }}–{{
-                fmtShortDate(hostMap.get(n.id)!.forecast!.previous!.end)
+              上一账期（{{ fmtShortDate(hostMap.get(n.id)!.forecast!.previous!.start, hostMap.get(n.id)!.plan?.timezone) }}–{{
+                fmtShortDate(hostMap.get(n.id)!.forecast!.previous!.end, hostMap.get(n.id)!.plan?.timezone)
               }}）：已用 {{ bytes(hostMap.get(n.id)!.forecast!.previous!.used) }}
             </span>
             <span

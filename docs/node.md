@@ -50,7 +50,7 @@ NEXUS_METER_SOCKET="$PWD/state/meter.sock" NEXUS_USER_KEY_FILE="$PWD/user.key" \
 - [核心计量](../internal/meter/meter.go)每秒产生一次累计快照，按进程代次和序列编号。仅在本地 Unix socket 收到确认后移除已关闭流。未获确认重传同一内容，等待期间继续内存计数。单核心最多保留 4096 个活动或待确认对象，超过上限继续转发并计入缺口。核心在持久化前崩溃仍可能丢失最后窗口。
 - [Agent](../internal/agent/agent.go)通过多代次流合并器（[merge.go](../internal/agent/merge.go)）将并发的活跃核心与排空中的旧核心折叠为单一单调代次与连续序号（同时保留独立的多路复用 `Carrier` 隔离和定向断连路由），先暂存合并状态再将快照写入权限 0600 的文件，完成文件和目录同步后才向核心确认。按序调用 `POST /api/v2/batches`，校验返回的代次和序号，仅在确认后删除队列项。默认上限 64 MiB 或 16,384 份，以较早到达为准，`NEXUS_QUEUE_MIB` 可调为 8–4096；容量用完暂停确认并保持合并状态未提交，不抛弃旧文件。保护好状态目录，短期队列和 `merger.json` 中会存有 IP、域名等敏感元数据。
 - [中央端](../internal/central/batches.go)锁定节点并重新检查令牌，在同一事务写入回执、连续游标、活动基线、分钟维度、小时合计和缺口。相同内容重放返回原批次确认。遇到跳号、回退或同号异内容返回 409，需检查队列和数据库恢复点。不要删除队列或复用同一个令牌同时启动多个核心。活跃快照超过 5 秒视为陈旧。新代次重新计量。
-- 登录后 `GET /api/v1/live` 查看活跃逻辑流，`GET /api/v1/analysis?group=source_ip,category&period=7d&limit=20` 查看交叉查询，`f.source_ip` 等精确筛选，`q` 搜索，`format=csv` 导出。默认 UTC 自然分钟边界，区间左闭右开。仅 v2 计量有联合维度。未知单列，已知剩余项归入其余。采集间隔变长时按观察到流量的时间归档并标为不精确，不能据此精确计费。
+- 登录后 `GET /api/v1/live` 查看活跃逻辑流，`GET /api/v1/analysis?group=source_ip,category&period=7d&limit=20&tz=Asia/Shanghai` 查看交叉查询，`f.source_ip` 等精确筛选，`q` 搜索，`format=csv` 导出。底层存储采用 UTC 自然分钟边界，区间左闭右开；`/api/v1/overview`、`/api/v1/analysis` 与 `/api/v1/systems` 均支持可选 IANA `tz` 参数（缺省回退 UTC），控制台默认传递浏览器本地时区。仅 v2 计量有联合维度。未知单列，已知剩余项归入其余。采集间隔变长时按观察到流量的时间归档并标为不精确，不能据此精确计费。
 - 当前开发版每秒持久化全量活跃快照，分层汇总已有专项测试，仍需按目标负载做持续写入测试。用户和目标只供受信任的管理者使用。普通 SOCKS 和 VLESS 的部分非复用 TCP 连接支持单流取消。请求绑定节点、代次与连接 ID，过期和不可控对象拒绝。收到核心关闭终态后才确认。
 
 ## 内置核心与托管

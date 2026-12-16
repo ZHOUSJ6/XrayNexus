@@ -43,14 +43,58 @@ type filter struct {
 	Limit  int               `json:"limit"`
 	Values map[string]string `json:"filters"`
 	Search string            `json:"search"`
+	// TZ echoes the requested IANA timezone ("UTC" when absent); loc keeps
+	// the resolved location for label shifting and display formatting.
+	TZ  string `json:"timezone,omitempty"`
+	loc *time.Location
 }
 
 var errQuery = errors.New("invalid query")
 
+// parseTimezone resolves an optional IANA timezone name for display/bucketing
+// queries. Empty or "UTC" resolves to time.UTC. "Local" is rejected so server
+// host configuration never leaks into API semantics.
+func parseTimezone(raw string) (*time.Location, string, error) {
+	if raw == "" || raw == "UTC" {
+		return time.UTC, "UTC", nil
+	}
+	if raw == "Local" || len(raw) > 64 {
+		return nil, "", errQuery
+	}
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		ok := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '/' || c == '_' || c == '+' || c == '-'
+		if !ok {
+			return nil, "", errQuery
+		}
+	}
+	loc, err := time.LoadLocation(raw)
+	if err != nil {
+		return nil, "", errQuery
+	}
+	return loc, raw, nil
+}
+
+// localDayStart returns the calendar-day start of now in loc. The result is
+// tagged with loc; call .UTC() before handing the instant to SQL comparisons.
+func localDayStart(now time.Time, loc *time.Location) time.Time {
+	if loc == nil {
+		loc = time.UTC
+	}
+	t := now.In(loc)
+	return time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, loc)
+}
+
 func parseFilter(v url.Values, now time.Time) (filter, error) {
 	now = now.UTC()
-	day := now.Truncate(24 * time.Hour)
 	f := filter{Group: strings.Split(v.Get("group"), ","), End: now.Truncate(time.Minute).Add(time.Minute), Metric: v.Get("sort"), Limit: 20, Values: map[string]string{}, Search: strings.TrimSpace(v.Get("q"))}
+	loc, tzName, err := parseTimezone(v.Get("tz"))
+	if err != nil {
+		return f, err
+	}
+	f.TZ = tzName
+	f.loc = loc
+	dayLocal := localDayStart(now, loc)
 	if v.Get("group") == "" {
 		f.Group = []string{"source_ip"}
 	}
@@ -78,13 +122,13 @@ func parseFilter(v url.Values, now time.Time) (filter, error) {
 	case "", "24h":
 		f.Start = f.End.Add(-24 * time.Hour)
 	case "today":
-		f.Start = day
+		f.Start = dayLocal.UTC()
 	case "7d":
-		f.Start = day.AddDate(0, 0, -6)
+		f.Start = dayLocal.AddDate(0, 0, -6).UTC()
 	case "30d":
-		f.Start = day.AddDate(0, 0, -29)
+		f.Start = dayLocal.AddDate(0, 0, -29).UTC()
 	case "month":
-		f.Start = day.AddDate(0, 0, 1-day.Day())
+		f.Start = time.Date(dayLocal.Year(), dayLocal.Month(), 1, 0, 0, 0, 0, loc).UTC()
 	case "custom":
 		var err error
 		f.Start, err = time.Parse(time.RFC3339, v.Get("start"))
@@ -108,7 +152,7 @@ func parseFilter(v url.Values, now time.Time) (filter, error) {
 			return f, errQuery
 		}
 		switch key {
-		case "group", "sort", "limit", "period", "q", "format", "start", "end":
+		case "group", "sort", "limit", "period", "q", "format", "start", "end", "tz":
 			continue
 		}
 		name, ok := strings.CutPrefix(key, "f.")
@@ -255,18 +299,68 @@ func ipNotes(ctx context.Context, tx pgx.Tx, node string, ips []string) (map[str
 	return notes, rows.Err()
 }
 
+var timeKeys = map[string]bool{"minute": true, "hour": true, "day": true, "month": true}
+
+func hasTimeKey(keys []string) bool {
+	for _, key := range keys {
+		if timeKeys[key] {
+			return true
+		}
+	}
+	return false
+}
+
+// pgFieldExpr resolves a group/filter expression against the fixed allowlist.
+// When the request names a non-UTC timezone and a time key is in play, the
+// label shifts into it through a bound parameter (tzArg = the $N holding the
+// timezone name); otherwise the stored UTC expression returns untouched.
+func pgFieldExpr(key string, tzArg int) string {
+	if tzArg > 0 {
+		switch key {
+		case "minute":
+			return fmt.Sprintf("to_char(m.bucket AT TIME ZONE $%d,'YYYY-MM-DD HH24:MI')", tzArg)
+		case "hour":
+			return fmt.Sprintf("to_char(m.bucket AT TIME ZONE $%d,'YYYY-MM-DD HH24:00')", tzArg)
+		case "day":
+			return fmt.Sprintf("to_char(m.bucket AT TIME ZONE $%d,'YYYY-MM-DD')", tzArg)
+		case "month":
+			return fmt.Sprintf("to_char(m.bucket AT TIME ZONE $%d,'YYYY-MM')", tzArg)
+		}
+	}
+	return fields[key]
+}
+
 // Every identifier/expression comes from a fixed allowlist. Values are bind
 // parameters. Fold overflow in SQL so totals include the entire population.
 func (f filter) query() (string, []any) {
+	args := []any{f.Start, f.End, f.Limit}
+	// Only a time key actually shifts with the timezone, so the tz parameter
+	// is appended only then — UTC requests keep the historical SQL verbatim.
+	timeShift := false
+	if f.TZ != "" && f.TZ != "UTC" {
+		timeShift = hasTimeKey(f.Group)
+		if !timeShift {
+			for key := range f.Values {
+				if timeKeys[key] {
+					timeShift = true
+					break
+				}
+			}
+		}
+	}
+	tzArg := 0
+	if timeShift {
+		tzArg = len(args) + 1
+		args = append(args, f.TZ)
+	}
 	var columns []string
 	for _, key := range f.Group {
-		columns = append(columns, fields[key])
+		columns = append(columns, pgFieldExpr(key, tzArg))
 	}
-	args := []any{f.Start, f.End, f.Limit}
 	where := "m.bucket >= $1 AND m.bucket < $2"
 	for k, v := range f.Values {
 		args = append(args, v)
-		where += fmt.Sprintf(" AND %s=$%d", fields[k], len(args))
+		where += fmt.Sprintf(" AND %s=$%d", pgFieldExpr(k, tzArg), len(args))
 	}
 	if f.Search != "" {
 		args = append(args, f.Search)
@@ -411,13 +505,19 @@ func exportAnalysis(w http.ResponseWriter, result analysisResult, filters string
 	writer := csv.NewWriter(w)
 	defer writer.Flush()
 	writer.Write(append(append([]string{}, result.Group...), "kind", "uplink_B", "downlink_B", "total_B", "starts", "share", "partial", "first_utc", "last_utc", "start_utc", "end_utc", "node_gaps", "precision", "filters"))
+	// First/Last render in the requested timezone; a UTC request formats
+	// exactly as before. Masked exports keep truncating to UTC days.
+	loc := result.loc
+	if loc == nil {
+		loc = time.UTC
+	}
 	for _, r := range result.Rows {
 		fields := make([]string, len(result.Group))
 		for i, k := range r.Keys {
 			fields[i] = safeCell(k)
 		}
 		writer.Write(append(fields, r.Kind, fmt.Sprint(r.Up), fmt.Sprint(r.Down), fmt.Sprint(r.Up+r.Down), fmt.Sprint(r.Starts),
-			strconv.FormatFloat(r.Share, 'g', -1, 64), fmt.Sprint(r.Partial), r.First.UTC().Format(time.RFC3339Nano), r.Last.UTC().Format(time.RFC3339Nano),
+			strconv.FormatFloat(r.Share, 'g', -1, 64), fmt.Sprint(r.Partial), r.First.In(loc).Format(time.RFC3339Nano), r.Last.In(loc).Format(time.RFC3339Nano),
 			result.Start.Format(time.RFC3339), result.End.Format(time.RFC3339), fmt.Sprint(result.Gaps), result.Precision, safeCell(filters)))
 	}
 }

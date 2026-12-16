@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import { ChevronDown, Globe } from '@lucide/vue'
-import { api, ApiError, bytes, geoBadgeText, total, type AnalysisReport, type AnalysisRow } from '../lib/api'
+import { api, ApiError, browserTimeZone, bytes, geoBadgeText, total, type AnalysisReport, type AnalysisRow } from '../lib/api'
 
 const props = withDefaults(
   defineProps<{
@@ -40,7 +40,7 @@ async function load() {
   const id = ++seq
   loading.value = true
   try {
-    const q = new URLSearchParams({ group: 'source_ip', period: activePeriod.value, limit: String(props.limit) })
+    const q = new URLSearchParams({ group: 'source_ip', period: activePeriod.value, limit: String(props.limit), tz: browserTimeZone() })
     if (props.node) q.set('f.node', props.node)
     const res = await api<AnalysisReport>('analysis?' + q.toString())
     if (id !== seq) return
@@ -102,7 +102,7 @@ async function fetchDetail(ip: string) {
   if (detailCache.has(cacheKey)) return
   detailLoading.value = true
   try {
-    const base = new URLSearchParams({ period: activePeriod.value, limit: '5' })
+    const base = new URLSearchParams({ period: activePeriod.value, limit: '5', tz: browserTimeZone() })
     if (props.node) base.set('f.node', props.node)
     base.set('f.source_ip', ip)
     const [cat, dom] = await Promise.all([

@@ -1,6 +1,6 @@
 # Xray Nexus
 
-> **版本说明 · 2026-12-15**　旧版 `v0.2.0-preview.1` 节点包已停用（新安装脚本会在注册前自动拒绝其摘要），请使用 **`0.2.0-preview.6`**（或 `:latest`）中央端镜像与 **`v0.2.0-preview.4`** 节点包：节点端新增**配置应用/重启零中断优雅热切换**（`SO_REUSEPORT` 先启新核心、等待旧监听释放再对旧核心发送 `SIGUSR2` 优雅排空，默认排空上限 5 分钟可经 `NEXUS_DRAIN_TIMEOUT` 配置；Agent 内置多 Epoch 统一流合并与状态持久化，不改动中央端协议即可精准守恒新旧核心流量并支持断开排空中的存量连接）；中央端内置 [Loyalsoldier/geoip](https://github.com/Loyalsoldier/geoip)、[lionsoul2014/ip2region](https://github.com/lionsoul2014/ip2region)（`ip2region_v4.xdb`）与 [Loyalsoldier/v2ray-rules-dat](https://github.com/Loyalsoldier/v2ray-rules-dat)（`geosite.dat`）三库离线解析、PostgreSQL 持久化与安全自动更新——中国大陆 IP 细化至省市与运营商（如 `上海 · 电信`、`江苏 南京 · 电信`、`北京 · 移动`），海外 IP 融合城市与组织标签；概览与多维分析新增纯 SVG 业务占比环形图、细分服务排行与可原地展开的来源 IP 流量排行卡片，支持管理员一键「补全历史」回填省市/运营商与缺失分类；节点包内嵌 `Xray-core v26.6.27`（兼容 mihomo 等第三方 REALITY 客户端），双端均基于 Go 1.27.5 且 `govulncheck` 零漏洞。详见[安全复核报告](docs/security-review.md)。
+> **版本说明 · 2026-12-16**　旧版 `v0.2.0-preview.1` 节点包已停用（新安装脚本会在注册前自动拒绝其摘要），请使用 **`0.2.0-preview.7`**（或 `:latest`）中央端镜像与 **`v0.2.0-preview.4`** 节点包：中央端全站趋势图、今日/自定义时间筛选、点击下钻、节点今日/本月汇总、账期起止日期与用户到期日统一跟随浏览器本地时区（底层仍按 UTC 存储，API 缺省 `tz` 默认兼容 UTC）；节点端新增**配置应用/重启零中断优雅热切换**（`SO_REUSEPORT` 先启新核心再对旧核心发送 `SIGUSR2` 优雅排空，默认 5 分钟可经 `NEXUS_DRAIN_TIMEOUT` 配置，Agent 多 Epoch 统一流合并与持久化）；中央端内置 [Loyalsoldier/geoip](https://github.com/Loyalsoldier/geoip)、[lionsoul2014/ip2region](https://github.com/lionsoul2014/ip2region)（`ip2region_v4.xdb`）与 [Loyalsoldier/v2ray-rules-dat](https://github.com/Loyalsoldier/v2ray-rules-dat)（`geosite.dat`）三库离线解析、PostgreSQL 持久化与安全自动更新，中国大陆 IP 细化至省市与运营商，海外 IP 融合城市与组织标签，支持管理员一键「补全历史」；节点包内嵌 `Xray-core v26.6.27`，双端均基于 Go 1.27.5 且 `govulncheck` 零漏洞。详见[安全复核报告](docs/security-review.md)。
 
 面向自托管 Linux VPS 的 **Xray-core 节点管理、可视化配置与连接级流量分析平台**。
 
@@ -63,7 +63,7 @@
 
 ### 方式一：部署中央控制台（Docker Compose）
 
-需要 Docker 与 Docker Compose 2.23.1+。镜像已发布至 Docker Hub（[`zhousj6/xray-nexus:latest`](https://hub.docker.com/r/zhousj6/xray-nexus/tags)，当前指向 `0.2.0-preview.6`，支持 `linux/amd64` 与 `linux/arm64`）。
+需要 Docker 与 Docker Compose 2.23.1+。镜像已发布至 Docker Hub（[`zhousj6/xray-nexus:latest`](https://hub.docker.com/r/zhousj6/xray-nexus/tags)，当前指向 `0.2.0-preview.7`，支持 `linux/amd64` 与 `linux/arm64`）。
 
 #### 方式 A：一行命令自动初始化（推荐，自动生成 4 组强随机密钥）
 

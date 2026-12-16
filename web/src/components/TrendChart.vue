@@ -4,7 +4,7 @@ import { init, use, type ECharts } from 'echarts/core'
 import { LineChart, BarChart } from 'echarts/charts'
 import { GridComponent, TooltipComponent } from 'echarts/components'
 import { CanvasRenderer } from 'echarts/renderers'
-import { bytes, type Point } from '../lib/api'
+import { bytes, formatAxisLabel, formatTooltipTime, type Point } from '../lib/api'
 
 use([LineChart, BarChart, GridComponent, TooltipComponent, CanvasRenderer])
 
@@ -29,9 +29,7 @@ function draw() {
   if (!chart) return
   const dark = props.dark
   const missing = new Set(props.points.map((p, i) => (p.reported ? -1 : i)).filter((i) => i >= 0))
-  const labels = props.points.map((p) =>
-    props.hourly ? p.at.slice(11, 16) : p.at.slice(5, 10).replace('-', '/'),
-  )
+  const labels = props.points.map((p) => formatAxisLabel(p.at, props.hourly))
   const axisColor = dark ? '#94a3b8' : '#64748b'
   const gridLine = dark ? 'rgba(148,163,184,0.12)' : 'rgba(15,23,42,0.07)'
   const downColor = dark ? '#3b82f6' : '#2563eb'
@@ -116,8 +114,19 @@ function draw() {
           lineStyle: { color: downColor, opacity: 0.45, width: 1 },
           shadowStyle: { color: 'rgba(37, 99, 235, 0.07)' },
         },
-        valueFormatter: (v: unknown) =>
-          typeof v !== 'number' || !Number.isFinite(v) ? '未上报（缺失）' : bytes(v),
+        formatter: (params: unknown) => {
+          const list = Array.isArray(params) ? params : [params]
+          const first = list[0] as { dataIndex?: number } | undefined
+          const idx = first?.dataIndex ?? -1
+          const pt = idx >= 0 ? props.points[idx] : undefined
+          const title = pt ? formatTooltipTime(pt.at, props.hourly) : ''
+          const rows = list.map((item: { marker?: string; seriesName?: string; value?: unknown }) => {
+            const v = item.value
+            const txt = typeof v !== 'number' || !Number.isFinite(v) ? '未上报（缺失）' : bytes(v)
+            return `<div style="display:flex;align-items:center;justify-content:space-between;gap:14px;margin-top:3px"><span>${item.marker || ''}${item.seriesName || ''}</span><span style="font-weight:600;font-variant-numeric:tabular-nums">${txt}</span></div>`
+          })
+          return `<div style="font-weight:600;margin-bottom:4px;opacity:0.9">${title}</div>${rows.join('')}`
+        },
       },
       xAxis: {
         type: 'category',
@@ -179,7 +188,7 @@ onBeforeUnmount(() => {
     :class="{ pickable: clickable }"
     :style="{ height: height + 'px' }"
     role="img"
-    aria-label="按 UTC 分段统计的下载与上传流量趋势"
+    aria-label="按本地时间分段统计的下载与上传流量趋势"
   ></div>
 </template>
 

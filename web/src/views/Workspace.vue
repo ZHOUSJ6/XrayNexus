@@ -21,6 +21,7 @@ import NodeTokenModal from '../components/NodeTokenModal.vue'
 import {
   api,
   ApiError,
+  browserTimeZone,
   shortTime,
   type NodeInfo,
   type Overview,
@@ -79,7 +80,7 @@ async function loadOverview(showSpin = false) {
   const seq = ++overviewSeq
   if (showSpin) refreshing.value = true
   try {
-    const q = new URLSearchParams({ period: period.value })
+    const q = new URLSearchParams({ period: period.value, tz: browserTimeZone() })
     if (selectedNode.value) q.set('node', selectedNode.value)
     const res = await api<Overview>('overview?' + q)
     if (seq !== overviewSeq) return

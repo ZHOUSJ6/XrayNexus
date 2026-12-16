@@ -229,7 +229,18 @@ func (s *Server) ingest(ctx context.Context, token string, report Report) (bool,
 	return duplicate, err
 }
 
+// snapshot keeps the historical UTC entry point so existing callers and
+// tests stay untouched.
 func (s *Server) snapshot(ctx context.Context, period string, filter *uuid.UUID) (Snapshot, error) {
+	return s.snapshotIn(ctx, period, filter, time.UTC, "UTC")
+}
+
+// snapshotIn aligns 7d/30d day buckets to the requested IANA timezone
+// (parseTimezone output); the hourly 24h window stays on the fixed UTC grid.
+func (s *Server) snapshotIn(ctx context.Context, period string, filter *uuid.UUID, loc *time.Location, tzName string) (Snapshot, error) {
+	if loc == nil || tzName == "" {
+		loc, tzName = time.UTC, "UTC"
+	}
 	var result Snapshot
 	result.Nodes = []Node{}
 	result.Operations = []Operation{}
@@ -246,6 +257,11 @@ func (s *Server) snapshot(ctx context.Context, period string, filter *uuid.UUID)
 			width, count, unit = 24*time.Hour, 30, "day"
 		}
 		start := result.Now.Truncate(width).Add(-time.Duration(count-1) * width)
+		var startLocal time.Time
+		if unit == "day" {
+			startLocal = localDayStart(result.Now, loc).AddDate(0, 0, -(count - 1))
+			start = startLocal.UTC()
+		}
 		// A v2 node's connection count is only as fresh as its last batch.
 		// Apply the same five-second window as the live view so a stale
 		// snapshot never presents yesterday's snapshot as active.
@@ -276,12 +292,31 @@ func (s *Server) snapshot(ctx context.Context, period string, filter *uuid.UUID)
 			return err
 		}
 		result.Series = make([]Bucket, count)
-		for i := range result.Series {
-			result.Series[i].At = start.Add(time.Duration(i) * width)
+		// Day buckets follow the requester's calendar (DST included), so row
+		// instants match by absolute midnight time instead of arithmetic slots.
+		var indexByUnix map[int64]int
+		if unit == "day" {
+			indexByUnix = make(map[int64]int, count)
+			for i := range result.Series {
+				at := startLocal.AddDate(0, 0, i).UTC()
+				result.Series[i].At = at
+				indexByUnix[at.Unix()] = i
+			}
+		} else {
+			for i := range result.Series {
+				result.Series[i].At = start.Add(time.Duration(i) * width)
+			}
 		}
-		series, err := tx.Query(ctx, `SELECT date_trunc($1::text,bucket,'UTC'),sum(uplink)::bigint,sum(downlink)::bigint
+		var series pgx.Rows
+		if unit == "day" {
+			series, err = tx.Query(ctx, `SELECT date_trunc('day',bucket,$3::text),sum(uplink)::bigint,sum(downlink)::bigint
+          FROM traffic.node_hour WHERE bucket >= $1 AND ($2::uuid IS NULL OR node_id=$2)
+          GROUP BY 1 ORDER BY 1`, start, filter, tzName)
+		} else {
+			series, err = tx.Query(ctx, `SELECT date_trunc($1::text,bucket,'UTC'),sum(uplink)::bigint,sum(downlink)::bigint
           FROM traffic.node_hour WHERE bucket >= $2 AND ($3::uuid IS NULL OR node_id=$3)
           GROUP BY 1 ORDER BY 1`, unit, start, filter)
+		}
 		if err != nil {
 			return err
 		}
@@ -290,8 +325,16 @@ func (s *Server) snapshot(ctx context.Context, period string, filter *uuid.UUID)
 			if err = series.Scan(&b.At, &b.Up, &b.Down); err != nil {
 				return err
 			}
-			i := int(b.At.Sub(start) / width)
-			if i >= 0 && i < count {
+			if indexByUnix == nil {
+				i := int(b.At.Sub(start) / width)
+				if i >= 0 && i < count {
+					result.Series[i].Reported = true
+					result.Series[i].Up = b.Up
+					result.Series[i].Down = b.Down
+				}
+				continue
+			}
+			if i, ok := indexByUnix[b.At.UTC().Unix()]; ok {
 				result.Series[i].Reported = true
 				result.Series[i].Up = b.Up
 				result.Series[i].Down = b.Down

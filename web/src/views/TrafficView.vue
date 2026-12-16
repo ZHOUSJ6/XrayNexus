@@ -22,13 +22,19 @@ import type { DonutSlice } from '../components/ShareDonut.vue'
 import {
   api,
   ApiError,
+  browserTimeZone,
+  browserTimeZoneLabel,
   bytes,
   countryName,
   dateTime,
   duration,
+  fromLocalInputToISO,
   geoBadgeText,
   geoText,
+  localBucketKey,
+  nextLocalDayStart,
   speed,
+  toLocalInput,
   total,
   type AnalysisReport,
   type AnalysisRow,
@@ -112,8 +118,9 @@ const nodeFilter = ref(props.handoff?.node || '')
 const period = ref<'today' | '24h' | '7d' | '30d' | 'month' | 'custom'>(
   props.handoff?.start && props.handoff?.end ? 'custom' : '24h',
 )
-const customStart = ref(props.handoff?.start || new Date(Date.now() - 86400_000).toISOString().slice(0, 16))
-const customEnd = ref(props.handoff?.end || new Date().toISOString().slice(0, 16))
+const customStart = ref(props.handoff?.start || toLocalInput(Date.now() - 86400_000))
+const customEnd = ref(props.handoff?.end || toLocalInput(Date.now()))
+const tzLabel = browserTimeZoneLabel()
 const group1 = ref(props.handoff?.group || 'category')
 const group2 = ref('')
 const sortBy = ref<'total' | 'down' | 'up' | 'starts'>('total')
@@ -152,12 +159,15 @@ watch(
 
 function buildQuery(extra: Record<string, string>) {
   const q = new URLSearchParams({ period: period.value, ...extra })
+  q.set('tz', browserTimeZone())
   if (search.value.trim()) q.set('q', search.value.trim())
   if (nodeFilter.value) q.set('f.node', nodeFilter.value)
   for (const [k, v] of Object.entries(filters.value)) q.set('f.' + k, v)
   if (period.value === 'custom') {
-    q.set('start', customStart.value + ':00Z')
-    q.set('end', customEnd.value + ':00Z')
+    const sIso = fromLocalInputToISO(customStart.value)
+    const eIso = fromLocalInputToISO(customEnd.value)
+    if (sIso) q.set('start', sIso)
+    if (eIso) q.set('end', eIso)
   }
   return q
 }
@@ -208,7 +218,7 @@ async function loadServiceTop() {
 let cSeq = 0
 function preferredGrain(): 'hour' | 'day' {
   if (period.value === 'custom') {
-    const hrs = (Date.parse(customEnd.value + ':00Z') - Date.parse(customStart.value + ':00Z')) / 3600_000
+    const hrs = (Date.parse(fromLocalInputToISO(customEnd.value)) - Date.parse(fromLocalInputToISO(customStart.value))) / 3600_000
     return hrs <= 48 ? 'hour' : 'day'
   }
   return period.value === 'today' || period.value === '24h' ? 'hour' : 'day'
@@ -242,25 +252,42 @@ const trendPoints = computed<Point[]>(() => {
   const r = chartReport.value
   if (!r) return []
   const hourly = chartGrain.value === 'hour'
-  const step = hourly ? 3600_000 : 86400_000
-  const start = Math.floor(Date.parse(r.start) / step) * step
-  const end = Date.parse(r.end)
-  if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) return []
+  const startMs = Date.parse(r.start)
+  const endMs = Date.parse(r.end)
+  if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) return []
   const byKey = new Map<string, AnalysisRow>()
   for (const row of r.rows) {
     if (row.keys[0]) byKey.set(row.keys[0], row)
   }
   const out: Point[] = []
-  for (let t = start; t < end && out.length < 720; t += step) {
-    const iso = new Date(t).toISOString()
-    const key = hourly ? iso.slice(0, 10) + ' ' + iso.slice(11, 13) + ':00' : iso.slice(0, 10)
-    const hit = byKey.get(key)
-    out.push({
-      at: iso,
-      reported: !!hit,
-      uplink_bytes: hit?.uplink_bytes || 0,
-      downlink_bytes: hit?.downlink_bytes || 0,
-    })
+  if (hourly) {
+    const startD = new Date(startMs)
+    startD.setMinutes(0, 0, 0)
+    for (let t = startD.getTime(); t < endMs && out.length < 720; t += 3600_000) {
+      const d = new Date(t)
+      const key = localBucketKey(d, true)
+      const hit = byKey.get(key)
+      out.push({
+        at: d.toISOString(),
+        reported: !!hit,
+        uplink_bytes: hit?.uplink_bytes || 0,
+        downlink_bytes: hit?.downlink_bytes || 0,
+      })
+    }
+  } else {
+    const s = new Date(startMs)
+    let cur = new Date(s.getFullYear(), s.getMonth(), s.getDate(), 0, 0, 0, 0)
+    while (cur.getTime() < endMs && out.length < 720) {
+      const key = localBucketKey(cur, false)
+      const hit = byKey.get(key)
+      out.push({
+        at: cur.toISOString(),
+        reported: !!hit,
+        uplink_bytes: hit?.uplink_bytes || 0,
+        downlink_bytes: hit?.downlink_bytes || 0,
+      })
+      cur = new Date(cur.getFullYear(), cur.getMonth(), cur.getDate() + 1, 0, 0, 0, 0)
+    }
   }
   return out
 })
@@ -268,11 +295,11 @@ const trendPoints = computed<Point[]>(() => {
 function onPickTrend(at: string) {
   const begin = Date.parse(at)
   if (!Number.isFinite(begin)) return
-  const step = chartGrain.value === 'hour' ? 3600_000 : 86400_000
+  const endMs = chartGrain.value === 'hour' ? begin + 3600_000 : nextLocalDayStart(begin)
   const pt = trendPoints.value.find((p) => p.at === at)
   period.value = 'custom'
-  customStart.value = at.slice(0, 16)
-  customEnd.value = new Date(begin + step).toISOString().slice(0, 16)
+  customStart.value = toLocalInput(begin)
+  customEnd.value = toLocalInput(endMs)
   handoffNote.value = pt && !pt.reported ? '所选时段无节点上报数据（缺失）。' : ''
 }
 
@@ -878,12 +905,12 @@ onBeforeUnmount(() => {
         </select>
 
         <select class="select" aria-label="时间范围" v-model="period">
-          <option value="today">今日 (UTC)</option>
+          <option value="today">今日</option>
           <option value="24h">近 24 小时</option>
           <option value="7d">近 7 天</option>
           <option value="30d">近 30 天</option>
           <option value="month">本月</option>
-          <option value="custom">自定义 UTC</option>
+          <option value="custom">自定义时段</option>
         </select>
 
         <select class="select" aria-label="交叉维度" v-model="group2">
@@ -905,9 +932,9 @@ onBeforeUnmount(() => {
       </div>
 
       <div v-if="period === 'custom'" class="toolbar" style="margin-top: 10px">
-        <input v-model="customStart" type="datetime-local" class="input" style="width: auto" aria-label="开始 UTC" />
+        <input v-model="customStart" type="datetime-local" class="input" style="width: auto" aria-label="开始时间" />
         <span class="field-hint">至</span>
-        <input v-model="customEnd" type="datetime-local" class="input" style="width: auto" aria-label="结束 UTC" />
+        <input v-model="customEnd" type="datetime-local" class="input" style="width: auto" aria-label="结束时间" />
       </div>
 
       <div v-if="Object.keys(filters).length" class="chips" style="margin-top: 10px">
@@ -929,7 +956,7 @@ onBeforeUnmount(() => {
         <div>
           <h2 class="card-title">趋势分布</h2>
           <p class="card-sub">
-            {{ chartGrain === 'hour' ? '按小时' : '按自然日' }} · 橙色刻度为无上报缺失时段 · 点击时段缩窄范围
+            本地时间 ({{ tzLabel }}) {{ chartGrain === 'hour' ? '按小时' : '按自然日' }} · 橙色刻度为无上报缺失时段 · 点击时段缩窄范围
           </p>
         </div>
       </div>

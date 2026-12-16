@@ -132,8 +132,15 @@ type resources struct {
 }
 
 func (s *Server) readSystems(ctx context.Context, now time.Time) ([]resources, error) {
-	day := now.Truncate(24 * time.Hour)
-	month := day.AddDate(0, 0, 1-day.Day())
+	return s.readSystemsIn(ctx, now, time.UTC)
+}
+
+// readSystemsIn computes the today/month windows on the caller's IANA
+// calendar (parseTimezone output); alerts keep the UTC entry point.
+func (s *Server) readSystemsIn(ctx context.Context, now time.Time, loc *time.Location) ([]resources, error) {
+	dayLocal := localDayStart(now, loc)
+	day := dayLocal.UTC()
+	month := time.Date(dayLocal.Year(), dayLocal.Month(), 1, 0, 0, 0, 0, loc).UTC()
 	result := []resources{}
 	err := pgx.BeginTxFunc(ctx, s.db, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
 		rows, err := tx.Query(ctx, `SELECT n.id,n.name,n.plan,s.sample,s.diff,s.first_at,n.token_sha IS NULL,
@@ -262,7 +269,12 @@ func (s *Server) readSystems(ctx context.Context, now time.Time) ([]resources, e
 }
 func (s *Server) systems(w http.ResponseWriter, r *http.Request) {
 	now := time.Now().UTC()
-	result, err := s.readSystems(r.Context(), now)
+	loc, _, err := parseTimezone(r.URL.Query().Get("tz"))
+	if err != nil {
+		fail(w, 400, "时区无效")
+		return
+	}
+	result, err := s.readSystemsIn(r.Context(), now, loc)
 	if err != nil {
 		fail(w, 503, "暂时无法读取资源与套餐")
 		return

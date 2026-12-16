@@ -486,3 +486,85 @@ export function isSecretKey(key: string): boolean {
 export function isUnsafeNumber(v: unknown): boolean {
   return typeof v === 'number' && (!Number.isFinite(v) || (Number.isInteger(v) && !Number.isSafeInteger(v)))
 }
+
+// ==================== 浏览器本地时区辅助 ====================
+const pad2 = (n: number) => String(n).padStart(2, '0')
+
+export function browserTimeZone(): string {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'
+  } catch {
+    return 'UTC'
+  }
+}
+
+// Short human label such as "UTC+8", "UTC-5", "UTC+5:30", or "UTC".
+export function browserTimeZoneLabel(): string {
+  const off = -new Date().getTimezoneOffset()
+  if (off === 0) return 'UTC'
+  const sign = off > 0 ? '+' : '-'
+  const abs = Math.abs(off)
+  const h = Math.floor(abs / 60)
+  const m = abs % 60
+  return m ? `UTC${sign}${h}:${pad2(m)}` : `UTC${sign}${h}`
+}
+
+// Formats a timestamp for <input type="datetime-local"> (YYYY-MM-DDTHH:mm) in browser local time.
+export function toLocalInput(v: number | string): string {
+  const d = typeof v === 'number' ? new Date(v) : new Date(v)
+  if (Number.isNaN(d.getTime())) return ''
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}T${pad2(d.getHours())}:${pad2(d.getMinutes())}`
+}
+
+// Formats a timestamp for <input type="date"> (YYYY-MM-DD) in browser local time.
+export function toLocalDateInput(v: number | string): string {
+  const d = typeof v === 'number' ? new Date(v) : new Date(v)
+  if (Number.isNaN(d.getTime())) return ''
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`
+}
+
+// Parses a <input type="datetime-local"> value (YYYY-MM-DDTHH:mm) in browser local time
+// and returns RFC3339 UTC (YYYY-MM-DDTHH:mm:00Z) for backend analysis queries.
+export function fromLocalInputToISO(localVal: string): string {
+  const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})/.exec(localVal.trim())
+  if (!m) return ''
+  const d = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), Number(m[4]), Number(m[5]), 0, 0)
+  if (Number.isNaN(d.getTime())) return ''
+  return d.toISOString().replace(/\.\d{3}Z$/, 'Z')
+}
+
+// Parses a <input type="date"> value (YYYY-MM-DD) as 23:59:59 browser local time -> unix seconds.
+export function parseLocalDateEndUnix(dateVal: string): number {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateVal.trim())
+  if (!m) return 0
+  const d = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), 23, 59, 59, 0)
+  return Number.isNaN(d.getTime()) ? 0 : Math.floor(d.getTime() / 1000)
+}
+
+// Returns the start ms of the next local calendar day (DST-safe).
+export function nextLocalDayStart(ms: number): number {
+  const d = new Date(ms)
+  return new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1, 0, 0, 0, 0).getTime()
+}
+
+// Bucket key matching backend `to_char(bucket AT TIME ZONE tz, ...)` for hour/day grouping.
+export function localBucketKey(d: Date, hourly: boolean): string {
+  const date = `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`
+  return hourly ? `${date} ${pad2(d.getHours())}:00` : date
+}
+
+// X-axis label in browser local time: HH:MM (hourly) or MM/DD (daily).
+export function formatAxisLabel(iso: string, hourly: boolean): string {
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return hourly ? iso.slice(11, 16) : iso.slice(5, 10).replace('-', '/')
+  return hourly ? `${pad2(d.getHours())}:${pad2(d.getMinutes())}` : `${pad2(d.getMonth() + 1)}/${pad2(d.getDate())}`
+}
+
+// Tooltip heading in browser local time: MM/DD HH:MM (hourly) or YYYY-MM-DD (daily).
+export function formatTooltipTime(iso: string, hourly: boolean): string {
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return iso
+  return hourly
+    ? `${pad2(d.getMonth() + 1)}/${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`
+    : `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`
+}

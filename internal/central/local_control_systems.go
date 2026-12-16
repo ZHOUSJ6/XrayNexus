@@ -99,7 +99,12 @@ func (s *localServer) localRecordSystem(w http.ResponseWriter, r *http.Request) 
 
 func (s *localServer) localSystems(w http.ResponseWriter, r *http.Request) {
 	now := time.Now().UTC()
-	result, err := s.readLocalSystems(r.Context(), now)
+	loc, _, err := parseTimezone(r.URL.Query().Get("tz"))
+	if err != nil {
+		fail(w, 400, "时区无效")
+		return
+	}
+	result, err := s.readLocalSystems(r.Context(), now, loc)
 	if err != nil {
 		fail(w, 503, "暂时无法读取资源与套餐")
 		return
@@ -108,12 +113,14 @@ func (s *localServer) localSystems(w http.ResponseWriter, r *http.Request) {
 }
 
 // Same resources payload as the central snapshot, for the single local node.
-// nodes and node_hour belong to the local server setup and the traffic
-// pipeline; when they are absent the name falls back to the hostname and
-// business traffic reads as zero instead of failing the whole snapshot.
-func (s *localServer) readLocalSystems(ctx context.Context, now time.Time) ([]resources, error) {
-	day := now.Truncate(24 * time.Hour)
-	month := day.AddDate(0, 0, 1-day.Day())
+// Today/month windows follow the requester's IANA calendar (parseTimezone
+// output). nodes and node_hour belong to the local server setup and the
+// traffic pipeline; when they are absent the name falls back to the hostname
+// and business traffic reads as zero instead of failing the whole snapshot.
+func (s *localServer) readLocalSystems(ctx context.Context, now time.Time, loc *time.Location) ([]resources, error) {
+	dayLocal := localDayStart(now, loc)
+	day := dayLocal.UTC()
+	month := time.Date(dayLocal.Year(), dayLocal.Month(), 1, 0, 0, 0, 0, loc).UTC()
 	node := s.node.String()
 	res := resources{ID: s.node, Name: localSystemsName(ctx, s.db)}
 	err := func() error {

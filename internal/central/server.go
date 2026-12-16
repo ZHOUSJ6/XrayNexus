@@ -407,7 +407,12 @@ func (s *Server) overview(w http.ResponseWriter, r *http.Request) {
 		}
 		node = &id
 	}
-	overview, err := s.snapshot(r.Context(), period, node)
+	loc, tzName, err := parseTimezone(r.URL.Query().Get("tz"))
+	if err != nil {
+		fail(w, 400, "时区无效")
+		return
+	}
+	overview, err := s.snapshotIn(r.Context(), period, node, loc, tzName)
 	if err != nil {
 		fail(w, 503, "暂时无法读取数据，请稍后重试")
 		return
