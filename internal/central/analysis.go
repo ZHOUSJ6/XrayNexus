@@ -453,7 +453,7 @@ func (s *Server) analyze(ctx context.Context, f filter) (analysisResult, error) 
 				}
 			}
 		}
-		return tx.QueryRow(ctx, `SELECT count(*) FROM traffic.gaps WHERE observed_at>=$1 AND observed_at<$2 AND ($3='' OR node_id::text=$3)`, f.Start, f.End, f.Values["node"]).Scan(&result.Gaps)
+		return tx.QueryRow(ctx, `SELECT count(*) FROM traffic.gaps WHERE reason<>'write_error' AND observed_at>=$1 AND observed_at<$2 AND ($3='' OR node_id::text=$3)`, f.Start, f.End, f.Values["node"]).Scan(&result.Gaps)
 	})
 	enrichAnalysisGeo(&result, s.rules)
 	return result, err

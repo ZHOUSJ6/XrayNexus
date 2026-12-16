@@ -2,7 +2,7 @@
 # Build on the host. Never patch the caller's checkout or the Go toolchain.
 set -eu
 root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
-ref=45cf2898ab12e97a55dd8f1f3d78d903340bdc9e
+ref=676eaf66f8f05d4d558ee7a74b4736623d3feeb9
 required_go=1.27.5
 
 # Dotted-numeric compare: true when version $1 >= $2.
@@ -51,7 +51,7 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 core=${XRAY_SOURCE:-"$tmp/core"}
 if [ -z "${XRAY_SOURCE:-}" ]; then
- git clone --quiet --branch v26.6.27 --depth 1 https://github.com/XTLS/Xray-core.git "$core"
+ git clone --quiet --branch v26.11.9 --depth 1 https://github.com/XTLS/Xray-core.git "$core"
 fi
 cd -P "$core"
 [ "$(git rev-parse HEAD)" = "$ref" ] && [ -z "$(git status --porcelain)" ] || {

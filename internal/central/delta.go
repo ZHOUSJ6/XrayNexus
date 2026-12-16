@@ -114,7 +114,15 @@ func advance(prev cursor, b meter.Batch, rules *classify.Set) (changes, error) {
 		next.Up += up
 		next.Down += down
 		if s.Partial && !old.Partial {
-			next.Gaps["write_error"]++
+			// A crashed draining core reaped by the agent merger closes a
+			// previously live flow: Ended is set but no bytes flowed and the
+			// client never cancelled. That is a collection interruption, not a
+			// client write_error.
+			if found && s.Ended > 0 && up == 0 && down == 0 && !s.Cancelled {
+				next.Gaps["interrupted"]++
+			} else {
+				next.Gaps["write_error"]++
+			}
 		}
 		domain := classify.Domain(s.Domain)
 		rule := rules.Match(domain, s.Target)

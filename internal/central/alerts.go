@@ -94,11 +94,13 @@ func (s *Server) conditions(ctx context.Context, t thresholds) (map[condition]bo
 			resp[condition{"central", "certificate"}] = time.Until(pair.Leaf.NotAfter) < 14*24*time.Hour
 		}
 	}
+	// The gap badge ignores client-side write_error disconnects: a client
+	// closing its connection is not a collection gap.
 	rows, err := s.db.Query(ctx, `SELECT n.id::text, n.last_seen IS NOT NULL AND n.last_seen < now()-$1*interval '1 second',
  coalesce(m.state='recovering' OR (m.token_sha IS NOT NULL AND m.last_seen<now()-$1*interval '1 second'),false),
  coalesce(c.observed_at>now()-interval '5 seconds',false),
  coalesce(c.live,'[]'::jsonb),
- EXISTS(SELECT 1 FROM traffic.gaps g WHERE g.node_id=n.id AND g.observed_at>=now()-interval '5 minutes')
+ EXISTS(SELECT 1 FROM traffic.gaps g WHERE g.node_id=n.id AND g.reason<>'write_error' AND g.observed_at>=now()-interval '5 minutes')
  FROM control.nodes n LEFT JOIN control.managed m ON m.node_id=n.id LEFT JOIN traffic.cursors c ON c.node_id=n.id
  WHERE n.token_sha IS NOT NULL`, float64(t.Offline))
 	if err != nil {

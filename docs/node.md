@@ -6,7 +6,7 @@
 
 ## 构建与测试
 
-工具为 Go 1.27.5 或更高版本、Git、Python 3.10+、Docker Compose、Node 24 和 npm。下例使用构建机架构，可显式指定 `GOARCH=amd64` 或 `GOARCH=arm64`。Linux 代理核心固定为 [Xray-core v26.6.27](https://github.com/XTLS/Xray-core/tree/45cf2898ab12e97a55dd8f1f3d78d903340bdc9e)（保留对 mihomo 等第三方 REALITY 客户端的兼容）。脚本校验干净提交，以 Go overlay 加入观测点并回移上游三项修复（`0f127f93` Go 1.27.3+ Vision `AccessTLSBuffers`、`e5e85ca9` 外层 `SuppressOuterCloseNotify`、`a52db8f6` `TimeoutWrapperReader` 超时返回 `ErrReadTimeout`），使用 [xray.mod](../corepatch/xray.mod) 和 [xray.sum](../corepatch/xray.sum) 固定零已知漏洞的本地依赖补丁版本，退出时移除临时目录。可设置 `XRAY_SOURCE` 为指定提交的干净检出目录。该构建未发布，对外分发时须附带许可证和对应源码等合规材料。
+工具为 Go 1.27.5 或更高版本、Git、Python 3.10+、Docker Compose、Node 24 和 npm。下例使用构建机架构，可显式指定 `GOARCH=amd64` 或 `GOARCH=arm64`。Linux 代理核心固定为 [Xray-core v26.11.9](https://github.com/XTLS/Xray-core/tree/676eaf66f8f05d4d558ee7a74b4736623d3feeb9)（原生 Shadowsocks-2022，无旧版 `singbridge` 空闲连接泄漏；第三方 REALITY 客户端如 Clash Verge / mihomo 需启用 `support-x25519mlkem768: true`）。脚本校验干净提交，以 Go overlay 加入计量观测点与 `SIGUSR2` 优雅排空支持，使用 [xray.mod](../corepatch/xray.mod) 和 [xray.sum](../corepatch/xray.sum) 固定零已知漏洞的本地依赖补丁版本，退出时移除临时目录。可设置 `XRAY_SOURCE` 为指定提交的干净检出目录。该构建未发布，对外分发时须附带许可证和对应源码等合规材料。
 
 ```sh
 set -eu

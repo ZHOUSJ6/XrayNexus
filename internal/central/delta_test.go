@@ -69,3 +69,29 @@ func TestAdvanceDiscontinuities(t *testing.T) {
 		t.Fatal("epoch reset", got, err)
 	}
 }
+func TestAdvancePartialGapClassification(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		sample          meter.Sample
+		wantInterrupted int64
+		wantWriteError  int64
+	}{
+		// merger.go reaping a crashed draining core: a previously live flow
+		// closes with Ended set, no new bytes and no cancellation.
+		{"reaped crashed core", meter.Sample{ID: 1, Started: 1000, Ended: 2000, Up: 10, Down: 20, Partial: true}, 1, 0},
+		{"write_error with new bytes", meter.Sample{ID: 1, Started: 1000, Ended: 2000, Up: 10, Down: 30, Partial: true}, 0, 1},
+		{"write_error without end", meter.Sample{ID: 1, Started: 1000, Up: 10, Down: 30, Partial: true}, 0, 1},
+		{"cancelled close", meter.Sample{ID: 1, Started: 1000, Ended: 2000, Up: 10, Down: 20, Cancelled: true, Partial: true}, 0, 1},
+	} {
+		before := cursor{Epoch: "a", Seq: 1, LastID: 1, Seen: time.UnixMilli(1500),
+			Live: []liveFlow{{Sample: meter.Sample{ID: 1, Started: 1000, Up: 10, Down: 20}}}}
+		b := meter.Batch{Epoch: "a", Seq: 2, At: 2000, Flows: []meter.Sample{tc.sample}}
+		got, err := advance(before, b, testRules)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Gaps["interrupted"] != tc.wantInterrupted || got.Gaps["write_error"] != tc.wantWriteError {
+			t.Fatalf("%s: gaps = %v, want interrupted=%d write_error=%d", tc.name, got.Gaps, tc.wantInterrupted, tc.wantWriteError)
+		}
+	}
+}

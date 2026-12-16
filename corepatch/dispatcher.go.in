@@ -3,9 +3,13 @@ package dispatcher
 
 import (
 	"context"
+	"errors"
+	"io"
+	stdnet "net"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 	"unicode"
 
@@ -43,6 +47,19 @@ func (r *nexusReader) ReadMultiBufferTimeout(d time.Duration) (buf.MultiBuffer, 
 func (r *nexusReader) Interrupt()   { common.Interrupt(r.TimeoutReader) }
 func (r *nexusReader) Close() error { return common.Close(r.TimeoutReader) }
 
+// Peer-initiated closes and closed pipes are normal on real networks and
+// must not poison aggregate buckets or gap alerts with partial flags.
+// Failed buffers are still excluded from Download() so bytes are never over-counted.
+func isPeerClose(err error) bool {
+	return errors.Is(err, io.ErrClosedPipe) ||
+		errors.Is(err, stdnet.ErrClosed) ||
+		errors.Is(err, syscall.EPIPE) ||
+		errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, syscall.ECONNABORTED) ||
+		errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded)
+}
+
 type nexusWriter struct {
 	buf.Writer
 	flow             *observedTraffic
@@ -71,7 +88,7 @@ func (w *nexusWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 		for _, e := range entries {
 			if err == nil {
 				e.f.Download(e.n)
-			} else {
+			} else if !isPeerClose(err) {
 				e.f.Uncertain()
 			}
 		}
@@ -81,7 +98,7 @@ func (w *nexusWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 	err := w.Writer.WriteMultiBuffer(mb)
 	if err == nil {
 		w.flow.Download(n)
-	} else if n > 0 {
+	} else if n > 0 && !isPeerClose(err) {
 		w.flow.Uncertain()
 	}
 	return err

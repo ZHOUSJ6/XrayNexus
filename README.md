@@ -1,12 +1,12 @@
 # Xray Nexus
 
-> **版本说明 · 2026-12-16**　旧版 `v0.2.0-preview.1` 节点包已停用（新安装脚本会在注册前自动拒绝其摘要），请使用 **`0.2.0-preview.7`**（或 `:latest`）中央端镜像与 **`v0.2.0-preview.4`** 节点包：中央端全站趋势图、今日/自定义时间筛选、点击下钻、节点今日/本月汇总、账期起止日期与用户到期日统一跟随浏览器本地时区（底层仍按 UTC 存储，API 缺省 `tz` 默认兼容 UTC）；节点端新增**配置应用/重启零中断优雅热切换**（`SO_REUSEPORT` 先启新核心再对旧核心发送 `SIGUSR2` 优雅排空，默认 5 分钟可经 `NEXUS_DRAIN_TIMEOUT` 配置，Agent 多 Epoch 统一流合并与持久化）；中央端内置 [Loyalsoldier/geoip](https://github.com/Loyalsoldier/geoip)、[lionsoul2014/ip2region](https://github.com/lionsoul2014/ip2region)（`ip2region_v4.xdb`）与 [Loyalsoldier/v2ray-rules-dat](https://github.com/Loyalsoldier/v2ray-rules-dat)（`geosite.dat`）三库离线解析、PostgreSQL 持久化与安全自动更新，中国大陆 IP 细化至省市与运营商，海外 IP 融合城市与组织标签，支持管理员一键「补全历史」；节点包内嵌 `Xray-core v26.6.27`，双端均基于 Go 1.27.5 且 `govulncheck` 零漏洞。详见[安全复核报告](docs/security-review.md)。
+> **版本说明 · 2026-12-16**　旧版 `v0.2.0-preview.1` 节点包已停用（新安装脚本会在注册前自动拒绝其摘要），请使用 **`0.2.0-preview.8`**（或 `:latest`）中央端镜像与 **`v0.2.0-preview.5`** 节点包：节点包内嵌核心已升级回官方 **`Xray-core v26.11.9`**（采用上游原生重写的 Shadowsocks-2022，彻底修复 `vless-in → ss2022-out` 空闲连接与内存泄漏；使用 Clash Verge / mihomo 连接 REALITY 节点时请在节点配置中启用 `reality-opts.support-x25519mlkem768: true`）；双端新增正常对端断开（`write_error`）过滤，不再因客户端中途断连误标「不完整」或误报「采集缺口」告警，同时保留崩溃排空核回收等真实采集缺口；中央端全站趋势图、今日/自定义时间筛选、点击下钻、节点今日/本月汇总、账期起止日期与用户到期日统一跟随浏览器本地时区；节点端支持**配置应用/重启零中断优雅热切换**（`SO_REUSEPORT` + `SIGUSR2` 排空 + 多 Epoch 统一流合并）；中央端内置 [Loyalsoldier/geoip](https://github.com/Loyalsoldier/geoip)、[lionsoul2014/ip2region](https://github.com/lionsoul2014/ip2region) 与 [Loyalsoldier/v2ray-rules-dat](https://github.com/Loyalsoldier/v2ray-rules-dat) 三库离线解析与安全自动更新；双端均基于 Go 1.27.5 且 `govulncheck` 零漏洞。详见[安全复核报告](docs/security-review.md)。
 
 面向自托管 Linux VPS 的 **Xray-core 节点管理、可视化配置与连接级流量分析平台**。
 
 核心目标是在连接尚未结束时，就能把同一用户从不同来源 IP 访问不同目标域名、服务和出口的真实上下行流量精确拆分清楚，并把配置版本加密托管、节点一键接入、套餐账期预测与运维告警收拢到一套轻量的自托管控制台中。
 
-- **技术栈**：Go 1.27.5+ · Vue 3 + TypeScript + Vite · ECharts · PostgreSQL 18 / SQLite · Xray-core `v26.6.27`
+- **技术栈**：Go 1.27.5+ · Vue 3 + TypeScript + Vite · ECharts · PostgreSQL 18 / SQLite · Xray-core `v26.11.9`
 - **目标平台**：Linux `amd64` / `arm64`
 - **两种部署形态**：中央控制台 + 多节点（Docker Compose + PostgreSQL），或独立单机单文件（内嵌 SQLite + Web + Xray-core，约 23 MiB，零数据库依赖）
 
@@ -15,7 +15,7 @@
 ## 核心特性
 
 ### 连接级流量计量与多维分析
-- **内核级精确观测**：通过 Go overlay 在 [Xray-core v26.6.27](https://github.com/XTLS/Xray-core/releases/tag/v26.6.27) 的分发与 Linux `splice` 路径植入计量观测点（[corepatch/](corepatch/)），支持活跃连接实时增量、关闭终值与本地持久化离线队列（`0600` 同步落盘，队列容量内补报，按代次和序号去重，未持久化窗口仍有丢失风险）。
+- **内核级精确观测**：通过 Go overlay 在 [Xray-core v26.11.9](https://github.com/XTLS/Xray-core/releases/tag/v26.11.9) 的分发与 Linux `splice` 路径植入计量观测点（[corepatch/](corepatch/)），支持活跃连接实时增量、关闭终值与本地持久化离线队列（`0600` 同步落盘，队列容量内补报，按代次和序号去重，未持久化窗口仍有丢失风险）。
 - **实时连接与选择性断连**：查看每个节点的活跃逻辑流、瞬时速率、来源/目标归属地与业务分类，支持针对单条 TCP 连接下发精准断开指令。
 - **多维交叉分析与离线 GeoIP / ip2region / GeoSite**：支持按节点、来源 IP、用户身份别名、域名、目标 IP、国家/地区、省市地区、运营商/组织、业务分类、服务、入站、出站等 20+ 维度交叉下钻与趋势图点击联动，概览与分析页内置纯 SVG 业务流量占比环形图、细分服务横条排行与可原地展开的来源 IP 流量排行卡片（附归属地与管理员备注）；支持 CSV 及脱敏 CSV 导出与分层保留压缩（分钟 / 小时 / 日）。内置原生 `geoip.dat`、`ip2region_v4.xdb`（兼容 v2/v3 IPv4 与 IPv6）与 `geosite.dat` 紧凑解析引擎，自动校验 `.sha256sum` / `ETag` 持久化入库并热更新，提供中国大陆省市+运营商、海外城市+组织标注与 60+ 社区域名分组兜底分类，适配只读根文件系统容器。
 - **多节点流量归属口径**：按节点角色（纯入口 `entry` / 纯中转 `relay` / 未设定 `unknown`）按时间生效拆分全网流量，不回溯改写历史账目，避免入口与中转重复计费。
@@ -63,7 +63,7 @@
 
 ### 方式一：部署中央控制台（Docker Compose）
 
-需要 Docker 与 Docker Compose 2.23.1+。镜像已发布至 Docker Hub（[`zhousj6/xray-nexus:latest`](https://hub.docker.com/r/zhousj6/xray-nexus/tags)，当前指向 `0.2.0-preview.7`，支持 `linux/amd64` 与 `linux/arm64`）。
+需要 Docker 与 Docker Compose 2.23.1+。镜像已发布至 Docker Hub（[`zhousj6/xray-nexus:latest`](https://hub.docker.com/r/zhousj6/xray-nexus/tags)，当前指向 `0.2.0-preview.8`，支持 `linux/amd64` 与 `linux/arm64`）。
 
 #### 方式 A：一行命令自动初始化（推荐，自动生成 4 组强随机密钥）
 
@@ -227,7 +227,7 @@ sudo systemctl enable --now xray-nexus.service
 │   ├── agent/          # 节点端二进制（supervise / agent / standalone panel）
 │   ├── migrate/        # 既有 Xray 离线预检与可恢复切换工具
 │   └── update/         # 主机端 Ed25519 签名校验与两阶段崩溃恢复更新工具
-├── corepatch/          # Xray-core v26.6.27 计量、splice 观测点与 Go 1.27.5 兼容补丁 Go overlay
+├── corepatch/          # Xray-core v26.11.9 计量、splice 观测点与 SIGUSR2 排空 Go overlay
 ├── internal/           # 中央存储/接口、计量、队列、托管、Xray 配置、账期、告警、分类、备份
 ├── web/                # Vue 3 + TypeScript 控制台前端与 Playwright 三视口回归套件
 ├── deploy/             # Docker Compose 模板、加固 systemd 单元与第三方声明

@@ -204,6 +204,8 @@ def verify():
         )
         tls = TLSFixture(stack, base)
         destination = [stack.enter_context(listen(HOST)) for _ in range(2)]
+        silent_dest = stack.enter_context(listen(HOST))
+        burst_dest = stack.enter_context(listen(HOST))
         server = stack.enter_context(
             socketserver.UnixStreamServer(str(base / "meter.sock"), helpers["Receiver"])
         )
@@ -219,7 +221,7 @@ def verify():
                     "ip": [HOST],
                     "port": str(dest.getsockname()[1]),
                 }
-                for dest in destination
+                for dest in (*destination, silent_dest, burst_dest)
             ]
         }
         ss, entry = port(), port()
@@ -254,6 +256,11 @@ def verify():
             base,
             "server",
             {
+                # Tight idle windows so reclaim tests finish fast, while still
+                # leaving ample margin for the initial live/closed reconciles.
+                "policy": {
+                    "levels": {"0": {"connIdle": 4, "uplinkOnly": 2, "downlinkOnly": 2}}
+                },
                 "inbounds": [
                     {
                         "tag": "entry",
@@ -312,6 +319,7 @@ def verify():
             conn.sendall(b"GET / HTTP/1.1\r\nHost: example.test\r\n\r\n")
             assert b"200 OK" in conn.recv(512)
         endpoints = {}
+        client0_port = 0
         for i, path in enumerate(["relay", "direct"]):
             local = port()
             source = "127.0.0." + str(i + 2)
@@ -359,6 +367,8 @@ def verify():
             peer = Endpoint(stack, local, destination[i], base, tls.ctx)
             peer.transfer([4096, 777][i], [1048593, 65537][i])
             endpoints[source] = peer, path
+            if i == 0:
+                client0_port = local
 
         def reconcile(closed):
             end = time.monotonic() + 7
@@ -404,6 +414,95 @@ def verify():
         for peer, _ in endpoints.values():
             peer.close()
         reconcile(True)
+
+        def socks_connect(target_port):
+            sock = socket.create_connection((HOST, client0_port), timeout=10)
+            sock.sendall(bytes([5, 1, 0]))
+            assert receive(sock, 2) == bytes([5, 0])
+            sock.sendall(
+                bytes([5, 1, 0, 1])
+                + socket.inet_aton(HOST)
+                + struct.pack("!H", target_port)
+            )
+            assert receive(sock, 10)[:2] == bytes([5, 0])
+            return sock
+
+        def wait_ended(target_port, outbound, limit):
+            # Batches may still hold flows from earlier checks; track only the
+            # flow of this target until it reports its final sample.
+            end = time.monotonic() + limit
+            while time.monotonic() < end:
+                try:
+                    data = json.loads(server.events.get(timeout=1))
+                except queue.Empty:
+                    continue
+                for s in data["flows"]:
+                    if (
+                        s.get("target_port") == target_port
+                        and s.get("outbound") == outbound
+                        and s.get("ended_ms")
+                    ):
+                        return s
+            raise AssertionError(("flow did not end", target_port))
+
+        # A silent destination never writes; the vless -> ss2022 relay flow must
+        # still be reclaimed by the idle policy and end clean (v26.6.27
+        # singbridge leak regression).
+        silent_port = silent_dest.getsockname()[1]
+
+        def hold_silent():
+            try:
+                conn = silent_dest.accept()[0]
+            except OSError:
+                return
+            stack.callback(conn.close)
+            try:
+                conn.recv(4096)  # block without writing until the relay closes
+            except OSError:
+                pass
+
+        threading.Thread(target=hold_silent, daemon=True).start()
+        sock = socks_connect(silent_port)
+        sock.sendall(b"x" * 64)
+        flow = wait_ended(silent_port, "relay", 12)
+        assert flow["ended_ms"] > 0
+        assert flow["downlink"] == 0
+        assert not flow.get("partial")
+        sock.close()
+        print("PASS Vision ss2022 idle reclaim")
+
+        # Flooding downlink and abruptly resetting the client mid-flow must end
+        # the flow without a partial flag: peer-initiated closes are not
+        # accounting gaps and failed buffers are simply not counted.
+        burst_port = burst_dest.getsockname()[1]
+
+        def burst_serve():
+            try:
+                conn = burst_dest.accept()[0]
+            except OSError:
+                return
+            stack.callback(conn.close)
+            try:
+                while True:
+                    conn.sendall(b"D" * 32768)
+            except OSError:
+                pass
+
+        threading.Thread(target=burst_serve, daemon=True).start()
+        sock = socks_connect(burst_port)
+        sock.sendall(b"GET")
+        got = 0
+        while got < 16384:
+            part = sock.recv(65536)
+            assert part, "EOF before burst reset"
+            got += len(part)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        sock.close()
+        flow = wait_ended(burst_port, "relay", 10)
+        assert flow["ended_ms"] > 0
+        assert flow["downlink"] > 0
+        assert not flow.get("partial")
+        print("PASS Vision abrupt close non-partial")
 
 
 if __name__ == "__main__":

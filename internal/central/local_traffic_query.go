@@ -418,7 +418,7 @@ func (s *localServer) analyzeLocal(ctx context.Context, f filter) (analysisResul
 			result.Rows[i].Share = float64(r.value(f.Metric)) / float64(denominator)
 		}
 	}
-	gapsQuery := `SELECT count(*) FROM traffic_gaps WHERE observed_ms>=? AND observed_ms<?`
+	gapsQuery := `SELECT count(*) FROM traffic_gaps WHERE reason<>'write_error' AND observed_ms>=? AND observed_ms<?`
 	gapsArgs := []any{f.Start.UnixMilli(), f.End.UnixMilli()}
 	if nodeFilter := f.Values["node"]; nodeFilter != "" {
 		gapsQuery += ` AND node_id=?`
