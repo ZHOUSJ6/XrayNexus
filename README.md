@@ -1,6 +1,6 @@
 # Xray Nexus
 
-> **节点包与中央端 · 2026-12-24**　[Linux 节点包 `v0.2.0-preview.6`](https://github.com/ZHOUSJ6/XrayNexus/releases/tag/v0.2.0-preview.6) 支持统一用户身份上报和增量计量。中央端 `0.2.0-preview.17` 的来源 IP 和域名排行显示用户名，可逐页查看其余条目。新节点通过面板一键安装。已有节点请按[节点升级说明](docs/node.md#已有节点升级)操作，保留原配置和密钥。
+> **节点包与中央端 · 2026-12-24**　[Linux 节点包 `v0.2.0-preview.7`](https://github.com/ZHOUSJ6/XrayNexus/releases/tag/v0.2.0-preview.7) 支持自动上报本机网卡公网 IP（`X-Nexus-Public-IP`）、统一用户身份上报与增量计量。中央端 `0.2.0-preview.18` 支持空对外地址自动填入节点公网 IP、Xray 入站常用模板与出站分享链接导入、配置「保存并应用」、统一用户自动同步及精简订阅/节点设置/TOTP 本地二维码。新节点通过面板一键安装。已有节点请按[节点升级说明](docs/node.md#已有节点升级)操作，保留原配置和密钥。
 
 > **控制台精简 · 2026-12-21**　中央端 `0.2.0-preview.16` 合并概览与多维分析的流量排行，明细直接显示用户名。配置页统一用户管理和可视化新增入口，系统页合并审计记录。动态订阅支持[按服务端 GeoIP 添加国家或地区旗帜](docs/node.md#订阅分流与节点选择)，修复 `vless-in` 被误标为印度的问题。
 
@@ -76,7 +76,7 @@
 
 ### 方式一：部署中央控制台（Docker Compose）
 
-需要 Docker 与 Docker Compose 2.23.1+。[Docker Hub 镜像](https://hub.docker.com/r/zhousj6/xray-nexus/tags) `zhousj6/xray-nexus:0.2.0-preview.17` 支持 `linux/amd64` 与 `linux/arm64`。本次未移动 `latest`，请使用固定版本或[清单摘要](docs/docker.md#配置与运维)。
+需要 Docker 与 Docker Compose 2.23.1+。[Docker Hub 镜像](https://hub.docker.com/r/zhousj6/xray-nexus/tags) `zhousj6/xray-nexus:0.2.0-preview.18` 支持 `linux/amd64` 与 `linux/arm64`。本次未移动 `latest`，请使用固定版本或[清单摘要](docs/docker.md#配置与运维)。
 
 #### 方式 A：一行命令自动初始化（推荐，自动生成 4 组强随机密钥）
 
@@ -86,7 +86,7 @@
   umask 077
   mkdir xray-nexus
   cd xray-nexus
-  image=zhousj6/xray-nexus:0.2.0-preview.17
+  image=zhousj6/xray-nexus:0.2.0-preview.18
   docker pull "$image"
   docker run --rm --network none "$image" compose > compose.yaml
   docker run --rm --network none "$image" init-env > .env
@@ -136,7 +136,7 @@ services:
       retries: 12
       start_period: 10s
   server:
-    image: ${NEXUS_IMAGE:-zhousj6/xray-nexus:0.2.0-preview.17}
+    image: ${NEXUS_IMAGE:-zhousj6/xray-nexus:0.2.0-preview.18}
     restart: unless-stopped
     depends_on:
       postgres:

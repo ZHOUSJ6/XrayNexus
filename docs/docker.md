@@ -91,13 +91,13 @@
 
 升级时核对目标版本说明与 Compose 差异，在 `.env` 设置明确的 `NEXUS_IMAGE`，执行 `docker compose pull server` 和 `docker compose up -d --wait`。若新版本更改了表结构，回退应恢复匹配旧版的备份到独立数据库，确认数据后再切换。不要直接降级 PostgreSQL 数据卷。
 
-从中央端 `0.2.0-preview.9` 至 `0.2.0-preview.16` 中的任一版本升级到 `0.2.0-preview.17`（迁移号 18），可将 [upgrade-central.sh](../scripts/upgrade-central.sh) 保存到部署服务器，在含 `.env` 和 `compose.yaml` 的部署目录运行以下命令。需要 Bash、flock，并确保 Compose 的 server 镜像引用 `NEXUS_IMAGE`。
+从中央端 `0.2.0-preview.9` 至 `0.2.0-preview.17` 中的任一版本升级到 `0.2.0-preview.18`（迁移号 18），可将 [upgrade-central.sh](../scripts/upgrade-central.sh) 保存到部署服务器，在含 `.env` 和 `compose.yaml` 的部署目录运行以下命令。需要 Bash、flock，并确保 Compose 的 server 镜像引用 `NEXUS_IMAGE`。
 
 ```sh
-bash ./upgrade-central.sh sha256:46d4332a49fadbcef732b91470c7f52b5adbcf6feb2bfef606cc53e399d6ddd8
+bash ./upgrade-central.sh sha256:8b4db08086c2f863b38e4fa51b43f30d59a27bcfd8b2e599173f81d69711bee6
 ```
 
-脚本先给正在运行的旧镜像 ID 加本地标签，在 `backup/preview17.*` 备份配置并用 pg_restore 读取完整转储。切换仅重建 server。若切换或健康检查失败，脚本尝试用本地标签回滚并核对旧镜像 ID。请保密备份目录并保留回滚镜像，避免使用会变动的 `latest` 回退。
+脚本先给正在运行的旧镜像 ID 加本地标签，在 `backup/preview18.*` 备份配置并用 pg_restore 读取完整转储。切换仅重建 server。若切换或健康检查失败，脚本尝试用本地标签回滚并核对旧镜像 ID。请保密备份目录并保留回滚镜像，避免使用会变动的 `latest` 回退。
 
 仅升级中央端无需重启节点。若旧节点使用 `v0.2.0-preview.5` 且需统一用户匹配，请单独[升级节点程序](node.md#已有节点升级)。中央端重建后需重新登录控制台。概览排行和多维分析会沿用相同的节点和时间范围。使用 Clash Verge 时，刷新原远程订阅即可取得[精简的 Mihomo 配置](node.md#订阅分流与节点选择)。首次切换后建议手动更新一次 GeoSite 和 GeoIP。
 

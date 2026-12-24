@@ -249,3 +249,7 @@ Clash Verge 2.6.0 在线导入 `.14` 的 7,386,315 字节订阅时报告 `length
 [Docker Hub](https://hub.docker.com/r/zhousj6/xray-nexus/tags) 固定标签 `zhousj6/xray-nexus:0.2.0-preview.17` 的多平台清单摘要为 `sha256:46d4332a49fadbcef732b91470c7f52b5adbcf6feb2bfef606cc53e399d6ddd8`。两个架构从仓库回拉的程序均与本地测试程序逐字节一致，Docker 的 `latest` 摘要未变。两种架构均通过 Docker 冒烟、一键接入及 1366、390 和 320 像素控制台回归。ARM64 另验证加密备份和独立恢复。迁移号仍为 18。[升级说明](docker.md#配置与运维)使用发布清单摘要。
 
 在隔离 Compose 项目中从 `0.2.0-preview.16` 升级，脚本完成备份与恢复可读性检查，切换后健康检查、原有流量和审计记录复查均通过，PostgreSQL 容器 ID 未变。此次演练在 macOS 上用系统文件锁代替 Linux 的 flock 命令，未操作生产服务。
+
+## 2026-12-24 · 中央端 `0.2.0-preview.18` 双架构发布与节点 `v0.2.0-preview.7`
+
+[Docker Hub](https://hub.docker.com/r/zhousj6/xray-nexus/tags) 固定标签 `zhousj6/xray-nexus:0.2.0-preview.18` 的多平台清单摘要为 `sha256:8b4db08086c2f863b38e4fa51b43f30d59a27bcfd8b2e599173f81d69711bee6`（`linux/amd64`：`sha256:9315f364ce1008b80a40b49fd057dd86fd6cbe303c72818e1eb70613c6f3c98c`；`linux/arm64`：`sha256:260059e6fa2d672bf2895a08479774329b620e90b86fd0d70484f66c7e92ae51`），`latest` 未变动，迁移号仍为 18。发布前已通过全包与单机模式 Go 竞态测试、隔离 PostgreSQL 公网 IP 自动填充用例、前端构建与隐身静态资源双构建校验、`outboundLink` 7/7 单元测试、Docker 完整冒烟及 1366/390/320px 控制台回归。节点包标签 `v0.2.0-preview.7` 由 GitHub Actions `release-node.yml` 自动构建 AMD64/ARM64 并执行 `govulncheck` 后发布。

@@ -6,7 +6,7 @@
 
 ## 构建与测试
 
-工具为 Go 1.27.5 或更高版本、Git、Python 3.10+、Docker Compose、Node 24 和 npm。下例使用构建机架构，可显式指定 `GOARCH=amd64` 或 `GOARCH=arm64`。Linux 代理核心固定为 [Xray-core v26.11.9](https://github.com/XTLS/Xray-core/tree/676eaf66f8f05d4d558ee7a74b4736623d3feeb9)（原生 Shadowsocks-2022，无旧版 `singbridge` 空闲连接泄漏；第三方 REALITY 客户端如 Clash Verge / mihomo 需启用 `support-x25519mlkem768: true`）。脚本校验干净提交，以 Go overlay 加入计量观测点与 `SIGUSR2` 优雅排空支持，使用 [xray.mod](../corepatch/xray.mod) 和 [xray.sum](../corepatch/xray.sum) 固定零已知漏洞的本地依赖补丁版本，退出时移除临时目录。可设置 `XRAY_SOURCE` 为指定提交的干净检出目录。[节点发布页](https://github.com/ZHOUSJ6/XrayNexus/releases/tag/v0.2.0-preview.6)提供 Linux AMD64 和 ARM64 二进制包、校验清单与源码。内嵌核心使用[上游 MPL 2.0 许可](https://github.com/XTLS/Xray-core/blob/676eaf66f8f05d4d558ee7a74b4736623d3feeb9/LICENSE)，修改见 [corepatch](../corepatch) 和 [meter](../internal/meter)。
+工具为 Go 1.27.5 或更高版本、Git、Python 3.10+、Docker Compose、Node 24 和 npm。下例使用构建机架构，可显式指定 `GOARCH=amd64` 或 `GOARCH=arm64`。Linux 代理核心固定为 [Xray-core v26.11.9](https://github.com/XTLS/Xray-core/tree/676eaf66f8f05d4d558ee7a74b4736623d3feeb9)（原生 Shadowsocks-2022，无旧版 `singbridge` 空闲连接泄漏；第三方 REALITY 客户端如 Clash Verge / mihomo 需启用 `support-x25519mlkem768: true`）。脚本校验干净提交，以 Go overlay 加入计量观测点与 `SIGUSR2` 优雅排空支持，使用 [xray.mod](../corepatch/xray.mod) 和 [xray.sum](../corepatch/xray.sum) 固定零已知漏洞的本地依赖补丁版本，退出时移除临时目录。可设置 `XRAY_SOURCE` 为指定提交的干净检出目录。[节点发布页](https://github.com/ZHOUSJ6/XrayNexus/releases/tag/v0.2.0-preview.7)提供 Linux AMD64 和 ARM64 二进制包、校验清单与源码。内嵌核心使用[上游 MPL 2.0 许可](https://github.com/XTLS/Xray-core/blob/676eaf66f8f05d4d558ee7a74b4736623d3feeb9/LICENSE)，修改见 [corepatch](../corepatch) 和 [meter](../internal/meter)。
 
 ```sh
 set -eu
@@ -72,10 +72,10 @@ NEXUS_METER_SOCKET="$PWD/state/meter.sock" NEXUS_USER_KEY_FILE="$PWD/user.key" \
 
 ## 已有节点升级
 
-`v0.2.0-preview.6` 是首个支持统一用户身份上报的 GitHub 节点包。中央端和节点包的版本号分别递增。建议先使用中央端 `0.2.0-preview.17`。已有 `0.2.0-preview.16` 中央端也支持用户匹配。节点上显示的 Xray 核心版本 `26.11.9` 无法区分这两版节点包。
+`v0.2.0-preview.7` 在 `v0.2.0-preview.6` 的统一用户身份上报与增量计量基础上，新增节点端本机公网 IP 检测上报（`X-Nexus-Public-IP`）。中央端和节点包的版本号分别递增。建议先使用中央端 `0.2.0-preview.18`（旧节点不升级亦可由中央端通过连接来源或反代头自动补齐空的对外地址）。节点上显示的 Xray 核心版本 `26.11.9` 无法区分这几版节点包。
 
 1. 已用一键脚本接入的节点无需重新注册。保留 `/etc/xray-nexus` 和 `/var/lib/xray-nexus` 下的配置、令牌、密钥和计量队列。备份原程序和状态，分别妥善保管。在维护窗口进行下一步，重启托管服务会中断现有连接。
-2. 从[固定版本发布页](https://github.com/ZHOUSJ6/XrayNexus/releases/tag/v0.2.0-preview.6)下载 `SHA256SUMS` 和对应程序。x86_64 选 `nexus-node-linux-amd64`，aarch64 选 `nexus-node-linux-arm64`。核对来源与 SHA-256 后，将程序以 root 所有、权限 0755 写入 `/opt/xray-nexus/` 下的临时文件，再在同一目录原子替换 `nexus-node`。
+2. 从[固定版本发布页](https://github.com/ZHOUSJ6/XrayNexus/releases/tag/v0.2.0-preview.7)下载 `SHA256SUMS` 和对应程序。x86_64 选 `nexus-node-linux-amd64`，aarch64 选 `nexus-node-linux-arm64`。核对来源与 SHA-256 后，将程序以 root 所有、权限 0755 写入 `/opt/xray-nexus/` 下的临时文件，再在同一目录原子替换 `nexus-node`。
 3. 依次重启 `xray-nexus-agent.service` 和 `xray-nexus.service`。用户身份由后者上报。只重启 Agent 或在面板重启 Xray 核心，原托管进程仍会运行。
 4. 确认两个服务正常，核对「配置 → Xray 配置」中的运行版本，再刷新「用户管理」展开对应用户。绿勾表示已关联节点上报的用户标识。订阅能够导出和用户标识已关联是两项独立检查。无需产生新流量或重新签发订阅。若升级失败，恢复备份的旧程序并重启这两个服务。
 
