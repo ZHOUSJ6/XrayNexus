@@ -17,6 +17,13 @@ import {
 import ModalDrawer from './ModalDrawer.vue'
 import ConfigInsert from './ConfigInsert.vue'
 import { api, generateCredential, isUnsafeNumber, type Edit } from '../lib/api'
+import {
+  buildOutboundEntry,
+  parseOutboundLink,
+  uniqueTag,
+  type OutboundProtocol,
+  type ParsedOutboundLink,
+} from '../lib/outboundLink'
 
 const props = defineProps<{
   document?: Record<string, unknown>
@@ -787,15 +794,160 @@ const newInSecret = ref('')
 const newInEmail = ref('')
 const newInMethod = ref('2022-blake3-aes-128-gcm')
 const newInPath = ref('/')
+const newInCertFile = ref('')
+const newInKeyFile = ref('')
 const newInRealityTarget = ref('www.microsoft.com:443')
 const newInRealitySni = ref('www.microsoft.com')
 const newInRealityKey = ref('')
 const newInRealitySid = ref('')
 const newInRealityPub = ref('')
 const realityGenBusy = ref(false)
+const presetBusy = ref(false)
+const activePreset = ref('')
 const newInErr = ref('')
+let presetSeq = 0
+
+interface InboundPreset {
+  id: string
+  label: string
+  desc: string
+  tag: string
+  proto: 'vless' | 'trojan' | 'shadowsocks'
+  listen: string
+  port: number
+  network: 'tcp' | 'ws' | 'xhttp' | 'grpc'
+  security: 'none' | 'tls' | 'reality'
+  method?: string
+  path?: string
+  realityTarget?: string
+  realitySni?: string
+}
+
+const INBOUND_PRESETS: InboundPreset[] = [
+  {
+    id: 'vless-reality-vision',
+    label: 'VLESS + REALITY',
+    desc: 'TCP Vision · 推荐',
+    tag: 'vless-reality',
+    proto: 'vless',
+    listen: '0.0.0.0',
+    port: 443,
+    network: 'tcp',
+    security: 'reality',
+    realityTarget: 'www.microsoft.com:443',
+    realitySni: 'www.microsoft.com',
+  },
+  {
+    id: 'vless-xhttp-reality',
+    label: 'VLESS + XHTTP',
+    desc: 'XHTTP + REALITY',
+    tag: 'vless-xhttp',
+    proto: 'vless',
+    listen: '0.0.0.0',
+    port: 443,
+    network: 'xhttp',
+    security: 'reality',
+    path: '/xhttp',
+    realityTarget: 'www.microsoft.com:443',
+    realitySni: 'www.microsoft.com',
+  },
+  {
+    id: 'ss-2022',
+    label: 'Shadowsocks 2022',
+    desc: 'AES-128-GCM 落地/直连',
+    tag: 'ss-2022',
+    proto: 'shadowsocks',
+    listen: '0.0.0.0',
+    port: 8388,
+    network: 'tcp',
+    security: 'none',
+    method: '2022-blake3-aes-128-gcm',
+  },
+  {
+    id: 'vless-ws-proxy',
+    label: 'VLESS + WS 反代',
+    desc: '127.0.0.1 前置反代',
+    tag: 'vless-ws',
+    proto: 'vless',
+    listen: '127.0.0.1',
+    port: 10000,
+    network: 'ws',
+    security: 'none',
+    path: '/ws',
+  },
+  {
+    id: 'trojan-tls',
+    label: 'Trojan + TLS',
+    desc: '经典 TLS 入站',
+    tag: 'trojan-tls',
+    proto: 'trojan',
+    listen: '0.0.0.0',
+    port: 443,
+    network: 'tcp',
+    security: 'tls',
+  },
+]
+
+function pickFreeInboundPort(preferred: number): number {
+  const used = new Set(inbounds.value.map((i) => Number(i.port)).filter((p) => Number.isInteger(p) && p > 0))
+  if (!used.has(preferred)) return preferred
+  for (let p = preferred === 443 ? 8443 : preferred + 1; p <= 65535; p++) {
+    if (!used.has(p)) return p
+  }
+  return preferred
+}
+
+async function applyInboundPreset(preset: InboundPreset) {
+  const seq = ++presetSeq
+  activePreset.value = preset.id
+  newInTag.value = uniqueTag(preset.tag, inboundTags.value)
+  newInProto.value = preset.proto
+  newInListen.value = preset.listen
+  newInPort.value = pickFreeInboundPort(preset.port)
+  newInNetwork.value = preset.network
+  newInSecurity.value = preset.security
+  newInMethod.value = preset.method || '2022-blake3-aes-128-gcm'
+  newInPath.value = preset.path || '/'
+  newInCertFile.value = ''
+  newInKeyFile.value = ''
+  newInRealityTarget.value = preset.realityTarget || 'www.microsoft.com:443'
+  newInRealitySni.value = preset.realitySni || 'www.microsoft.com'
+  newInSecret.value = ''
+  newInRealityKey.value = ''
+  newInRealitySid.value = ''
+  newInRealityPub.value = ''
+  newInErr.value = ''
+
+  presetBusy.value = true
+  try {
+    const tasks: Promise<void>[] = [
+      generateCredential(preset.proto, newInMethod.value).then((v) => {
+        if (seq === presetSeq && addInModal.value) newInSecret.value = v
+      }),
+    ]
+    if (preset.security === 'reality') {
+      tasks.push(
+        api<{ private_key: string; public_key: string; short_id: string }>('keygen', { kind: 'reality' }).then((res) => {
+          if (seq === presetSeq && addInModal.value) {
+            newInRealityKey.value = res.private_key || ''
+            newInRealityPub.value = res.public_key || ''
+            newInRealitySid.value = res.short_id || ''
+          }
+        }),
+      )
+    }
+    await Promise.all(tasks)
+  } catch (e) {
+    if (seq === presetSeq) newInErr.value = (e as Error).message
+  } finally {
+    if (seq === presetSeq) presetBusy.value = false
+  }
+}
 
 function openAddInbound() {
+  presetSeq++
+  activePreset.value = ''
+  presetBusy.value = false
   newInTag.value = ''
   newInProto.value = 'vless'
   newInListen.value = '127.0.0.1'
@@ -806,6 +958,8 @@ function openAddInbound() {
   newInEmail.value = ''
   newInMethod.value = '2022-blake3-aes-128-gcm'
   newInPath.value = '/'
+  newInCertFile.value = ''
+  newInKeyFile.value = ''
   newInRealityKey.value = ''
   newInRealitySid.value = ''
   newInRealityPub.value = ''
@@ -891,7 +1045,14 @@ function submitNewInbound() {
     if (newInNetwork.value === 'ws') stream.wsSettings = { path: newInPath.value.trim() || '/' }
     else if (newInNetwork.value === 'xhttp') stream.xhttpSettings = { path: newInPath.value.trim() || '/' }
     else if (newInNetwork.value === 'grpc') stream.grpcSettings = { serviceName: newInPath.value.replace(/^\/+/, '') || 'grpc' }
-    if (newInSecurity.value === 'reality') {
+    if (newInSecurity.value === 'tls') {
+      const certFile = newInCertFile.value.trim()
+      const keyFile = newInKeyFile.value.trim()
+      if (certFile || keyFile) {
+        if (!certFile || !keyFile) return (newInErr.value = 'TLS 证书路径和私钥路径需同时填写')
+        stream.tlsSettings = { certificates: [{ certificateFile: certFile, keyFile }] }
+      }
+    } else if (newInSecurity.value === 'reality') {
       if (!newInRealityKey.value.trim()) return (newInErr.value = 'REALITY 需要填写或随机生成 X25519 私钥')
       const sid = newInRealitySid.value.trim()
       stream.realitySettings = {
@@ -912,9 +1073,24 @@ function submitNewInbound() {
 }
 
 // ==================== CREATE OUTBOUND MODAL ====================
+const SS_METHODS = [
+  '2022-blake3-aes-128-gcm',
+  '2022-blake3-aes-256-gcm',
+  '2022-blake3-chacha20-poly1305',
+  'aes-128-gcm',
+  'aes-256-gcm',
+  'chacha20-ietf-poly1305',
+  'xchacha20-ietf-poly1305',
+  'none',
+]
+
 const addOutModal = ref(false)
+const newOutLink = ref('')
+const newOutLinkInfo = ref<string[]>([])
+const newOutLinkWarns = ref<string[]>([])
+const newOutExtras = ref<Partial<ParsedOutboundLink> | undefined>()
 const newOutTag = ref('')
-const newOutProto = ref<'freedom' | 'blackhole' | 'vless' | 'trojan' | 'shadowsocks' | 'socks' | 'http'>('freedom')
+const newOutProto = ref<OutboundProtocol>('freedom')
 const newOutAddr = ref('')
 const newOutPort = ref(443)
 const newOutSecret = ref('')
@@ -922,7 +1098,17 @@ const newOutMethod = ref('2022-blake3-aes-128-gcm')
 const newOutChain = ref('')
 const newOutErr = ref('')
 
+const ssMethodOptions = computed(() =>
+  newOutMethod.value && !SS_METHODS.includes(newOutMethod.value)
+    ? [newOutMethod.value, ...SS_METHODS]
+    : SS_METHODS,
+)
+
 function openAddOutbound() {
+  newOutLink.value = ''
+  newOutLinkInfo.value = []
+  newOutLinkWarns.value = []
+  newOutExtras.value = undefined
   newOutTag.value = ''
   newOutProto.value = 'freedom'
   newOutAddr.value = ''
@@ -934,37 +1120,84 @@ function openAddOutbound() {
   addOutModal.value = true
 }
 
+function clearImportedOutboundExtras() {
+  newOutExtras.value = undefined
+  newOutLinkInfo.value = []
+  newOutLinkWarns.value = []
+}
+
+function onOutboundProtoChange() {
+  if (newOutExtras.value && newOutExtras.value.protocol !== newOutProto.value) {
+    clearImportedOutboundExtras()
+  }
+}
+
+function importOutboundLink(raw?: string) {
+  newOutErr.value = ''
+  const text = (raw ?? newOutLink.value).trim()
+  if (!text) return (newOutErr.value = '请粘贴 ss://、vless://、vmess://、trojan:// 等分享链接')
+  try {
+    const parsed = parseOutboundLink(text)
+    newOutTag.value = uniqueTag(parsed.tag, outboundTags.value)
+    newOutProto.value = parsed.protocol
+    newOutAddr.value = parsed.address
+    newOutPort.value = parsed.port
+    newOutSecret.value = parsed.secret
+    if (parsed.method) newOutMethod.value = parsed.method
+    newOutExtras.value = parsed
+    newOutLinkInfo.value = parsed.summary
+    newOutLinkWarns.value = parsed.warnings
+    newOutLink.value = ''
+  } catch (e) {
+    newOutErr.value = (e as Error).message
+  }
+}
+
+function onOutboundLinkPaste(ev: ClipboardEvent) {
+  const pasted = ev.clipboardData?.getData('text')?.trim()
+  if (pasted && /^[a-z0-9]+:\/\//i.test(pasted)) {
+    ev.preventDefault()
+    importOutboundLink(pasted)
+  }
+}
+
 function submitNewOutbound() {
   newOutErr.value = ''
   const tag = newOutTag.value.trim()
   if (!tag) return (newOutErr.value = '请填写出站标签')
   if (outboundTags.value.has(tag)) return (newOutErr.value = `出站标签「${tag}」已存在`)
 
-  let settings: Record<string, unknown> = {}
-  if (['vless', 'trojan', 'shadowsocks', 'socks', 'http'].includes(newOutProto.value)) {
-    const addr = newOutAddr.value.trim()
+  const proto = newOutProto.value
+  const addr = newOutAddr.value.trim()
+  const secret = newOutSecret.value.trim()
+  const method = newOutMethod.value.trim()
+
+  if (['vless', 'vmess', 'trojan', 'shadowsocks', 'socks', 'http'].includes(proto)) {
     if (!addr) return (newOutErr.value = '请填写目标服务器地址')
     if (!Number.isInteger(newOutPort.value) || newOutPort.value < 1 || newOutPort.value > 65535) {
       return (newOutErr.value = '端口需在 1–65535 之间')
     }
-    if (newOutProto.value === 'vless') {
-      if (!newOutSecret.value.trim()) return (newOutErr.value = '请填写 VLESS 用户 UUID')
-      settings = { vnext: [{ address: addr, port: newOutPort.value, users: [{ id: newOutSecret.value.trim(), encryption: 'none' }] }] }
-    } else if (newOutProto.value === 'trojan') {
-      if (!newOutSecret.value.trim()) return (newOutErr.value = '请填写 Trojan 密码')
-      settings = { servers: [{ address: addr, port: newOutPort.value, password: newOutSecret.value.trim() }] }
-    } else if (newOutProto.value === 'shadowsocks') {
-      if (!newOutSecret.value.trim()) return (newOutErr.value = '请填写 Shadowsocks 密钥')
-      settings = { servers: [{ address: addr, port: newOutPort.value, method: newOutMethod.value.trim(), password: newOutSecret.value.trim() }] }
-    } else {
-      settings = { servers: [{ address: addr, port: newOutPort.value }] }
+    if ((proto === 'vless' || proto === 'vmess') && !secret) {
+      return (newOutErr.value = `请填写 ${proto.toUpperCase()} 用户 UUID`)
+    }
+    if (proto === 'trojan' && !secret) return (newOutErr.value = '请填写 Trojan 密码')
+    if (proto === 'shadowsocks') {
+      if (!method) return (newOutErr.value = '请选择 Shadowsocks 加密算法')
+      if (!secret) return (newOutErr.value = '请填写 Shadowsocks 密钥')
     }
   }
 
-  const entry: Record<string, unknown> = { tag, protocol: newOutProto.value, settings }
-  if (newOutChain.value) {
-    entry.streamSettings = { sockopt: { dialerProxy: newOutChain.value } }
-  }
+  const extras = newOutExtras.value?.protocol === proto ? newOutExtras.value : undefined
+  const entry = buildOutboundEntry({
+    tag,
+    protocol: proto,
+    address: addr,
+    port: newOutPort.value,
+    secret,
+    method,
+    chainTag: newOutChain.value,
+    extras,
+  })
 
   const edit: Edit = Array.isArray(props.document?.outbounds)
     ? { op: 'add', path: ['outbounds', '-'], value: entry }
@@ -1540,8 +1773,27 @@ onBeforeUnmount(() => {
       v-if="addInModal"
       drawer
       title="新建入站"
+      subtitle="可选用常用模板自动生成密钥，再按需调整端口与参数"
       @close="addInModal = false"
     >
+      <div class="field" style="margin-bottom: 12px">
+        <span class="field-label">常用配置模板（点击一键填入并生成随机密钥）</span>
+        <div class="preset-grid">
+          <button
+            v-for="p in INBOUND_PRESETS"
+            :key="p.id"
+            type="button"
+            class="preset-chip"
+            :class="{ active: activePreset === p.id }"
+            :disabled="presetBusy"
+            @click="applyInboundPreset(p)"
+          >
+            <strong>{{ p.label }}</strong>
+            <span>{{ p.desc }}</span>
+          </button>
+        </div>
+      </div>
+
       <div class="form-grid">
         <div class="field">
           <label class="field-label" for="ci-tag">入站标签 (tag)</label>
@@ -1594,6 +1846,16 @@ onBeforeUnmount(() => {
             <label class="field-label">{{ newInNetwork === 'grpc' ? 'gRPC ServiceName' : '传输路径 (path)' }}</label>
             <input v-model="newInPath" class="input mono" />
           </div>
+          <template v-if="newInSecurity === 'tls'">
+            <div class="field">
+              <label class="field-label">TLS 证书路径（可选）</label>
+              <input v-model="newInCertFile" class="input mono" placeholder="/etc/ssl/certs/fullchain.pem" />
+            </div>
+            <div class="field">
+              <label class="field-label">TLS 私钥路径（可选）</label>
+              <input v-model="newInKeyFile" class="input mono" placeholder="/etc/ssl/private/privkey.pem" />
+            </div>
+          </template>
           <template v-if="newInSecurity === 'reality'">
             <div class="field">
               <label class="field-label">握手目标 (target)</label>
@@ -1659,7 +1921,7 @@ onBeforeUnmount(() => {
 
       <template #footer>
         <button class="btn" @click="addInModal = false">取消</button>
-        <button class="btn-primary" :disabled="busy" @click="submitNewInbound">添加入站</button>
+        <button class="btn-primary" :disabled="busy || presetBusy" @click="submitNewInbound">添加入站</button>
       </template>
     </ModalDrawer>
 
@@ -1668,9 +1930,35 @@ onBeforeUnmount(() => {
       v-if="addOutModal"
       drawer
       title="新建出站"
-      subtitle="支持直连、拦截与上游代理中转，创建后可自由连线或串联"
+      subtitle="支持直连、拦截、手动配置或直接导入 ss:// / vless:// / vmess:// / trojan:// 链接"
       @close="addOutModal = false"
     >
+      <div class="field import-box">
+        <label class="field-label" for="co-link">从分享链接导入（粘贴自动解析）</label>
+        <div class="toolbar" style="gap: 6px">
+          <input
+            id="co-link"
+            v-model="newOutLink"
+            type="password"
+            autocomplete="off"
+            class="input mono"
+            style="flex: 1"
+            placeholder="ss://... 或 vless:// / vmess:// / trojan:// / socks://"
+            @paste="onOutboundLinkPaste"
+            @keyup.enter="importOutboundLink()"
+          />
+          <button type="button" class="btn btn-sm" @click="importOutboundLink()">解析填入</button>
+        </div>
+        <div v-if="newOutLinkInfo.length" class="pills" style="margin-top: 4px">
+          <span class="tag ok">已解析链接</span>
+          <span v-for="(item, idx) in newOutLinkInfo" :key="idx" class="tag mono">{{ item }}</span>
+          <button type="button" class="btn-ghost btn-sm" @click="clearImportedOutboundExtras">清除传输参数</button>
+        </div>
+        <div v-for="(w, idx) in newOutLinkWarns" :key="idx" class="banner warn" style="margin-top: 4px">
+          <span>{{ w }}</span>
+        </div>
+      </div>
+
       <div class="form-grid">
         <div class="field">
           <label class="field-label" for="co-tag">出站标签 (tag)</label>
@@ -1678,18 +1966,19 @@ onBeforeUnmount(() => {
         </div>
         <div class="field">
           <label class="field-label" for="co-proto">协议</label>
-          <select id="co-proto" v-model="newOutProto" class="select" style="width: 100%">
+          <select id="co-proto" v-model="newOutProto" class="select" style="width: 100%" @change="onOutboundProtoChange">
             <option value="freedom">freedom（直连）</option>
             <option value="blackhole">blackhole（拦截）</option>
             <option value="shadowsocks">Shadowsocks（中转/落地）</option>
             <option value="vless">VLESS（中转/落地）</option>
+            <option value="vmess">VMess（中转/落地）</option>
             <option value="trojan">Trojan（中转/落地）</option>
             <option value="socks">SOCKS5 上游</option>
             <option value="http">HTTP 上游</option>
           </select>
         </div>
 
-        <template v-if="['vless', 'trojan', 'shadowsocks', 'socks', 'http'].includes(newOutProto)">
+        <template v-if="['vless', 'vmess', 'trojan', 'shadowsocks', 'socks', 'http'].includes(newOutProto)">
           <div class="field">
             <label class="field-label" for="co-addr">上游地址</label>
             <input id="co-addr" v-model="newOutAddr" class="input mono" placeholder="relay.example.com" />
@@ -1701,17 +1990,14 @@ onBeforeUnmount(() => {
           <div v-if="newOutProto === 'shadowsocks'" class="field span-2">
             <label class="field-label">加密算法</label>
             <select v-model="newOutMethod" class="select" style="width: 100%">
-              <option value="2022-blake3-aes-128-gcm">2022-blake3-aes-128-gcm</option>
-              <option value="2022-blake3-aes-256-gcm">2022-blake3-aes-256-gcm</option>
-              <option value="aes-128-gcm">aes-128-gcm</option>
-              <option value="chacha20-ietf-poly1305">chacha20-ietf-poly1305</option>
+              <option v-for="m in ssMethodOptions" :key="m" :value="m">{{ m }}</option>
             </select>
           </div>
-          <div v-if="['vless', 'trojan', 'shadowsocks'].includes(newOutProto)" class="field span-2">
+          <div v-if="['vless', 'vmess', 'trojan', 'shadowsocks'].includes(newOutProto)" class="field span-2">
             <label class="field-label" for="co-secret">
-              {{ newOutProto === 'vless' ? '用户 UUID' : '密码 / 密钥' }}
+              {{ newOutProto === 'vless' || newOutProto === 'vmess' ? '用户 UUID' : '密码 / 密钥' }}
             </label>
-            <input id="co-secret" v-model="newOutSecret" type="password" autocomplete="off" class="input mono" placeholder="手动填入远端凭据" />
+            <input id="co-secret" v-model="newOutSecret" type="password" autocomplete="off" class="input mono" placeholder="手动填入或通过上方链接自动导入" />
           </div>
         </template>
 
@@ -2095,6 +2381,54 @@ onBeforeUnmount(() => {
   border-top: 1px solid var(--border);
   font-size: 12px;
   color: var(--muted);
+}
+
+.preset-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  gap: 8px;
+}
+
+.preset-chip {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--ink);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+.preset-chip strong {
+  font-size: 12.5px;
+  font-weight: 600;
+}
+.preset-chip span {
+  font-size: 11px;
+  color: var(--muted);
+}
+.preset-chip:hover:not(:disabled) {
+  border-color: var(--accent);
+}
+.preset-chip.active {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 10%, var(--surface));
+}
+.preset-chip:disabled {
+  opacity: 0.6;
+  cursor: progress;
+}
+
+.import-box {
+  margin-bottom: 12px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
 }
 
 @media (max-width: 720px) {
