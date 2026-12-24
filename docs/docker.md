@@ -94,9 +94,7 @@
 从中央端 `0.2.0-preview.9` 至 `0.2.0-preview.16` 中的任一版本升级到 `0.2.0-preview.17`（迁移号 18），可将 [upgrade-central.sh](../scripts/upgrade-central.sh) 保存到部署服务器，在含 `.env` 和 `compose.yaml` 的部署目录运行以下命令。需要 Bash、flock，并确保 Compose 的 server 镜像引用 `NEXUS_IMAGE`。
 
 ```sh
-docker buildx imagetools inspect zhousj6/xray-nexus:0.2.0-preview.17
-# 核对发布记录中的多平台清单摘要后再执行
-bash ./upgrade-central.sh "$VERIFIED_DIGEST"
+bash ./upgrade-central.sh sha256:46d4332a49fadbcef732b91470c7f52b5adbcf6feb2bfef606cc53e399d6ddd8
 ```
 
 脚本先给正在运行的旧镜像 ID 加本地标签，在 `backup/preview17.*` 备份配置并用 pg_restore 读取完整转储。切换仅重建 server。若切换或健康检查失败，脚本尝试用本地标签回滚并核对旧镜像 ID。请保密备份目录并保留回滚镜像，避免使用会变动的 `latest` 回退。
