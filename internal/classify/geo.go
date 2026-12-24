@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/netip"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -201,6 +202,7 @@ type locationIndex struct {
 	fallback prefixTable
 	org      prefixTable
 	total    int
+	mainland []string // Validated CN prefixes from geoip.dat, never custom CSV labels.
 }
 
 const csvHeader = "cidr,country,region,isp,asn"
@@ -307,6 +309,8 @@ func parseGeoIPLocations(src []byte) (locationIndex, error) {
 	idx.primary.finalize()
 	idx.fallback.finalize()
 	idx.org.finalize()
+	slices.Sort(idx.mainland)
+	idx.mainland = slices.Compact(idx.mainland)
 	idx.total = idx.primary.count + idx.fallback.count + idx.org.count
 	return idx, nil
 }
@@ -371,6 +375,10 @@ func readGeoIPEntry(b []byte, pb *paletteBuilder, idx *locationIndex, cidrs *int
 			t.add6(binary.BigEndian.Uint64(ip[:8]), binary.BigEndian.Uint64(ip[8:]), int(prefix), slot)
 		default:
 			return badGeoIP
+		}
+		if code == "CN" && prefix != 0 {
+			addr, _ := netip.AddrFromSlice(ip)
+			idx.mainland = append(idx.mainland, netip.PrefixFrom(addr, int(prefix)).Masked().String())
 		}
 		*cidrs++
 		return nil

@@ -8,7 +8,6 @@ import {
   GripVertical,
   Link2,
   Pencil,
-  Plus,
   Shuffle,
   Sparkles,
   Star,
@@ -16,7 +15,8 @@ import {
   Unlink,
 } from '@lucide/vue'
 import ModalDrawer from './ModalDrawer.vue'
-import { isUnsafeNumber, type Edit } from '../lib/api'
+import ConfigInsert from './ConfigInsert.vue'
+import { api, generateCredential, isUnsafeNumber, type Edit } from '../lib/api'
 
 const props = defineProps<{
   document?: Record<string, unknown>
@@ -790,6 +790,9 @@ const newInPath = ref('/')
 const newInRealityTarget = ref('www.microsoft.com:443')
 const newInRealitySni = ref('www.microsoft.com')
 const newInRealityKey = ref('')
+const newInRealitySid = ref('')
+const newInRealityPub = ref('')
+const realityGenBusy = ref(false)
 const newInErr = ref('')
 
 function openAddInbound() {
@@ -804,21 +807,40 @@ function openAddInbound() {
   newInMethod.value = '2022-blake3-aes-128-gcm'
   newInPath.value = '/'
   newInRealityKey.value = ''
+  newInRealitySid.value = ''
+  newInRealityPub.value = ''
   newInErr.value = ''
   addInModal.value = true
 }
 
-function genRandomCredential() {
-  if (newInProto.value === 'vless') {
-    newInSecret.value = crypto.randomUUID()
-  } else if (newInProto.value === 'shadowsocks' && newInMethod.value.startsWith('2022-')) {
-    const bytes = new Uint8Array(newInMethod.value.includes('256') ? 32 : 16)
-    crypto.getRandomValues(bytes)
-    newInSecret.value = btoa(String.fromCharCode(...bytes))
-  } else {
-    const bytes = new Uint8Array(18)
-    crypto.getRandomValues(bytes)
-    newInSecret.value = btoa(String.fromCharCode(...bytes)).replace(/[+/=]/g, '').slice(0, 22)
+async function genRealityPair() {
+  realityGenBusy.value = true
+  newInErr.value = ''
+  try {
+    const res = await api<{ private_key: string; public_key: string; short_id: string }>('keygen', { kind: 'reality' })
+    newInRealityKey.value = res.private_key || ''
+    newInRealityPub.value = res.public_key || ''
+    if (!newInRealitySid.value.trim()) newInRealitySid.value = res.short_id || ''
+  } catch (e) {
+    newInErr.value = (e as Error).message
+  } finally {
+    realityGenBusy.value = false
+  }
+}
+
+const credentialBusy = ref(false)
+async function genRandomCredential() {
+  const protocol = newInProto.value
+  const method = newInMethod.value
+  credentialBusy.value = true
+  newInErr.value = ''
+  try {
+    const value = await generateCredential(protocol, method)
+    if (addInModal.value && protocol === newInProto.value && method === newInMethod.value) newInSecret.value = value
+  } catch (e) {
+    newInErr.value = (e as Error).message
+  } finally {
+    credentialBusy.value = false
   }
 }
 
@@ -870,12 +892,13 @@ function submitNewInbound() {
     else if (newInNetwork.value === 'xhttp') stream.xhttpSettings = { path: newInPath.value.trim() || '/' }
     else if (newInNetwork.value === 'grpc') stream.grpcSettings = { serviceName: newInPath.value.replace(/^\/+/, '') || 'grpc' }
     if (newInSecurity.value === 'reality') {
-      if (!newInRealityKey.value.trim()) return (newInErr.value = 'REALITY 需要填写 X25519 私钥（可用 xray x25519 生成）')
+      if (!newInRealityKey.value.trim()) return (newInErr.value = 'REALITY 需要填写或随机生成 X25519 私钥')
+      const sid = newInRealitySid.value.trim()
       stream.realitySettings = {
         target: newInRealityTarget.value.trim() || 'www.microsoft.com:443',
         serverNames: [newInRealitySni.value.trim() || 'www.microsoft.com'],
         privateKey: newInRealityKey.value.trim(),
-        shortIds: [''],
+        shortIds: [sid || ''],
       }
     }
     entry.streamSettings = stream
@@ -985,16 +1008,43 @@ onBeforeUnmount(() => {
 <template>
   <!-- Empty Node: Start From Scratch -->
   <div v-if="!document" class="empty">
-    <Sparkles :size="26" style="color: var(--accent)" />
-    <h3>自由组合入站与出站</h3>
-    <p>可以从零创建空白编排画布，自由新建入站/出站并拖动连线生成路由规则；也可以先「导入」现有 JSON 再可视化调整。</p>
+    <h3>尚未载入配置</h3>
     <button class="btn-primary" :disabled="busy" @click="emit('initBlank')">
-      <Sparkles :size="14" />新建空白编排画布
+      <Sparkles :size="14" />新建空白配置
     </button>
   </div>
 
   <!-- Visual Wiring Composer -->
   <div v-else class="composer">
+    <div class="toolbar insert-tools" role="group" aria-label="添加配置项">
+      <span class="field-label">添加</span>
+      <button class="btn btn-sm" :disabled="busy || credentialBusy" aria-label="新建入站" @click="openAddInbound">入站</button>
+      <button class="btn btn-sm" :disabled="busy" aria-label="新建出站" @click="openAddOutbound">出站</button>
+      <button
+        class="btn btn-sm" aria-label="新增全局规则"
+        :disabled="busy || !outbounds.length"
+        @click="
+          openRuleModal({
+            editIndex: null,
+            inTags: [],
+            outTag: outbounds[0]?.tag || '',
+            domains: [],
+            ips: [],
+            users: [],
+            network: '',
+            position: 'end',
+          })
+        "
+      >
+        路由
+      </button>
+      <ConfigInsert
+        :document="document"
+        :inbounds="inbounds"
+        :busy="busy"
+        @apply-edit="emit('applyEdits', [$event], '已更新配置草稿（尚未保存版本）')"
+      />
+    </div>
     <!-- Helper Status / Click-Connect Banner -->
     <div v-if="dragState?.isClickMode" class="banner ok">
       <span>
@@ -1093,18 +1143,9 @@ onBeforeUnmount(() => {
             <span>入站</span>
             <span class="tag accent num">{{ inbounds.length }}</span>
           </div>
-          <button class="btn btn-sm" :disabled="busy" @click="openAddInbound">
-            <Plus :size="13" />新建入站
-          </button>
         </div>
 
-        <div v-if="!inbounds.length" class="col-empty">
-          <p>暂无入站</p>
-          <button class="btn-primary btn-sm" :disabled="busy" @click="openAddInbound">
-            <Plus :size="13" />添加第一个入站
-          </button>
-        </div>
-
+        <div v-if="!inbounds.length" class="col-empty">暂无入站</div>
         <div v-else class="node-stack">
           <div
             v-for="ib in inbounds"
@@ -1167,18 +1208,9 @@ onBeforeUnmount(() => {
             <span>出站</span>
             <span class="tag num">{{ outbounds.length }}</span>
           </div>
-          <button class="btn btn-sm" :disabled="busy" @click="openAddOutbound">
-            <Plus :size="13" />新建出站
-          </button>
         </div>
 
-        <div v-if="!outbounds.length" class="col-empty">
-          <p>暂无出站</p>
-          <button class="btn-primary btn-sm" :disabled="busy" @click="openAddOutbound">
-            <Plus :size="13" />添加出站
-          </button>
-        </div>
-
+        <div v-if="!outbounds.length" class="col-empty">暂无出站</div>
         <div v-else class="node-stack">
           <div
             v-for="ob in outbounds"
@@ -1282,7 +1314,6 @@ onBeforeUnmount(() => {
       <span><i style="background: var(--accent)"></i>全部流量连线</span>
       <span><i style="background: var(--up)"></i>条件分流（域名 / IP / 用户）</span>
       <span><i style="background: var(--ok)"></i>出站链式转发 (dialerProxy)</span>
-      <span class="field-hint" style="margin-left: auto">拖拽圆点或依次点击卡片即可连线 · 点击连线可改条件</span>
     </div>
 
     <!-- PRIORITY ROUTING RULES LIST (Drag to Reorder) -->
@@ -1291,26 +1322,7 @@ onBeforeUnmount(() => {
         <div class="col-title">
           <Shuffle :size="15" style="color: var(--accent)" />
           <span>路由匹配优先级</span>
-          <span class="field-hint">自上而下首条命中 · 可拖拽或点击箭头调序</span>
         </div>
-        <button
-          class="btn btn-sm"
-          :disabled="busy || !outbounds.length"
-          @click="
-            openRuleModal({
-              editIndex: null,
-              inTags: [],
-              outTag: outbounds[0]?.tag || '',
-              domains: [],
-              ips: [],
-              users: [],
-              network: '',
-              position: 'end',
-            })
-          "
-        >
-          <Plus :size="13" />新增全局规则
-        </button>
       </div>
 
       <div v-if="!rules.length" class="rules-empty">
@@ -1377,7 +1389,7 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
-      <div v-if="outbounds.length" class="rules-fallback">
+      <div v-if="outbounds.length && rules.length" class="rules-fallback">
         兜底行为：未命中以上规则的流量，自动进入默认出口
         <strong class="mono">{{ outbounds[0].tag || `出站 #1 (${outbounds[0].protocol})` }}</strong>
       </div>
@@ -1528,7 +1540,6 @@ onBeforeUnmount(() => {
       v-if="addInModal"
       drawer
       title="新建入站"
-      subtitle="创建后可直接从画布右侧圆点拖线绑定出口"
       @close="addInModal = false"
     >
       <div class="form-grid">
@@ -1593,8 +1604,19 @@ onBeforeUnmount(() => {
               <input v-model="newInRealitySni" class="input mono" />
             </div>
             <div class="field span-2">
-              <label class="field-label">REALITY X25519 私钥</label>
-              <input v-model="newInRealityKey" type="password" autocomplete="off" class="input mono" placeholder="手动填入私钥" />
+              <div class="toolbar">
+                <label class="field-label">REALITY X25519 私钥</label>
+                <div class="spacer"></div>
+                <button type="button" class="btn-ghost btn-sm" :disabled="realityGenBusy" @click="genRealityPair">
+                  <Sparkles :size="12" />{{ realityGenBusy ? '生成中…' : '一键生成密钥对' }}
+                </button>
+              </div>
+              <input v-model="newInRealityKey" type="password" autocomplete="off" class="input mono" placeholder="手动填入或一键生成私钥" />
+              <span v-if="newInRealityPub" class="field-hint mono">已生成对应公钥：{{ newInRealityPub.slice(0, 14) }}…（导出订阅时自动推导）</span>
+            </div>
+            <div class="field span-2">
+              <label class="field-label">REALITY ShortID（十六进制，可选）</label>
+              <input v-model="newInRealitySid" class="input mono" placeholder="如 1a2b3c4d（点上方按钮自动生成）" />
             </div>
           </template>
         </template>
@@ -1615,7 +1637,7 @@ onBeforeUnmount(() => {
                 {{ newInProto === 'vless' ? '初始用户 UUID' : newInProto === 'trojan' ? '初始用户密码' : '密钥' }}
               </label>
               <div class="spacer"></div>
-              <button type="button" class="btn-ghost btn-sm" @click="genRandomCredential">随机生成</button>
+              <button type="button" class="btn-ghost btn-sm" :disabled="credentialBusy" @click="genRandomCredential">随机生成</button>
             </div>
             <input
               id="ci-secret"
@@ -1727,6 +1749,12 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.insert-tools { gap: 6px; }
+@media (max-width: 540px) {
+  .insert-tools { gap: 4px; }
+  .insert-tools :deep(.btn) { flex: 1; padding-inline: 4px; }
+}
+
 .composer {
   display: flex;
   flex-direction: column;

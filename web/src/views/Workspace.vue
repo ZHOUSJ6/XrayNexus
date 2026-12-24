@@ -52,7 +52,7 @@ const alertBadge = ref(0)
 // Cross-view handoff state
 const trafficInitTab = ref<'analysis' | 'live' | 'rules'>('analysis')
 const trafficHandoff = ref<RangeHandoff>()
-const configInitTab = ref<'core' | 'access' | 'subs'>('core')
+const configInitTab = ref<'core' | 'users' | 'access' | 'subs'>('core')
 const configPolicyLink = ref<SubjectLink>()
 
 // Node token modal state
@@ -70,8 +70,6 @@ const navItems = computed(() => [
 ])
 
 const pageTitle = computed(() => navItems.value.find((i) => i.id === activeTab.value)?.label || '概览')
-
-const onlineCount = computed(() => (data.value?.nodes || []).filter((n) => n.online).length)
 
 let timer = 0
 let overviewSeq = 0
@@ -115,27 +113,33 @@ async function logout() {
 }
 
 function selectTab(t: NavTab) {
-  if (t !== 'traffic') trafficHandoff.value = undefined
-  if (t !== 'config') configPolicyLink.value = undefined
+  if (t !== 'traffic') {
+    trafficHandoff.value = undefined
+    trafficInitTab.value = 'analysis'
+  }
+  if (t !== 'config') {
+    configPolicyLink.value = undefined
+    configInitTab.value = 'core'
+  }
   activeTab.value = t
 }
 
 function openTraffic(handoff: RangeHandoff) {
   trafficInitTab.value = 'analysis'
   trafficHandoff.value = { ...handoff }
-  activeTab.value = 'traffic'
+  selectTab('traffic')
 }
 
 function openLive() {
   trafficInitTab.value = 'live'
-  trafficHandoff.value = undefined
-  activeTab.value = 'traffic'
+  trafficHandoff.value = { node: selectedNode.value || undefined }
+  selectTab('traffic')
 }
 
 function openPolicy(link: SubjectLink) {
   configInitTab.value = 'access'
   configPolicyLink.value = { ...link }
-  activeTab.value = 'config'
+  selectTab('config')
 }
 
 function openNodeModal(mode: 'create' | 'rotate' | 'revoke', node?: NodeInfo) {
@@ -186,10 +190,6 @@ onBeforeUnmount(() => {
       </nav>
 
       <div class="rail-foot">
-        <div class="status-chip">
-          <span class="dot" :class="onlineCount > 0 ? 'ok' : ''"></span>
-          <span class="num">在线 {{ onlineCount }}/{{ data.nodes.length }}</span>
-        </div>
         <div class="rail-actions">
           <button
             class="btn-ghost btn-sm"
@@ -215,7 +215,7 @@ onBeforeUnmount(() => {
             <div class="brand-mark" style="width: 26px; height: 26px; font-size: 12px; border-radius: 8px">XN</div>
           </div>
           <h1 class="page-title">{{ pageTitle }}</h1>
-          <span class="pulse-meta num">
+          <span v-if="activeTab !== 'config'" class="pulse-meta num">
             <span class="dot ok" style="width: 6px; height: 6px; box-shadow: none"></span>
             更新于 {{ shortTime(data.now) }}
           </span>
@@ -223,13 +223,13 @@ onBeforeUnmount(() => {
 
         <div class="topbar-right">
           <button
-            v-if="!standalone && activeTab === 'overview'"
+            v-if="!standalone && activeTab === 'overview' && !data.nodes.length"
             class="btn-primary btn-sm"
             @click="openNodeModal('create')"
           >
             <Plus :size="14" />添加节点
           </button>
-          <button class="btn-icon" @click="loadOverview(true)" aria-label="刷新数据" title="刷新数据">
+          <button v-if="activeTab !== 'config'" class="btn-icon" @click="loadOverview(true)" aria-label="刷新数据" title="刷新数据">
             <RefreshCw :size="15" :class="{ spin: refreshing }" />
           </button>
           <button
@@ -258,7 +258,6 @@ onBeforeUnmount(() => {
           @update:selected-node="selectedNode = $event"
           @open-traffic="openTraffic"
           @open-live="openLive"
-          @open-nodes="selectTab('nodes')"
           @expired="emit('signedOut')"
         />
 
@@ -294,6 +293,7 @@ onBeforeUnmount(() => {
           :initial-tab="configInitTab"
           :initial-policy="configPolicyLink"
           @changed="loadOverview(true)"
+          @open-traffic="openTraffic"
           @expired="emit('signedOut')"
         />
 

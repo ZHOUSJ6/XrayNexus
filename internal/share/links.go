@@ -227,3 +227,6 @@ func build(x endpoint, a account, host string, port int) (string, error) {
 	uri.RawQuery = q.Encode()
 	return uri.String(), nil
 }
+
+// ValidateHost normalizes a bare hostname or unscoped IP address for export.
+func ValidateHost(s string) (string, error) { return hostName(s) }

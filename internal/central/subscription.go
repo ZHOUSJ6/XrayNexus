@@ -3,7 +3,9 @@ package central
 import (
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -67,7 +69,7 @@ func (s *Server) subscriptions(w http.ResponseWriter, r *http.Request) {
 			fail(w, 404, "找不到指定的配置")
 			return
 		}
-		links, err := share.Links(doc.JSON, req.Host, req.Selections)
+		links, err := legacyLinks(doc.JSON, req.Host, req.Selections)
 		if err != nil {
 			fail(w, 400, err.Error())
 			return
@@ -144,6 +146,9 @@ func (s *Server) consume(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	digest := sha256.Sum256([]byte(token))
+	if s.consumeDynamic(w, r, digest[:]) {
+		return
+	}
 	var id uuid.UUID
 	var revision int64
 	var picks []share.Selection
@@ -160,21 +165,84 @@ func (s *Server) consume(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	links, err := share.Links(doc.JSON, host, picks)
-	if err != nil {
+	s.rules.serveLegacySub(w, r, doc.JSON, host, picks)
+}
+
+// Preserve legacy URI bytes and revision binding. For config-aware clients,
+// only render the exact selections authorized by this revision's token.
+func (rules *Rules) serveLegacySub(w http.ResponseWriter, r *http.Request, raw json.RawMessage, host string, picks []share.Selection) {
+	target := subscriptionTarget(r, subOptions{})
+	if len(picks) == 0 || len(picks) > 100 || target == "" {
 		http.NotFound(w, r)
 		return
 	}
-	body := strings.Join(links, "\n")
-	switch r.URL.Query().Get("format") {
-	case "links":
-	case "", "base64":
-		body = base64.StdEncoding.EncodeToString([]byte(body))
-	default:
-		http.NotFound(w, r)
-		return
-	}
-	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.Header().Set("X-Robots-Tag", "noindex, nofollow")
-	w.Write([]byte(body))
+	w.Header().Set("Cache-Control", "no-store")
+	if target == "links" || target == "base64" {
+		links, err := legacyLinks(raw, host, picks)
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		body := strings.Join(links, "\n")
+		if target == "base64" {
+			body = base64.StdEncoding.EncodeToString([]byte(body))
+		}
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.Write([]byte(body))
+		return
+	}
+	selectors := make([]share.Selector, len(picks))
+	for i, p := range picks {
+		selectors[i] = share.Selector{Inbound: &p.Inbound, Client: &p.Client}
+	}
+	entries, _, err := share.ExtractNodes(raw, share.ExtractOptions{Host: host, Strict: true}, selectors)
+	if err != nil || len(entries) != len(picks) {
+		http.NotFound(w, r)
+		return
+	}
+	result, err := share.Render(entries, rules.deliveryOptions(r, target))
+	if err != nil || result.Count == 0 || len(result.Warnings) != 0 {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", result.ContentType)
+	w.Header().Set("Content-Disposition", attachment(result.Filename))
+	io.WriteString(w, result.Body)
+}
+
+// Preserve every byte of the original exporter for legacy protocols.
+// Only VMess selections use the newer renderer. Never accept partial output.
+func legacyLinks(raw json.RawMessage, host string, picks []share.Selection) ([]string, error) {
+	links, err := share.Links(raw, host, picks)
+	if err == nil || len(picks) == 0 || len(picks) > 100 {
+		return links, err
+	}
+	in := configInbounds(raw)
+	seen := map[share.Selection]bool{}
+	links = []string{}
+	for _, p := range picks {
+		if seen[p] || p.Inbound < 0 || p.Inbound >= len(in) || p.Client < 0 {
+			return nil, err
+		}
+		seen[p] = true
+		if in[p.Inbound].Protocol != "vmess" {
+			item, e := share.Links(raw, host, []share.Selection{p})
+			if e != nil {
+				return nil, e
+			}
+			links = append(links, item[0])
+			continue
+		}
+		entries, _, e := share.ExtractNodes(raw, share.ExtractOptions{Host: host, Strict: true}, []share.Selector{{Inbound: &p.Inbound, Client: &p.Client}})
+		if e != nil {
+			return nil, e
+		}
+		res, e := share.Render(entries, share.RenderOptions{Target: "links"})
+		if e != nil || res.Count != 1 {
+			return nil, err
+		}
+		links = append(links, res.Body)
+	}
+	return links, nil
 }

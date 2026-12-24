@@ -15,9 +15,8 @@ const props = withDefaults(
     clickable?: boolean
     dark?: boolean
     height?: number
-    variant?: 'area' | 'bar'
   }>(),
-  { clickable: false, dark: false, height: 224, variant: 'area' },
+  { clickable: false, dark: false, height: 224 },
 )
 
 const emit = defineEmits<{ pick: [at: string] }>()
@@ -37,7 +36,7 @@ function draw() {
   const gapColor = dark ? '#fbbf24' : '#d97706'
 
   const hasAdjacent = props.points.some((p, i) => p.reported && props.points[i + 1]?.reported)
-  const useBar = props.variant === 'bar' || !hasAdjacent
+  const useBar = !hasAdjacent
   const hasIsolated = props.points.some(
     (p, i) => p.reported && !props.points[i - 1]?.reported && !props.points[i + 1]?.reported,
   )
@@ -173,7 +172,7 @@ onMounted(() => {
   draw()
 })
 
-watch(() => [props.points, props.dark, props.variant, props.hourly], draw)
+watch(() => [props.points, props.dark, props.hourly], draw)
 
 onBeforeUnmount(() => {
   observer?.disconnect()

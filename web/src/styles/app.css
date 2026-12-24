@@ -212,17 +212,6 @@ button:disabled {
   gap: 8px;
 }
 
-.status-chip {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 8px 10px;
-  border-radius: 10px;
-  background: var(--surface-2);
-  font-size: 12px;
-  color: var(--ink-2);
-}
-
 .dot {
   width: 8px;
   height: 8px;
@@ -371,7 +360,12 @@ button:disabled {
 .bento-4 {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 14px;
+  gap: 12px 18px;
+  padding: 14px 18px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow-xs);
 }
 
 .bento-2 {
@@ -380,22 +374,16 @@ button:disabled {
   gap: 16px;
 }
 
-.bento-main {
-  display: grid;
-  grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
-  gap: 16px;
-}
-
 .kpi {
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  padding: 16px 18px;
-  box-shadow: var(--shadow-xs);
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 4px;
   min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+button.kpi:hover .kpi-val {
+  color: var(--accent);
 }
 
 .kpi-label {
@@ -408,7 +396,7 @@ button:disabled {
 }
 
 .kpi-val {
-  font-size: 26px;
+  font-size: 21px;
   font-weight: 700;
   letter-spacing: -0.03em;
   line-height: 1.15;
@@ -418,15 +406,14 @@ button:disabled {
 .kpi-foot {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 2px 8px;
   font-size: 12px;
   color: var(--muted);
   flex-wrap: wrap;
 }
 
-.kpi-accent {
-  background: linear-gradient(145deg, var(--surface) 0%, var(--accent-soft) 100%);
-  border-color: var(--accent-border);
+.kpi-accent .kpi-val {
+  color: var(--accent);
 }
 
 /* ---------- Controls & Buttons ---------- */
@@ -444,6 +431,7 @@ button:disabled {
   font-size: 13px;
   font-weight: 550;
   white-space: nowrap;
+  text-decoration: none;
   transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease, transform 0.08s ease;
 }
 
@@ -689,6 +677,8 @@ button:disabled {
   background: var(--surface-2);
   color: var(--ink-2);
   white-space: nowrap;
+  max-width: 100%;
+  overflow-wrap: anywhere;
 }
 
 .tag.ok {
@@ -764,21 +754,6 @@ button:disabled {
 
 .bar-fill.danger {
   background: linear-gradient(90deg, #f43f5e, #e11d48);
-}
-
-.stacked-bar {
-  display: flex;
-  width: 100%;
-  height: 9px;
-  border-radius: 999px;
-  overflow: hidden;
-  background: var(--surface-2);
-  gap: 2px;
-}
-
-.stacked-bar > span {
-  height: 100%;
-  transition: width 0.3s ease;
 }
 
 /* ---------- Clean Lists & Tables ---------- */
@@ -968,6 +943,11 @@ button:disabled {
   margin: 0;
   font-size: 16px;
   font-weight: 700;
+  overflow-wrap: anywhere;
+}
+
+.dialog-head .card-sub {
+  overflow-wrap: anywhere;
 }
 
 .dialog-foot {
@@ -1042,12 +1022,52 @@ button:disabled {
   gap: 12px;
 }
 
+.disclosure > summary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: fit-content;
+  padding-block: 5px;
+  color: var(--ink-2);
+  font-size: 13px;
+  font-weight: 550;
+  cursor: pointer;
+  list-style: none;
+}
+.disclosure > summary::-webkit-details-marker {
+  display: none;
+}
+.disclosure > summary::after,
+.fold > summary::after {
+  content: '';
+  flex: none;
+  width: 6px;
+  height: 6px;
+  margin: 0 4px 3px 2px;
+  border: solid var(--muted);
+  border-width: 0 1.5px 1.5px 0;
+  transform: rotate(45deg);
+}
+.disclosure[open] > summary::after,
+.fold[open] > summary::after {
+  margin-block: 3px 0;
+  transform: rotate(225deg);
+}
+.disclosure > summary:hover {
+  color: var(--accent);
+}
+.disclosure-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  padding-top: 10px;
+}
+
 /* ---------- Responsive ---------- */
 @media (max-width: 1080px) {
   .bento-4 {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
-  .bento-main,
   .bento-2 {
     grid-template-columns: minmax(0, 1fr);
   }
@@ -1122,14 +1142,11 @@ button:disabled {
 
 @media (max-width: 540px) {
   .bento-4 {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 10px;
-  }
-  .kpi {
-    padding: 13px;
+    padding: 12px 15px;
+    gap: 12px;
   }
   .kpi-val {
-    font-size: 20px;
+    font-size: 18px;
   }
   .form-grid,
   .kv-grid {
@@ -1141,5 +1158,8 @@ button:disabled {
   .search-box {
     max-width: 100%;
     flex-basis: 100%;
+  }
+  .tag {
+    white-space: normal;
   }
 }

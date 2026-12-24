@@ -10,8 +10,6 @@ import {
   KeyRound,
   Lock,
   Plus,
-  RefreshCw,
-  ShieldCheck,
   SlidersHorizontal,
   Trash2,
   XCircle,
@@ -22,7 +20,6 @@ import {
   alertKindLabel,
   api,
   ApiError,
-  bytes,
   dateTime,
   outcomeLabel,
   type NodeInfo,
@@ -98,6 +95,10 @@ const alertNotice = ref('')
 const thresholdDrawer = ref(false)
 const thresholdBusy = ref(false)
 
+const showHistory = ref(false)
+const showAudit = ref(false)
+const auditErr = ref('')
+const failedProbes = computed(() => probes.value.filter((p) => !p.ok).length)
 const openIncidents = computed(() => incidents.value.filter((i) => !i.closed))
 
 async function loadAlerts() {
@@ -109,7 +110,7 @@ async function loadAlerts() {
       channels: string[]
       probes: ProbeView[]
     }>('alerts')
-    thresholds.value = res.thresholds
+    if (!thresholdDrawer.value) thresholds.value = res.thresholds
     incidents.value = res.incidents || []
     channels.value = res.channels || []
     probes.value = res.probes || []
@@ -209,21 +210,27 @@ const certKey = ref('')
 const certBusy = ref(false)
 const certModal = ref(false)
 
+let securitySeq = 0
 async function loadSecurity() {
   if (props.standalone) return
+  const seq = ++securitySeq
   try {
     const [sec, crt] = await Promise.all([
       api<{ totp: boolean; vault: boolean; tokens: ApiToken[]; events: SecurityEvent[] }>('security'),
-      api<CertInfo>('certificate').catch(() => undefined),
+      tab.value === 'security' ? api<CertInfo>('certificate').catch(() => undefined) : undefined,
     ])
+    if (seq !== securitySeq) return
     totpEnabled.value = sec.totp
     vaultReady.value = sec.vault
     apiTokens.value = sec.tokens || []
     secEvents.value = sec.events || []
-    cert.value = crt
+    if (tab.value === 'security') cert.value = crt
+    auditErr.value = ''
     secErr.value = ''
   } catch (e) {
+    if (seq !== securitySeq) return
     if (e instanceof ApiError && e.status === 401) emit('expired')
+    else if (tab.value === 'audit') auditErr.value = '安全事件加载失败，当前记录可能不完整'
     else secErr.value = (e as Error).message
   }
 }
@@ -355,15 +362,40 @@ const secEventLabel: Record<string, string> = {
   recovery_login: '恢复码登录',
   new_key: '签发 API 令牌',
   revoke_key: '撤销 API 令牌',
+  enroll_key: '签发一键接入密钥',
+  revoke_enroll: '撤销一键接入密钥',
   certificate: '替换 TLS 证书',
   alerts: '调整告警阈值',
+  retention: '执行数据保留汇总',
+  user_create: '创建统一用户',
+  user_update: '更新统一用户',
+  user_delete: '删除统一用户',
+  user_toggle: '启停统一用户',
+  user_sync: '同步统一用户',
+  user_reset: '重置用户用量',
+  sub_create: '签发动态订阅',
+  sub_update: '更新动态订阅',
+  sub_rotate: '轮换动态订阅',
+  sub_revoke: '撤销动态订阅',
+  sub_template_create: '创建订阅模板',
+  sub_template_update: '更新订阅模板',
+  sub_template_delete: '删除订阅模板',
 }
+
+// 安全事件和节点操作使用不同来源，时间相同的两条记录也不能互相覆盖。
+const auditRows = computed(() => {
+  const rows = props.operations.map((op) => ({ ...op, label: actionLabel[op.action] || op.action }))
+  for (const ev of secEvents.value) {
+    rows.push({ ...ev, node: '安全', label: secEventLabel[ev.action] || ev.action })
+  }
+  return rows.sort((a, b) => Date.parse(b.at) - Date.parse(a.at))
+})
 
 watch(
   [tab, () => props.tick],
   () => {
     if (tab.value === 'alerts') loadAlerts()
-    else if (tab.value === 'security') loadSecurity()
+    else if (!props.standalone) loadSecurity()
   },
   { immediate: true },
 )
@@ -371,20 +403,17 @@ watch(
 
 <template>
   <!-- Sub-tab Bar -->
-  <div class="toolbar">
+  <div v-if="!standalone" class="toolbar">
     <div class="segmented" role="tablist">
       <button
-        v-if="!standalone"
         role="tab"
         :aria-selected="tab === 'alerts'"
         :class="{ active: tab === 'alerts' }"
         @click="tab = 'alerts'"
       >
         告警与探测
-        <span v-if="openIncidents.length" class="tag danger" style="margin-left: 5px; padding: 0 6px">{{ openIncidents.length }}</span>
       </button>
       <button
-        v-if="!standalone"
         role="tab"
         :aria-selected="tab === 'security'"
         :class="{ active: tab === 'security' }"
@@ -396,12 +425,6 @@ watch(
         审计日志
       </button>
     </div>
-
-    <div class="spacer"></div>
-
-    <button v-if="tab === 'alerts' && !standalone" class="btn btn-sm" @click="thresholdDrawer = true">
-      <SlidersHorizontal :size="14" />调整阈值
-    </button>
   </div>
 
   <!-- ==================== TAB 1: ALERTS & PROBES ==================== -->
@@ -412,42 +435,54 @@ watch(
     </div>
     <div v-if="alertErr" class="banner danger">{{ alertErr }}</div>
 
-    <!-- Summary Strip -->
-    <div class="bento-4">
-      <div class="kpi">
-        <div class="kpi-label"><span>活跃告警</span><Bell :size="15" /></div>
-        <div class="kpi-val" :style="{ color: openIncidents.length ? 'var(--danger)' : 'var(--ok)' }">
-          {{ openIncidents.length }}
+    <!-- Incidents List -->
+    <section class="card">
+      <div class="card-head">
+        <div>
+          <h2 class="card-title">
+            <Bell :size="16" />告警事件
+            <span class="tag" :class="openIncidents.length ? 'danger' : 'ok'">{{ openIncidents.length }} 条未恢复</span>
+          </h2>
+          <p class="card-sub">{{ channels.length ? '通知渠道 · ' + channels.join(' · ') : '仅控制台通知' }}</p>
         </div>
-        <div class="kpi-foot">{{ openIncidents.length ? '请关注异常对象' : '当前运行正常' }}</div>
-      </div>
-      <div class="kpi">
-        <div class="kpi-label"><span>历史事件</span></div>
-        <div class="kpi-val">{{ incidents.length }}</div>
-        <div class="kpi-foot">最近 100 条记录</div>
-      </div>
-      <div class="kpi">
-        <div class="kpi-label"><span>出站探测</span></div>
-        <div class="kpi-val">{{ probes.length }}</div>
-        <div class="kpi-foot">
-          {{ probes.length ? `${probes.filter((p) => p.ok).length} 可达 · ${probes.filter((p) => !p.ok).length} 异常` : '未配置探测项' }}
+        <div class="toolbar">
+          <button class="btn btn-sm" @click="thresholdDrawer = true">
+            <SlidersHorizontal :size="14" />调整阈值
+          </button>
         </div>
       </div>
-      <div class="kpi">
-        <div class="kpi-label"><span>通知通道</span></div>
-        <div class="kpi-val">{{ channels.length }}</div>
-        <div class="kpi-foot">{{ channels.length ? channels.join(' · ') : '仅控制台展示' }}</div>
+
+      <p v-if="!incidents.length && !alertErr" class="row-meta">暂无告警记录</p>
+      <div v-else class="list">
+        <div v-for="(inc, idx) in (showHistory ? incidents : openIncidents)" :key="idx" class="list-row incident">
+          <div class="row-main">
+            <div class="row-title">
+              <span class="tag" :class="inc.closed ? 'ok' : 'danger'">{{ inc.closed ? '已恢复' : '告警中' }}</span>
+              <span>{{ alertKindLabel[inc.kind] || inc.kind }}</span>
+              <span class="tag">{{ objectLabel(inc.object) }}</span>
+            </div>
+            <div class="row-meta num">
+              触发于 {{ dateTime(inc.opened) }}
+              <template v-if="inc.closed"> · 恢复于 {{ dateTime(inc.closed) }}</template>
+              <template v-if="inc.delivered || inc.failed || inc.pending">
+                · 通知 已发 {{ inc.delivered }} / 失败 {{ inc.failed }} / 待发 {{ inc.pending }}
+              </template>
+            </div>
+          </div>
+        </div>
       </div>
-    </div>
+      <button v-if="incidents.length > openIncidents.length" class="btn-ghost btn-sm" :aria-expanded="showHistory" @click="showHistory = !showHistory">
+        {{ showHistory ? '收起已恢复事件' : '查看已恢复事件（' + (incidents.length - openIncidents.length) + '）' }}
+      </button>
+    </section>
 
     <!-- Outbound Health Probes -->
-    <section v-if="probes.length" class="card">
+    <section class="card">
       <div class="card-head">
         <div>
           <h2 class="card-title"><CheckCircle2 :size="16" />出站健康探测</h2>
-          <p class="card-sub">节点通过本地代理主动探测结果（不展示任何目标地址与凭据）</p>
+          <p class="card-sub">{{ probes.length ? (probes.length - failedProbes) + ' 可达 · ' + failedProbes + ' 异常' : '未配置探测项' }}</p>
         </div>
-        <button class="btn-icon" @click="loadAlerts" aria-label="刷新告警"><RefreshCw :size="14" /></button>
       </div>
       <div class="list">
         <div v-for="(p, idx) in probes" :key="`${p.node}-${p.tag}-${idx}`" class="list-row">
@@ -469,41 +504,6 @@ watch(
       </div>
     </section>
 
-    <!-- Incidents List -->
-    <section class="card">
-      <div class="card-head">
-        <div>
-          <h2 class="card-title"><Bell :size="16" />告警事件</h2>
-          <p class="card-sub">同类异常自动去重并持续跟踪恢复状态</p>
-        </div>
-        <button class="btn-icon" @click="loadAlerts" aria-label="刷新事件"><RefreshCw :size="14" /></button>
-      </div>
-
-      <div v-if="!incidents.length" class="empty">
-        <ShieldCheck :size="26" style="color: var(--ok)" />
-        <h3>暂无告警记录</h3>
-        <p>主机负载、套餐配额、节点离线、出站不可达与证书到期都会在此统一汇聚。</p>
-      </div>
-
-      <div v-else class="list">
-        <div v-for="(inc, idx) in incidents" :key="idx" class="list-row incident">
-          <div class="row-main">
-            <div class="row-title">
-              <span class="tag" :class="inc.closed ? 'ok' : 'danger'">{{ inc.closed ? '已恢复' : '告警中' }}</span>
-              <span>{{ alertKindLabel[inc.kind] || inc.kind }}</span>
-              <span class="tag">{{ objectLabel(inc.object) }}</span>
-            </div>
-            <div class="row-meta num">
-              触发于 {{ dateTime(inc.opened) }}
-              <template v-if="inc.closed"> · 恢复于 {{ dateTime(inc.closed) }}</template>
-              <template v-if="inc.delivered || inc.failed || inc.pending">
-                · 通知 已发 {{ inc.delivered }} / 失败 {{ inc.failed }} / 待发 {{ inc.pending }}
-              </template>
-            </div>
-          </div>
-        </div>
-      </div>
-    </section>
 
     <!-- Thresholds Slide-over Drawer -->
     <ModalDrawer
@@ -539,11 +539,11 @@ watch(
           <input v-model.number="thresholds.ips" type="number" min="0" class="input num" />
         </div>
         <div class="field">
-          <label class="field-label">单 IP 5 分钟流量 (字节)</label>
+          <label class="field-label">单 IP 近 60 分钟流量 (字节)</label>
           <input v-model.number="thresholds.ip_bytes" type="number" min="0" class="input num" />
         </div>
         <div class="field">
-          <label class="field-label">单用户 5 分钟流量 (字节)</label>
+          <label class="field-label">单用户近 60 分钟流量 (字节)</label>
           <input v-model.number="thresholds.user_bytes" type="number" min="0" class="input num" />
         </div>
       </div>
@@ -624,7 +624,7 @@ watch(
             {{ cert ? (cert.mode === 'acme' ? 'ACME 自动' : cert.mode === 'manual' ? '手动导入' : 'HTTP 未启用') : '未配置密钥' }}
           </span>
         </div>
-        <div v-if="cert" class="kv-grid">
+        <div v-if="cert && (cert.domain || cert.expires_at)" class="kv-grid">
           <div class="kv">
             <span class="kv-k">管理域名</span>
             <span class="kv-v mono">{{ cert.domain || '—' }}</span>
@@ -653,7 +653,6 @@ watch(
       <div class="card-head">
         <div>
           <h2 class="card-title"><KeyRound :size="16" />只读 API 令牌</h2>
-          <p class="card-sub">用于外部脚本或监控大盘只读拉取指标，绝不具备任何写权限</p>
         </div>
         <button
           class="btn-primary btn-sm"
@@ -683,23 +682,6 @@ watch(
         </div>
       </div>
     </section>
-
-    <!-- Security Events Fold -->
-    <details v-if="secEvents.length" class="fold">
-      <summary>
-        <span>安全事件日志（最近 {{ secEvents.length }} 条）</span>
-      </summary>
-      <div class="fold-body">
-        <div class="list">
-          <div v-for="(ev, i) in secEvents" :key="i" class="list-row">
-            <div class="row-main">
-              <div class="row-title">{{ secEventLabel[ev.action] || ev.action }}</div>
-            </div>
-            <div class="row-right row-meta num">{{ dateTime(ev.at) }}</div>
-          </div>
-        </div>
-      </div>
-    </details>
 
     <!-- TOTP Modal -->
     <ModalDrawer v-if="totpModal" :title="totpModal === 'enable' ? '开启两步验证' : '关闭两步验证'" @close="closeTotp">
@@ -826,24 +808,19 @@ watch(
 
   <!-- ==================== TAB 3: AUDIT LOG ==================== -->
   <template v-else>
-    <section class="card">
-      <div class="card-head">
-        <div>
-          <h2 class="card-title"><History :size="16" />操作审计记录</h2>
-          <p class="card-sub">记录节点生命周期、配置保存与应用、断开连接及权限变更</p>
-        </div>
-      </div>
-
-      <div v-if="!operations.length" class="empty">
+    <section class="card" aria-label="审计日志">
+      <h2 v-if="standalone" class="card-title"><History :size="16" />审计日志</h2>
+      <div v-if="auditErr" class="banner warn">{{ auditErr }}</div>
+      <div v-if="!auditRows.length" class="empty">
         <History :size="24" />
         <h3>暂无操作记录</h3>
       </div>
 
       <div v-else class="list">
-        <div v-for="(op, idx) in operations" :key="idx" class="list-row">
+        <div v-for="(op, idx) in (showAudit ? auditRows : auditRows.slice(0, 10))" :key="idx" class="list-row">
           <div class="row-main">
             <div class="row-title">
-              <span>{{ actionLabel[op.action] || op.action }}</span>
+              <span>{{ op.label }}</span>
               <span class="tag">{{ op.node }}</span>
               <span v-if="op.revision" class="tag accent">v{{ op.revision }}</span>
               <span v-if="op.flow_id" class="tag mono">流 #{{ op.flow_id }}</span>
@@ -865,6 +842,17 @@ watch(
           </div>
         </div>
       </div>
+      <button v-if="auditRows.length > 10" class="btn-ghost btn-sm" :aria-expanded="showAudit" @click="showAudit = !showAudit">
+        {{ showAudit ? '收起' : '查看全部记录（' + auditRows.length + '）' }}
+      </button>
     </section>
   </template>
 </template>
+
+<style scoped>
+.row-title, .row-title .tag {
+  flex-wrap: wrap;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+</style>

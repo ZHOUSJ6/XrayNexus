@@ -4,6 +4,7 @@ import {
   Activity,
   CheckCircle2,
   Cpu,
+  Globe,
   HardDrive,
   KeyRound,
   Layers,
@@ -154,6 +155,37 @@ async function saveRole() {
     else roleErr.value = (e as Error).message
   } finally {
     roleBusy.value = false
+  }
+}
+
+// ==================== PUBLIC HOST MODAL ====================
+const hostTarget = ref<NodeInfo>()
+const hostInput = ref('')
+const hostBusy = ref(false)
+const hostErr = ref('')
+
+function openHost(n: NodeInfo) {
+  hostTarget.value = n
+  hostInput.value = n.public_host || ''
+  hostErr.value = ''
+}
+
+async function saveHost() {
+  if (!hostTarget.value) return
+  hostBusy.value = true
+  hostErr.value = ''
+  try {
+    await api(`nodes/${hostTarget.value.id}/fleet`, {
+      public_host: hostInput.value.trim(),
+      confirm: true,
+    })
+    hostTarget.value = undefined
+    emit('changed')
+  } catch (e) {
+    if (e instanceof ApiError && e.status === 401) emit('expired')
+    else hostErr.value = (e as Error).message
+  } finally {
+    hostBusy.value = false
   }
 }
 
@@ -392,16 +424,16 @@ onBeforeUnmount(() => clearInterval(fleetPoll))
 
 <template>
   <!-- Top Action Toolbar -->
-  <div class="toolbar">
+  <div v-if="!standalone" class="toolbar">
     <div class="search-box">
       <Search :size="14" />
       <input v-model="search" class="input" aria-label="搜索节点" placeholder="搜索节点名称或 ID…" />
     </div>
     <div class="spacer"></div>
-    <button v-if="!standalone" class="btn" @click="openFleetDrawer">
+    <button class="btn" @click="openFleetDrawer">
       <Sliders :size="14" />批量托管控制
     </button>
-    <button v-if="!standalone" class="btn-primary" @click="emit('createNode')">
+    <button class="btn-primary" @click="emit('createNode')">
       <Plus :size="14" />添加节点
     </button>
   </div>
@@ -415,50 +447,23 @@ onBeforeUnmount(() => clearInterval(fleetPoll))
     <p>{{ nodes.length ? '试试清空搜索条件。' : '点击「添加节点」生成一次性上报令牌并部署 agent。' }}</p>
   </div>
 
-  <section v-else class="bento-2">
+  <section v-else class="bento-2 node-list">
     <article v-for="n in filteredNodes" :key="n.id" class="card node-card">
       <!-- Card Header -->
       <div class="node-head">
         <div class="node-title-row">
           <div class="node-title">
-            <span class="dot" :class="n.revoked ? 'danger' : n.online ? 'ok' : ''"></span>
             <h3>{{ n.name }}</h3>
-            <span class="tag" :class="n.role === 'entry' ? 'accent' : n.role === 'relay' ? 'warn' : ''">
+            <span v-if="!standalone" class="tag" :class="n.role === 'entry' ? 'accent' : n.role === 'relay' ? 'warn' : ''">
               {{ roleLabel[n.role] || '未设定' }}
             </span>
             <span v-if="n.revoked" class="tag danger">已撤销</span>
           </div>
-          <div class="node-icon-actions">
-            <button v-if="!standalone && !n.revoked" class="btn-ghost btn-sm" @click="emit('rotateNode', n)" title="重置上报令牌">
-              <KeyRound :size="13" />
-            </button>
-            <button v-if="!standalone && !n.revoked" class="btn-ghost btn-sm" @click="emit('revokeNode', n)" title="撤销节点">
-              <Trash2 :size="13" style="color: var(--danger)" />
-            </button>
-          </div>
+          <span v-if="!n.revoked" :class="['tag', n.online ? 'ok' : 'warn']">{{ n.online ? '在线' : '离线' }}</span>
         </div>
         <div class="row-meta num">
-          最近上报 {{ ago(n.last_seen, now) }} · 活跃连接 {{ n.active_connections }} · 周期 {{ bytes(total(n)) }}
+          {{ n.last_seen ? '上报 ' + ago(n.last_seen, now) : '未上报' }} · {{ n.active_connections }} 个连接 · 周期 {{ bytes(total(n)) }}
         </div>
-        <div class="node-actions">
-          <button v-if="!standalone && !n.revoked" class="btn btn-sm" @click="openRole(n)" title="设置节点角色">
-            角色
-          </button>
-          <button v-if="!standalone && !n.revoked" class="btn btn-sm" @click="openPlan(n)" title="配置 VPS 流量套餐">
-            <Wallet :size="13" />套餐
-          </button>
-          <button class="btn btn-sm" @click="emit('openTraffic', { node: n.id })" title="查看该节点流量分析">
-            <Activity :size="13" />流量
-          </button>
-        </div>
-      </div>
-
-      <!-- Traffic Attribution Breakdown (when non-zero) -->
-      <div v-if="!standalone && total(n) > 0" class="attr-strip num">
-        <span><Layers :size="12" style="vertical-align: -2px" /> 归属拆分</span>
-        <span>入口 {{ bytes(n.entry_bytes || 0) }}</span>
-        <span>中转 {{ bytes(n.relay_bytes || 0) }}</span>
-        <span>未归属 {{ bytes(Math.max(0, total(n) - (n.entry_bytes || 0) - (n.relay_bytes || 0))) }}</span>
       </div>
 
       <!-- Host Telemetry Meters -->
@@ -506,99 +511,126 @@ onBeforeUnmount(() => clearInterval(fleetPoll))
             </div>
           </div>
         </div>
-
-        <div class="host-meta num">
-          <span>
-            网卡 {{ hostMap.get(n.id)!.sample!.device }}：
-            <template v-if="hostMap.get(n.id)?.diff && hostMap.get(n.id)!.diff!.seconds > 0">
-              ↓ {{ speed(hostMap.get(n.id)!.diff!.rx / hostMap.get(n.id)!.diff!.seconds) }}
-              ↑ {{ speed(hostMap.get(n.id)!.diff!.tx / hostMap.get(n.id)!.diff!.seconds) }}
-            </template>
-            <template v-else>等待下次采样</template>
-          </span>
-          <span>代理今日 {{ bytes(hostMap.get(n.id)!.today) }} · 本月 {{ bytes(hostMap.get(n.id)!.month) }}</span>
-          <span>负载 {{ hostMap.get(n.id)!.sample!.load1.toFixed(2) }} · 运行 {{ fmtUptime(hostMap.get(n.id)!.sample!.uptime) }}</span>
-          <span v-if="hostMap.get(n.id)?.stale" class="tag warn">主机采样过期</span>
-        </div>
       </div>
 
-      <!-- VPS Billing & Forecast Block -->
-      <div v-if="hostMap.get(n.id)?.plan && hostMap.get(n.id)?.forecast" class="plan-block">
-        <div class="plan-top">
-          <div class="row-title" style="font-size: 13px">
-            <Wallet :size="13" style="color: var(--accent)" />
-            <span>账期用量</span>
-            <span class="field-hint num">
-              {{ fmtShortDate(hostMap.get(n.id)!.forecast!.start, hostMap.get(n.id)!.plan?.timezone) }} – {{ fmtShortDate(hostMap.get(n.id)!.forecast!.end, hostMap.get(n.id)!.plan?.timezone) }}
-            </span>
-          </div>
-          <span class="tag num" :class="barTone(hostMap.get(n.id)!.forecast!.percent) || 'accent'">
-            {{ hostMap.get(n.id)!.forecast!.percent.toFixed(1) }}%
-          </span>
-        </div>
-
-        <div class="bar-track" style="height: 7px">
-          <div
-            class="bar-fill"
-            :class="barTone(hostMap.get(n.id)!.forecast!.percent)"
-            :style="{ width: Math.min(100, hostMap.get(n.id)!.forecast!.percent) + '%' }"
-          ></div>
-        </div>
-
-        <div class="plan-stats num">
-          <div>
-            <span>已用 / 额度</span>
-            <strong>{{ bytes(hostMap.get(n.id)!.forecast!.used) }} / {{ bytes(hostMap.get(n.id)!.plan!.quota) }}</strong>
-          </div>
-          <div>
-            <span>线性预计</span>
-            <strong>{{ bytes(hostMap.get(n.id)!.forecast!.predicted) }}</strong>
-          </div>
-          <div>
-            <span>日均预算</span>
-            <strong>{{ bytes(hostMap.get(n.id)!.forecast!.daily_budget) }}</strong>
-          </div>
-        </div>
-
-        <div class="plan-notes num">
-          <div v-if="hostMap.get(n.id)!.forecast!.seasonal_predicted != null">
-            工作日/周末差异化推算整期约 <strong>{{ bytes(hostMap.get(n.id)!.forecast!.seasonal_predicted) }}</strong>
-          </div>
-          <div v-else-if="hostMap.get(n.id)!.forecast!.partial" style="color: var(--warn)">
-            本期采样不完整（存在缺口或晚于期初），预测仅供参考
-          </div>
-          <div v-else>工作日与周末差异化预测样本不足</div>
-
-          <div v-if="hostMap.get(n.id)!.forecast!.previous" class="prev-row">
-            <span>
-              上一账期（{{ fmtShortDate(hostMap.get(n.id)!.forecast!.previous!.start, hostMap.get(n.id)!.plan?.timezone) }}–{{
-                fmtShortDate(hostMap.get(n.id)!.forecast!.previous!.end, hostMap.get(n.id)!.plan?.timezone)
-              }}）：已用 {{ bytes(hostMap.get(n.id)!.forecast!.previous!.used) }}
-            </span>
-            <span
-              v-if="hostMap.get(n.id)!.forecast!.previous!.coverage"
-              class="tag"
-              :class="hostMap.get(n.id)!.forecast!.used > hostMap.get(n.id)!.forecast!.previous!.used ? 'warn' : 'ok'"
-            >
-              {{ prevDeltaText(hostMap.get(n.id)!.forecast!.used, hostMap.get(n.id)!.forecast!.previous!.used) }}
-            </span>
-            <span v-else class="tag">记录不完整，未对比</span>
-          </div>
-        </div>
+      <div v-if="hostMap.get(n.id)?.plan && hostMap.get(n.id)?.forecast" class="plan-brief num">
+        <span>账期 {{ bytes(hostMap.get(n.id)!.forecast!.used) }} / {{ bytes(hostMap.get(n.id)!.plan!.quota) }}</span>
+        <span class="tag" :class="barTone(hostMap.get(n.id)!.forecast!.percent)">{{ hostMap.get(n.id)!.forecast!.percent.toFixed(1) }}%</span>
+        <span v-if="hostMap.get(n.id)!.forecast!.partial" class="tag warn" title="本期采样不完整，预测仅供参考">采样不完整</span>
       </div>
-
-      <!-- Outbound Health Probes -->
-      <div v-if="hostMap.get(n.id)?.sample?.probes?.length" class="probes-row">
-        <span
-          v-for="p in hostMap.get(n.id)!.sample!.probes"
-          :key="p.tag"
-          class="tag num"
-          :class="p.ok ? 'ok' : 'danger'"
-        >
-          <CheckCircle2 v-if="p.ok" :size="11" />
-          <XCircle v-else :size="11" />
-          {{ p.tag }} · {{ p.ok ? `${p.latency_ms}ms` : '失败' }}
+      <div v-if="hostMap.get(n.id)?.sample && (hostMap.get(n.id)?.stale || hostMap.get(n.id)?.sample?.probes?.some((p) => !p.ok))" class="pills">
+        <span v-if="hostMap.get(n.id)?.stale" class="tag warn">主机采样过期</span>
+        <span v-for="p in hostMap.get(n.id)?.sample?.probes?.filter((p) => !p.ok)" :key="p.tag" class="tag danger">
+          {{ p.tag }} 探测失败
         </span>
+      </div>
+
+      <div class="node-foot">
+        <button class="btn btn-sm" @click="emit('openTraffic', { node: n.id })" title="查看该节点流量分析">
+          <Activity :size="13" />流量
+        </button>
+        <details v-if="!n.revoked || total(n) || n.public_host || hostMap.get(n.id)?.sample || hostMap.get(n.id)?.forecast" class="disclosure">
+          <summary>{{ n.revoked ? '详情' : '详情与管理' }}</summary>
+          <div class="disclosure-body">
+            <div v-if="n.public_host"><span class="tag mono">{{ n.public_host }}</span></div>
+            <div v-if="!n.revoked" class="node-actions">
+              <button v-if="!standalone" class="btn btn-sm" @click="openRole(n)" title="设置节点角色">
+                角色
+              </button>
+              <button class="btn btn-sm" @click="openHost(n)" title="设置节点对外域名或 IP（供订阅默认使用）">
+                <Globe :size="13" />对外地址
+              </button>
+              <button v-if="!standalone" class="btn btn-sm" @click="openPlan(n)" title="配置 VPS 流量套餐">
+                <Wallet :size="13" />套餐
+              </button>
+            </div>
+            <!-- Traffic Attribution Breakdown (when non-zero) -->
+            <div v-if="!standalone && total(n) > 0" class="attr-strip num">
+              <span><Layers :size="12" style="vertical-align: -2px" /> 归属拆分</span>
+              <span>入口 {{ bytes(n.entry_bytes || 0) }}</span>
+              <span>中转 {{ bytes(n.relay_bytes || 0) }}</span>
+              <span>未归属 {{ bytes(Math.max(0, total(n) - (n.entry_bytes || 0) - (n.relay_bytes || 0))) }}</span>
+            </div>
+            <div v-if="hostMap.get(n.id)?.sample" class="host-meta num">
+              <span>
+                网卡 {{ hostMap.get(n.id)!.sample!.device }}：
+                <template v-if="hostMap.get(n.id)?.diff && hostMap.get(n.id)!.diff!.seconds > 0">
+                  ↓ {{ speed(hostMap.get(n.id)!.diff!.rx / hostMap.get(n.id)!.diff!.seconds) }}
+                  ↑ {{ speed(hostMap.get(n.id)!.diff!.tx / hostMap.get(n.id)!.diff!.seconds) }}
+                </template>
+                <template v-else>等待下次采样</template>
+              </span>
+              <span>代理今日 {{ bytes(hostMap.get(n.id)!.today) }} · 本月 {{ bytes(hostMap.get(n.id)!.month) }}</span>
+              <span>负载 {{ hostMap.get(n.id)!.sample!.load1.toFixed(2) }} · 运行 {{ fmtUptime(hostMap.get(n.id)!.sample!.uptime) }}</span>
+            </div>
+            <!-- VPS Billing & Forecast Block -->
+            <div v-if="hostMap.get(n.id)?.plan && hostMap.get(n.id)?.forecast" class="plan-block">
+              <div class="plan-top">
+                <div class="row-title" style="font-size: 13px">
+                  <Wallet :size="13" style="color: var(--accent)" />
+                  <span>账期预测</span>
+                  <span class="field-hint num">
+                    {{ fmtShortDate(hostMap.get(n.id)!.forecast!.start, hostMap.get(n.id)!.plan?.timezone) }} – {{ fmtShortDate(hostMap.get(n.id)!.forecast!.end, hostMap.get(n.id)!.plan?.timezone) }}
+                  </span>
+                </div>
+              </div>
+              <div class="plan-stats num">
+                <div>
+                  <span>线性预计</span>
+                  <strong>{{ bytes(hostMap.get(n.id)!.forecast!.predicted) }}</strong>
+                </div>
+                <div>
+                  <span>日均预算</span>
+                  <strong>{{ bytes(hostMap.get(n.id)!.forecast!.daily_budget) }}</strong>
+                </div>
+              </div>
+
+              <div class="plan-notes num">
+                <div v-if="hostMap.get(n.id)!.forecast!.seasonal_predicted != null">
+                  工作日/周末差异化推算整期约 <strong>{{ bytes(hostMap.get(n.id)!.forecast!.seasonal_predicted) }}</strong>
+                </div>
+
+                <div v-if="hostMap.get(n.id)!.forecast!.previous" class="prev-row">
+                  <span>
+                    上一账期（{{ fmtShortDate(hostMap.get(n.id)!.forecast!.previous!.start, hostMap.get(n.id)!.plan?.timezone) }}–{{
+                      fmtShortDate(hostMap.get(n.id)!.forecast!.previous!.end, hostMap.get(n.id)!.plan?.timezone)
+                    }}）：已用 {{ bytes(hostMap.get(n.id)!.forecast!.previous!.used) }}
+                  </span>
+                  <span
+                    v-if="hostMap.get(n.id)!.forecast!.previous!.coverage"
+                    class="tag"
+                    :class="hostMap.get(n.id)!.forecast!.used > hostMap.get(n.id)!.forecast!.previous!.used ? 'warn' : 'ok'"
+                  >
+                    {{ prevDeltaText(hostMap.get(n.id)!.forecast!.used, hostMap.get(n.id)!.forecast!.previous!.used) }}
+                  </span>
+                  <span v-else class="tag">记录不完整，未对比</span>
+                </div>
+              </div>
+            </div>
+
+            <!-- Outbound Health Probes -->
+            <div v-if="standalone && hostMap.get(n.id)?.sample?.probes?.length" class="probes-row">
+              <span
+                v-for="p in hostMap.get(n.id)!.sample!.probes"
+                :key="p.tag"
+                class="tag num"
+                :class="p.ok ? 'ok' : 'danger'"
+              >
+                <CheckCircle2 v-if="p.ok" :size="11" />
+                <XCircle v-else :size="11" />
+                {{ p.tag }} · {{ p.ok ? `${p.latency_ms}ms` : '失败' }}
+              </span>
+            </div>
+            <div v-if="!standalone && !n.revoked" class="node-actions">
+              <button class="btn-ghost btn-sm" @click="emit('rotateNode', n)" title="重置上报令牌">
+                <KeyRound :size="13" />重置上报令牌
+              </button>
+              <button class="btn-ghost btn-sm" style="color: var(--danger)" @click="emit('revokeNode', n)" title="撤销节点">
+                <Trash2 :size="13" />撤销节点
+              </button>
+            </div>
+          </div>
+        </details>
       </div>
     </article>
   </section>
@@ -636,6 +668,34 @@ onBeforeUnmount(() => clearInterval(fleetPoll))
       <button class="btn" @click="roleTarget = undefined">取消</button>
       <button class="btn-primary" :disabled="roleBusy" @click="saveRole">
         {{ roleBusy ? '保存中…' : '确认保存角色' }}
+      </button>
+    </template>
+  </ModalDrawer>
+
+  <!-- ==================== PUBLIC HOST MODAL ==================== -->
+  <ModalDrawer
+    v-if="hostTarget"
+    :title="`对外连接地址 · ${hostTarget.name}`"
+    subtitle="供动态订阅与分享链接默认使用，不含端口和协议前缀"
+    @close="hostTarget = undefined"
+  >
+    <div class="field">
+      <label class="field-label" for="node-public-host">域名或公网 IP（留空清除）</label>
+      <input
+        id="node-public-host"
+        v-model="hostInput"
+        class="input mono"
+        placeholder="例如 hk.example.com 或 203.0.113.10"
+        @keydown.enter="saveHost"
+      />
+      <span class="field-hint">配置后，跨节点动态订阅将自动填入该节点的对外主机名，无需每次手动填写。</span>
+    </div>
+    <div v-if="hostErr" class="banner danger">{{ hostErr }}</div>
+
+    <template #footer>
+      <button class="btn" @click="hostTarget = undefined">取消</button>
+      <button class="btn-primary" :disabled="hostBusy" @click="saveHost">
+        {{ hostBusy ? '保存中…' : '保存对外地址' }}
       </button>
     </template>
   </ModalDrawer>
@@ -821,11 +881,19 @@ onBeforeUnmount(() => clearInterval(fleetPoll))
 </template>
 
 <style scoped>
+.node-list { align-items: start; }
 .node-card {
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 10px;
+  overflow-wrap: anywhere;
 }
+.node-card .tag { white-space: normal; }
+.node-title-row > .tag { flex: none; }
+.node-foot { position: relative; min-height: 29px; }
+.node-foot > .btn { position: absolute; right: 0; top: 0; }
+.node-foot .disclosure-body { border-top: 1px solid var(--border); margin-top: 6px; }
+.plan-brief { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 12px; color: var(--ink-2); }
 
 .node-head {
   display: flex;
@@ -853,13 +921,6 @@ onBeforeUnmount(() => clearInterval(fleetPoll))
   font-size: 15.5px;
   font-weight: 700;
   letter-spacing: -0.015em;
-}
-
-.node-icon-actions {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  flex-shrink: 0;
 }
 
 .node-actions {
@@ -940,7 +1001,7 @@ onBeforeUnmount(() => clearInterval(fleetPoll))
 
 .plan-stats {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 8px;
 }
 
@@ -1050,9 +1111,4 @@ onBeforeUnmount(() => clearInterval(fleetPoll))
   gap: 8px;
 }
 
-@media (max-width: 540px) {
-  .plan-stats {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-}
 </style>

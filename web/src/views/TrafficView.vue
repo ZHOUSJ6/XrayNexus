@@ -1,7 +1,10 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import {
   Activity,
+  ArrowDownWideNarrow,
+  ChartNoAxesCombined,
+  ChevronDown,
   Download,
   Globe,
   History,
@@ -13,12 +16,13 @@ import {
   Shield,
   SlidersHorizontal,
   Trash2,
+  UserRound,
   X,
 } from '@lucide/vue'
 import TrendChart from '../components/TrendChart.vue'
 import ModalDrawer from '../components/ModalDrawer.vue'
-import ShareDonut from '../components/ShareDonut.vue'
-import type { DonutSlice } from '../components/ShareDonut.vue'
+import TrafficRanking from '../components/TrafficRanking.vue'
+import { METRICS, drillTarget, metricText, rankingGroups, useTrafficRanking } from '../lib/traffic'
 import {
   api,
   ApiError,
@@ -27,6 +31,7 @@ import {
   bytes,
   countryName,
   dateTime,
+  displayUser,
   duration,
   fromLocalInputToISO,
   geoBadgeText,
@@ -35,7 +40,6 @@ import {
   nextLocalDayStart,
   speed,
   toLocalInput,
-  total,
   type AnalysisReport,
   type AnalysisRow,
   type GeoIPStatus,
@@ -65,87 +69,61 @@ const tab = ref<'analysis' | 'live' | 'rules'>(props.initialTab || 'analysis')
 
 // ==================== TAB 1: MULTI-DIM ANALYSIS ====================
 const QUICK_DIMS = [
-  { id: 'category', label: '业务类型' },
-  { id: 'service', label: '细分服务' },
-  { id: 'domain', label: '目标域名' },
-  { id: 'source_ip', label: '来源 IP' },
-  { id: 'identity', label: '用户身份' },
-  { id: 'user_id', label: '用户标识' },
-  { id: 'inbound', label: '入站' },
-  { id: 'outbound', label: '出站' },
-  { id: 'country', label: '国家/地区' },
-  { id: 'region', label: '省市地区' },
-  { id: 'isp', label: '运营商' },
+  { id: 'category', label: '业务类型', short: '业务' },
+  { id: 'service', label: '细分服务', short: '服务' },
+  { id: 'source_ip', label: '来源 IP', short: '来源 IP' },
+  { id: 'domain', label: '目标域名', short: '域名' },
+  { id: 'identity', label: '用户身份', short: '用户' },
 ]
-
-const ALL_DIMS: Record<string, string> = {
-  category: '业务类型',
-  service: '细分服务',
-  domain: '目标域名',
-  source_ip: '来源 IP',
-  identity: '用户身份',
-  user_id: '用户标识',
-  target_ip: '目标 IP',
-  target_country: '目标国家',
-  inbound: '入站',
-  outbound: '出站',
-  network: '传输协议',
-  country: '来源国家',
-  region: '省市地区',
-  isp: '运营商',
-  asn: 'ASN',
-  node: '节点',
-  hour: '小时',
-  day: '自然日',
-  month: '月份',
+const MORE_DIMS = {
+  用户与节点: { user_id: '用户标识', node: '节点', inbound: '入站', outbound: '出站', network: '传输协议' },
+  来源归属: { country: '来源国家', region: '省市地区', isp: '运营商', asn: 'ASN' },
+  访问目标: { target_ip: '目标 IP', target_country: '目标国家', target_region: '目标地区', target_isp: '目标运营商', target_asn: '目标 ASN' },
+  时间: { minute: '分钟', hour: '小时', day: '自然日', month: '月份' },
 }
-
-const DRILL_NEXT: Record<string, string> = {
-  category: 'service',
-  service: 'domain',
-  domain: 'source_ip',
-  source_ip: 'domain',
-  identity: 'source_ip',
-  user_id: 'source_ip',
-  inbound: 'source_ip',
-  outbound: 'category',
-  country: 'region',
-  region: 'isp',
-  isp: 'source_ip',
-}
-
+const ALL_DIMS: Record<string, string> = Object.fromEntries([
+  ...QUICK_DIMS.map(({ id, label }) => [id, label]),
+  ...Object.values(MORE_DIMS).flatMap((dims) => Object.entries(dims)),
+])
 const nodeFilter = ref(props.handoff?.node || '')
 const period = ref<'today' | '24h' | '7d' | '30d' | 'month' | 'custom'>(
-  props.handoff?.start && props.handoff?.end ? 'custom' : '24h',
+  props.handoff?.start && props.handoff?.end ? 'custom' : props.handoff?.period || '24h',
 )
 const customStart = ref(props.handoff?.start || toLocalInput(Date.now() - 86400_000))
 const customEnd = ref(props.handoff?.end || toLocalInput(Date.now()))
 const tzLabel = browserTimeZoneLabel()
 const group1 = ref(props.handoff?.group || 'category')
 const group2 = ref('')
-const sortBy = ref<'total' | 'down' | 'up' | 'starts'>('total')
+const moreGroup = computed(() => QUICK_DIMS.some(({ id }) => id === group1.value) ? '' : group1.value)
+const sortBy = ref<keyof typeof METRICS>('total')
+const showDetails = ref(props.handoff?.filters?.identity !== undefined)
+const charts = ref(false)
+const exportMenu = ref<HTMLDetailsElement>()
 const limit = ref(20)
+const hasOptions = computed(() => !!group2.value || limit.value !== 20)
 const search = ref('')
 const filters = ref<Record<string, string>>(props.handoff?.filters ? { ...props.handoff.filters } : {})
+const filterCount = computed(() => Object.keys(filters.value).length)
 const handoffNote = ref(props.handoff?.note || '')
-
-const report = ref<AnalysisReport>()
-const analysisBusy = ref(false)
-const analysisErr = ref('')
 
 const chartGrain = ref<'hour' | 'day'>('hour')
 const chartReport = ref<AnalysisReport>()
+const chartErr = ref('')
 
 function applyHandoff(h?: RangeHandoff) {
   if (!h) return
   if (h.node !== undefined) nodeFilter.value = h.node
-  if (h.group) group1.value = h.group
+  if (h.group) selectGroup(h.group)
+  if (h.period) period.value = h.period
   if (h.start && h.end) {
     period.value = 'custom'
     customStart.value = h.start
     customEnd.value = h.end
   }
-  if (h.filters) filters.value = { ...h.filters }
+  if (h.filters) {
+    filters.value = { ...h.filters }
+    showDetails.value = h.filters.identity !== undefined
+  }
   handoffNote.value = h.note || ''
 }
 
@@ -157,65 +135,44 @@ watch(
   },
 )
 
-function buildQuery(extra: Record<string, string>) {
-  const q = new URLSearchParams({ period: period.value, ...extra })
-  q.set('tz', browserTimeZone())
-  if (search.value.trim()) q.set('q', search.value.trim())
+function selectGroup(group: string) {
+  if (group2.value === group) group2.value = ''
+  group1.value = group
+}
+
+const keyword = ref('')
+watch(search, (text, _, onCleanup) => {
+  const timer = window.setTimeout(() => { keyword.value = text.trim() }, 240)
+  onCleanup(() => clearTimeout(timer))
+})
+
+// 排行、图表和导出共用筛选范围。切换分组、排序或条数不改变趋势。
+const scope = computed(() => {
+  const q = new URLSearchParams({ period: period.value, tz: browserTimeZone() })
+  if (keyword.value) q.set('q', keyword.value)
   if (nodeFilter.value) q.set('f.node', nodeFilter.value)
   for (const [k, v] of Object.entries(filters.value)) q.set('f.' + k, v)
   if (period.value === 'custom') {
-    const sIso = fromLocalInputToISO(customStart.value)
-    const eIso = fromLocalInputToISO(customEnd.value)
-    if (sIso) q.set('start', sIso)
-    if (eIso) q.set('end', eIso)
+    const start = fromLocalInputToISO(customStart.value)
+    const end = fromLocalInputToISO(customEnd.value)
+    if (!start || !end || start >= end) return ''
+    q.set('start', start)
+    q.set('end', end)
   }
-  return q
-}
+  return q.toString()
+})
 
-const activeGroups = computed(() =>
-  group2.value && group2.value !== group1.value ? `${group1.value},${group2.value}` : group1.value,
-)
+const ranking = computed(() => {
+  if (tab.value !== 'analysis' || !scope.value) return ''
+  const q = new URLSearchParams(scope.value)
+  q.set('group', rankingGroups(group1.value, group2.value, showDetails.value).join(','))
+  q.set('sort', sortBy.value)
+  q.set('limit', String(limit.value))
+  return q.toString()
+})
 
-let aSeq = 0
-async function loadAnalysis() {
-  if (tab.value !== 'analysis') return
-  void loadServiceTop()
-  const id = ++aSeq
-  analysisBusy.value = true
-  try {
-    const q = buildQuery({ group: activeGroups.value, sort: sortBy.value, limit: String(limit.value) })
-    const res = await api<AnalysisReport>('analysis?' + q)
-    if (id !== aSeq) return
-    report.value = res
-    analysisErr.value = ''
-  } catch (e) {
-    if (id !== aSeq) return
-    if (e instanceof ApiError && e.status === 401) emit('expired')
-    else analysisErr.value = (e as Error).message
-  } finally {
-    if (id === aSeq) analysisBusy.value = false
-  }
-}
+const { report, analysisBusy, analysisErr } = useTrafficRanking(ranking, () => props.tick, () => emit('expired'))
 
-// 「业务流量占比」双栏卡片的右栏：细分服务 Top 6（同节点/时间/筛选条件）
-const svcTopReport = ref<AnalysisReport>()
-let svcSeq = 0
-async function loadServiceTop() {
-  if (tab.value !== 'analysis') return
-  if (group1.value !== 'category' || group2.value) return
-  const id = ++svcSeq
-  try {
-    const q = buildQuery({ group: 'service', sort: 'total', limit: '6' })
-    const res = await api<AnalysisReport>('analysis?' + q)
-    if (id !== svcSeq) return
-    svcTopReport.value = res
-  } catch (e) {
-    if (e instanceof ApiError && e.status === 401) emit('expired')
-    /* 其余失败静默，不影响主排行渲染 */
-  }
-}
-
-let cSeq = 0
 function preferredGrain(): 'hour' | 'day' {
   if (period.value === 'custom') {
     const hrs = (Date.parse(fromLocalInputToISO(customEnd.value)) - Date.parse(fromLocalInputToISO(customStart.value))) / 3600_000
@@ -224,29 +181,32 @@ function preferredGrain(): 'hour' | 'day' {
   return period.value === 'today' || period.value === '24h' ? 'hour' : 'day'
 }
 
-async function loadTrend() {
-  if (tab.value !== 'analysis') return
-  const id = ++cSeq
-  chartGrain.value = preferredGrain()
-  try {
-    const q = buildQuery({ group: chartGrain.value, limit: '1440' })
-    const res = await api<AnalysisReport>('analysis?' + q)
-    if (id !== cSeq) return
-    chartReport.value = res
-  } catch (e) {
-    if (id !== cSeq) return
-    if (e instanceof ApiError && e.status === 422 && chartGrain.value === 'hour') {
-      chartGrain.value = 'day'
-      try {
-        const q = buildQuery({ group: 'day', limit: '1440' })
-        const res = await api<AnalysisReport>('analysis?' + q)
-        if (id === cSeq) chartReport.value = res
-      } catch {
-        /* ignore */
-      }
-    }
+const trendScope = computed(() => tab.value === 'analysis' && charts.value ? scope.value : '')
+watch([trendScope, () => props.tick], async ([query], [prev], onCleanup) => {
+  if (query !== prev) {
+    chartReport.value = undefined
+    chartErr.value = ''
   }
-}
+  if (!query) return
+  let current = true
+  onCleanup(() => { current = false })
+  const load = (grain: string) => api<AnalysisReport>(`analysis?${query}&group=${grain}&limit=1440`)
+  try {
+    const grain = preferredGrain()
+    const result = await load(grain).catch((e) => {
+      if (current && e instanceof ApiError && e.status === 422 && grain === 'hour') return load('day')
+      throw e
+    })
+    if (!current) return
+    chartGrain.value = result.group[0] === 'hour' ? 'hour' : 'day'
+    chartReport.value = result
+    chartErr.value = ''
+  } catch (e) {
+    if (!current) return
+    if (e instanceof ApiError && e.status === 401) emit('expired')
+    else chartErr.value = (e as Error).message
+  }
+})
 
 const trendPoints = computed<Point[]>(() => {
   const r = chartReport.value
@@ -304,129 +264,30 @@ function onPickTrend(at: string) {
 }
 
 function drillRow(row: AnalysisRow) {
-  if (row.kind !== 'known' && row.kind !== 'unknown') return
-  const cols = report.value?.group || [group1.value]
-  const nextFilters = { ...filters.value }
-  cols.forEach((col, i) => {
-    if (row.keys[i] !== undefined) nextFilters[col] = row.keys[i]
-  })
-  filters.value = nextFilters
-  const nextDim = DRILL_NEXT[cols[0]]
-  if (nextDim && !nextFilters[nextDim]) {
-    group1.value = nextDim
+  if (!report.value) return
+  const next = drillTarget(report.value.group, row, filters.value)
+  if (next.node !== undefined) nodeFilter.value = next.node
+  filters.value = next.filters
+  if (next.group) {
+    group1.value = next.group
     group2.value = ''
   }
 }
 
 function clearFilter(key: string) {
-  const copy = { ...filters.value }
-  delete copy[key]
-  filters.value = copy
+  delete filters.value[key]
 }
 
 function exportCsv(masked: boolean) {
-  const q = buildQuery({
-    group: activeGroups.value,
-    sort: sortBy.value,
-    limit: String(limit.value),
-    format: masked ? 'masked' : 'csv',
-  })
-  window.location.href = '/api/v1/analysis?' + q
+  if (exportMenu.value) exportMenu.value.open = false
+  window.location.href = '/api/v1/analysis?' + ranking.value + '&format=' + (masked ? 'masked' : 'csv')
 }
 
-function formatDimValue(col: string, val: string): string {
-  if (!val) return '未知'
-  if (col === 'country' || col === 'target_country') {
-    const cn = countryName(val)
-    return cn && cn !== val.toUpperCase() ? `${cn} (${val})` : val
-  }
-  return val
-}
-
-function rowTitle(row: AnalysisRow): string {
-  if (row.kind === 'other') return '其余已知项'
-  if (row.kind === 'unknown_remainder') return '其余未知项'
-  const cols = report.value?.group || [group1.value]
-  return row.keys.map((k, i) => formatDimValue(cols[i] || '', k)).join(' · ')
-}
-
-function rowGeoBadges(row: AnalysisRow): string[] {
-  const geoMap = report.value?.geo
-  if (!geoMap) return []
-  const out: string[] = []
-  ;(report.value?.group || []).forEach((col, i) => {
-    if (col !== 'source_ip' && col !== 'target_ip') return
-    const badge = geoBadgeText(geoMap[row.keys[i]])
-    if (badge && !out.includes(badge)) out.push(badge)
-  })
-  return out
-}
-
-function rowNoteBadges(row: AnalysisRow): string[] {
-  const notes = report.value?.ip_notes
-  if (!notes) return []
-  const out: string[] = []
-  ;(report.value?.group || []).forEach((col, i) => {
-    if (col !== 'source_ip' && col !== 'target_ip') return
-    const note = notes[row.keys[i]]
-    if (note && !out.includes(note)) out.push(note)
-  })
-  return out
-}
-
-const pctText = (share: number): string => {
-  if (!share || share <= 0) return '0%'
-  if (share < 0.01) return '<1%'
-  return Math.round(share * 100) + '%'
-}
-
-// ---- 占比分布环形图（仅非时间维度展示） ----
-const TIME_DIMS = ['minute', 'hour', 'day', 'month']
-
-const showSplit = computed(
-  () => !!report.value && report.value.rows.length > 0 && !TIME_DIMS.includes(group1.value),
-)
-const showCategorySplit = computed(() => showSplit.value && group1.value === 'category' && !group2.value)
-
-const dimSlices = computed<DonutSlice[]>(() => {
-  const r = report.value
-  if (!showSplit.value || !r) return []
-  return r.rows.map((row, idx) => ({
-    key: String(idx),
-    label:
-      row.kind === 'unknown'
-        ? '未知'
-        : row.kind === 'other'
-          ? '其余已知项'
-          : row.kind === 'unknown_remainder'
-            ? '其余未知项'
-            : rowTitle(row),
-    value: sortBy.value === 'starts' ? row.starts : total(row),
-    share: row.share,
-    muted: row.kind !== 'known',
-    clickable: row.kind === 'known' || row.kind === 'unknown',
-  }))
-})
-
-const dimTotal = computed(() =>
-  report.value ? (sortBy.value === 'starts' ? report.value.starts : total(report.value)) : 0,
-)
-const dimTotalLabel = computed(() => (sortBy.value === 'starts' ? '次连接' : undefined))
-
-function onPickDim(item: DonutSlice) {
-  const row = report.value?.rows[Number(item.key)]
-  if (row) drillRow(row)
-}
-
-const svcTopRows = computed<AnalysisRow[]>(() => (svcTopReport.value?.rows || []).slice(0, 6))
-const svcTopMax = computed(() => Math.max(0.01, ...svcTopRows.value.map((r) => r.share || 0)))
-
-const svcTopLabel = (row: AnalysisRow): string =>
-  row.kind === 'other' ? '其余已知项' : row.keys[0] || '未知'
-
-function pickServiceTop(row: AnalysisRow) {
-  if (!row.keys[0]) return
-  filters.value = { ...filters.value, service: row.keys[0] }
+function closeExport(event: FocusEvent | KeyboardEvent) {
+  const menu = exportMenu.value
+  if (!menu || (event instanceof FocusEvent && menu.contains(event.relatedTarget as Node | null))) return
+  menu.open = false
+  if (event.type === 'keydown') menu.querySelector('summary')?.focus()
 }
 
 function chipLabel(key: string, val: string): string {
@@ -435,41 +296,16 @@ function chipLabel(key: string, val: string): string {
     const badge = geoBadgeText(report.value?.geo?.[val])
     if (badge) return `${dim}: ${val} (${badge})`
   }
-  if (key === 'country' || key === 'target_country') return `${dim}: ${formatDimValue(key, val)}`
+  if ((key === 'country' || key === 'target_country') && val) return `${dim}: ${countryName(val) || val}`
+  if (key === 'user_id') return `用户: ${displayUser(val, report.value?.user_labels?.[val])}`
   return `${dim}: ${val || '未知'}`
 }
-
-let searchTimer = 0
-watch([tab, nodeFilter, period, customStart, customEnd, group1, group2, sortBy, limit, filters], () => {
-  if (tab.value === 'analysis') {
-    loadAnalysis()
-    loadTrend()
-  }
-})
-watch(search, () => {
-  clearTimeout(searchTimer)
-  searchTimer = window.setTimeout(() => {
-    if (tab.value === 'analysis') {
-      loadAnalysis()
-      loadTrend()
-    }
-  }, 240)
-})
-watch(
-  () => props.tick,
-  () => {
-    if (tab.value === 'analysis') {
-      loadAnalysis()
-      loadTrend()
-    }
-  },
-)
 
 // ==================== TAB 2: LIVE CONNECTIONS ====================
 type FlatFlow = LiveFlow & { nodeId: string; nodeName: string; epoch: string }
 const liveNodes = ref<LiveNode[]>([])
 const livePaused = ref(false)
-const liveNodeFilter = ref('')
+const liveNodeFilter = ref(props.handoff?.node || '')
 const liveSearch = ref('')
 const liveSort = ref<'rate' | 'bytes' | 'age'>('rate')
 const liveErr = ref('')
@@ -510,7 +346,7 @@ const flatFlows = computed<FlatFlow[]>(() => {
     for (const f of n.flows || []) {
       const item: FlatFlow = { ...f, nodeId: n.id, nodeName: n.name, epoch: n.epoch }
       if (q) {
-        const hay = `${n.name} ${f.source_ip} ${f.domain} ${f.target_ip} ${f.user_id} ${f.service} ${f.category} ${f.inbound} ${f.outbound} ${f.network} ${geoBadgeText(f.source_geo)} ${geoBadgeText(f.target_geo)}`.toLowerCase()
+        const hay = `${n.name} ${f.source_ip} ${f.domain} ${f.target_ip} ${f.user_id} ${f.user_label || ''} ${f.service} ${f.category} ${f.inbound} ${f.outbound} ${f.network} ${geoBadgeText(f.source_geo)} ${geoBadgeText(f.target_geo)}`.toLowerCase()
         if (!hay.includes(q)) continue
       }
       out.push(item)
@@ -553,8 +389,13 @@ async function disconnectFlow(f: FlatFlow) {
   }
 }
 
+function endpoint(address: string, port: number) {
+  if (!address) return '未知'
+  if (!port) return address
+  return address.includes(':') ? `[${address}]:${port}` : `${address}:${port}`
+}
+
 function startLivePolling() {
-  clearInterval(liveTimer)
   loadLive()
   liveTimer = window.setInterval(() => {
     if (document.visibilityState === 'visible' && tab.value === 'live' && !livePaused.value) loadLive()
@@ -571,9 +412,21 @@ interface RuleItem {
   service: string
 }
 const rules = ref<RuleItem[]>([])
+const rulesPanel = ref<HTMLDetailsElement>()
+const ruleSearch = ref('')
+const pageSize = 6
+const rulePage = ref(0)
+// 保持正在编辑的搜索结果可见，直到用户更改搜索条件。
+const matchingRules = ref<RuleItem[]>([])
+watch([ruleSearch, rules, () => rules.value.length], ([search]) => {
+  const q = search.trim().toLowerCase()
+  matchingRules.value = rules.value.filter((r) => !q || [r.pattern, r.category, r.service].some((s) => s.toLowerCase().includes(q)))
+})
+const rulePages = computed(() => Math.max(1, Math.ceil(matchingRules.value.length / pageSize)))
+const visibleRules = computed(() => matchingRules.value.slice(rulePage.value * pageSize, (rulePage.value + 1) * pageSize))
+watch(ruleSearch, () => { rulePage.value = 0 })
+watch(rulePages, (pages) => { rulePage.value = Math.min(rulePage.value, pages - 1) })
 const ruleVersion = ref('')
-const hasGeosite = ref(false)
-const hasGeo = ref(false)
 const rulesBusy = ref(false)
 const rulesNotice = ref('')
 const rulesErr = ref('')
@@ -623,8 +476,6 @@ const geoBadges = computed<{ text: string; cls: string }[]>(() => {
 
 function applyGeoStatus(geo: GeoIPStatus, resetForm = false) {
   geoip.value = geo
-  hasGeo.value = geo.loaded || !!geo.region_loaded
-  hasGeosite.value = geo.geosite_loaded
   if (resetForm) {
     geoAuto.value = geo.auto_update
     geoInterval.value = geo.interval_hours
@@ -756,18 +607,22 @@ async function loadRulesAndRetention() {
       api<{ minute_days: number; hour_days: number; receipt_days: number; last_run: string | null }>('retention'),
       geoTask,
     ])
+    ruleSearch.value = ''
+    rulePage.value = 0
     rules.value = cls.rules || []
     ruleVersion.value = cls.version
-    hasGeosite.value = cls.geosite
-    hasGeo.value = cls.geo
     retention.value = ret
     if (geo) applyGeoStatus(geo, true)
   } catch (e) {
     if (e instanceof ApiError && e.status === 401) emit('expired')
+    else rulesErr.value = (e as Error).message
   }
 }
 
 function addRule() {
+  ruleSearch.value = ''
+  rulePage.value = 0
+  if (rulesPanel.value) rulesPanel.value.open = true
   rules.value.unshift({
     id: 'custom-' + Math.random().toString(36).slice(2, 7),
     match: 'suffix',
@@ -818,37 +673,21 @@ async function saveRetention() {
 
 watch(tab, (t) => {
   stopGeoPolling()
-  if (t === 'analysis') {
-    loadAnalysis()
-    loadTrend()
-  } else if (t === 'live') {
-    startLivePolling()
-  } else if (t === 'rules') {
-    loadRulesAndRetention()
-  }
-})
+  clearInterval(liveTimer)
+  if (t === 'live') startLivePolling()
+  else if (t === 'rules') loadRulesAndRetention()
+}, { immediate: true })
 watch(liveNodeFilter, loadLive)
 
-onMounted(() => {
-  if (tab.value === 'analysis') {
-    loadAnalysis()
-    loadTrend()
-  } else if (tab.value === 'live') {
-    startLivePolling()
-  } else {
-    loadRulesAndRetention()
-  }
-})
 onBeforeUnmount(() => {
   clearInterval(liveTimer)
-  clearTimeout(searchTimer)
   stopGeoPolling()
 })
 </script>
 
 <template>
   <!-- Sub-tab Bar -->
-  <div class="toolbar">
+  <div class="toolbar traffic-nav">
     <div class="segmented" role="tablist">
       <button role="tab" :aria-selected="tab === 'analysis'" :class="{ active: tab === 'analysis' }" @click="tab = 'analysis'">
         多维分析
@@ -869,78 +708,91 @@ onBeforeUnmount(() => {
 
     <div class="spacer"></div>
 
-    <template v-if="tab === 'analysis'">
-      <button class="btn btn-sm" @click="exportCsv(false)"><Download :size="14" />导出 CSV</button>
-      <button class="btn-ghost btn-sm" @click="exportCsv(true)">脱敏导出</button>
-    </template>
+    <details
+      v-if="tab === 'analysis'"
+      ref="exportMenu"
+      class="export-menu"
+      @focusout="closeExport"
+      @keydown.esc="closeExport"
+    >
+      <summary class="btn btn-sm" aria-label="导出数据"><Download :size="15" /><span>导出</span></summary>
+      <div class="export-actions" @mousedown.prevent>
+        <button class="btn-ghost" :disabled="!report || search.trim() !== keyword" @click="exportCsv(false)">导出 CSV</button>
+        <button class="btn-ghost" :disabled="!report || search.trim() !== keyword" @click="exportCsv(true)">脱敏导出</button>
+      </div>
+    </details>
     <template v-else-if="tab === 'live'">
-      <button class="btn btn-sm" @click="livePaused = !livePaused">
+      <button
+        class="btn btn-sm live-pause"
+        :aria-label="livePaused ? '恢复刷新' : '暂停刷新'"
+        :aria-pressed="livePaused"
+        @click="livePaused = !livePaused"
+      >
         <Play v-if="livePaused" :size="14" /><Pause v-else :size="14" />
-        {{ livePaused ? '恢复刷新' : '暂停刷新' }}
+        <span>{{ livePaused ? '恢复刷新' : '暂停刷新' }}</span>
       </button>
     </template>
   </div>
 
   <!-- ==================== MULTI-DIM ANALYSIS ==================== -->
   <template v-if="tab === 'analysis'">
-    <!-- Quick Dimension Pills -->
-    <div class="pills" aria-label="快捷分析维度">
-      <button
-        v-for="d in QUICK_DIMS"
-        :key="d.id"
-        class="pill"
-        :class="{ active: group1 === d.id }"
-        @click="group1 = d.id"
-      >
-        {{ d.label }}
-      </button>
-    </div>
-
-    <!-- Filter Controls -->
-    <div class="card card-tight">
-      <div class="toolbar">
-        <select class="select" aria-label="选择节点" v-model="nodeFilter">
-          <option value="">全部节点</option>
-          <option v-for="n in nodes" :key="n.id" :value="n.id">{{ n.name }}</option>
-        </select>
-
-        <select class="select" aria-label="时间范围" v-model="period">
-          <option value="today">今日</option>
-          <option value="24h">近 24 小时</option>
-          <option value="7d">近 7 天</option>
-          <option value="30d">近 30 天</option>
-          <option value="month">本月</option>
-          <option value="custom">自定义时段</option>
-        </select>
-
-        <select class="select" aria-label="交叉维度" v-model="group2">
-          <option value="">不交叉</option>
-          <option v-for="(lbl, id) in ALL_DIMS" :key="id" :value="id" :disabled="id === group1">× {{ lbl }}</option>
-        </select>
-
-        <select class="select" aria-label="排序指标" v-model="sortBy">
-          <option value="total">按总流量</option>
-          <option value="down">按下载</option>
-          <option value="up">按上传</option>
-          <option value="starts">按连接数</option>
-        </select>
-
+    <div class="analysis-controls">
+      <div class="analysis-tools">
+        <div class="analysis-range">
+          <select class="select" aria-label="时间范围" v-model="period" @change="handoffNote = ''">
+            <option value="today">今日</option>
+            <option value="24h">近 24 小时</option>
+            <option value="7d">近 7 天</option>
+            <option value="30d">近 30 天</option>
+            <option value="month">本月</option>
+            <option value="custom">自定义时段</option>
+          </select>
+          <select v-if="!standalone" class="select" aria-label="选择节点" v-model="nodeFilter">
+            <option value="">全部节点</option>
+            <option v-for="n in nodes" :key="n.id" :value="n.id">{{ n.name }}</option>
+          </select>
+        </div>
         <div class="search-box">
           <Search :size="14" />
-          <input v-model="search" class="input" aria-label="搜索维度" placeholder="搜索 IP、域名、服务…" />
+          <input v-model="search" type="search" class="input" aria-label="搜索维度" placeholder="搜索 IP、域名、服务…" />
         </div>
+        <button class="btn" :aria-expanded="showDetails" title="查看每位用户的流量，还可按 IP、域名等拆分" aria-controls="rank-options" @click="showDetails = !showDetails">
+          <SlidersHorizontal :size="15" />明细
+        </button>
+        <button class="btn" :aria-expanded="charts" title="查看流量趋势" aria-controls="analysis-charts" @click="charts = !charts">
+          <ChartNoAxesCombined :size="16" />趋势
+        </button>
       </div>
 
-      <div v-if="period === 'custom'" class="toolbar" style="margin-top: 10px">
-        <input v-model="customStart" type="datetime-local" class="input" style="width: auto" aria-label="开始时间" />
-        <span class="field-hint">至</span>
-        <input v-model="customEnd" type="datetime-local" class="input" style="width: auto" aria-label="结束时间" />
+      <div v-if="period === 'custom'" class="toolbar time-range">
+        <label>从<input v-model="customStart" type="datetime-local" class="input" aria-label="开始时间" @input="handoffNote = ''" /></label>
+        <label>至<input v-model="customEnd" type="datetime-local" class="input" aria-label="结束时间" @input="handoffNote = ''" /></label>
+        <span class="field-hint">本地时间 ({{ tzLabel }})</span>
       </div>
 
-      <div v-if="Object.keys(filters).length" class="chips" style="margin-top: 10px">
-        <button v-for="(val, key) in filters" :key="key" class="chip" @click="clearFilter(key)">
+      <div v-if="showDetails" id="rank-options" class="toolbar rank-options">
+        <label>再按什么拆分
+          <select class="select" aria-label="再按什么拆分" v-model="group2">
+            <option value="">不再拆分</option>
+            <option v-for="(label, id) in ALL_DIMS" :key="id" :value="id" :disabled="id === group1">{{ label }}</option>
+          </select>
+        </label>
+        <label>排行条数
+          <select class="select" aria-label="排行条数" v-model.number="limit">
+            <option v-for="count in [10, 20, 50]" :key="count" :value="count">Top {{ count }}</option>
+          </select>
+        </label>
+      </div>
+
+      <div v-if="filterCount || (!showDetails && hasOptions)" class="chips">
+        <button v-for="(val, key) in filters" :key="key" class="chip" :title="key === 'user_id' ? val : undefined" @click="clearFilter(key)">
           {{ chipLabel(key, val) }} <X :size="12" />
         </button>
+        <button v-if="filterCount > 1" class="btn-ghost btn-sm" @click="filters = {}">清空下钻条件</button>
+        <template v-if="!showDetails">
+          <button v-if="group2" class="chip" @click="group2 = ''">按{{ ALL_DIMS[group2] }}拆分 <X :size="12" /></button>
+          <button v-if="limit !== 20" class="chip" @click="limit = 20">Top {{ limit }} <X :size="12" /></button>
+        </template>
       </div>
     </div>
 
@@ -948,137 +800,72 @@ onBeforeUnmount(() => {
       <span>{{ handoffNote }}</span>
       <button class="btn-ghost btn-sm" @click="handoffNote = ''">知道了</button>
     </div>
-    <div v-if="analysisErr" class="banner danger" role="alert">{{ analysisErr }}</div>
+    <div v-if="!scope" class="banner warn" role="alert">请选择完整的时段，结束时间应晚于开始时间。</div>
+    <div v-else-if="analysisErr" class="banner danger" role="alert">{{ analysisErr }}</div>
 
-    <!-- Integrated Trend Chart -->
-    <section class="card card-tight">
-      <div class="card-head" style="margin-bottom: 8px">
+    <section class="card analysis-card" aria-label="流量分析结果" :aria-busy="analysisBusy">
+      <div class="analysis-summary num" role="group" aria-label="排序指标">
+        <button
+          v-for="(label, metric) in METRICS"
+          :key="metric"
+          :aria-pressed="sortBy === metric"
+          :title="'按' + label + '查看'"
+          @click="sortBy = metric"
+        >
+          <span>{{ label }} <ArrowDownWideNarrow v-if="sortBy === metric" :size="14" /></span>
+          <strong>{{ report ? metricText(report, metric) : '—' }}</strong>
+        </button>
+      </div>
+      <div v-if="report?.gaps" class="banner warn">数据存在 {{ report.gaps }} 处上报缺口</div>
+
+      <div v-if="charts && scope" id="analysis-charts">
         <div>
-          <h2 class="card-title">趋势分布</h2>
-          <p class="card-sub">
-            本地时间 ({{ tzLabel }}) {{ chartGrain === 'hour' ? '按小时' : '按自然日' }} · 橙色刻度为无上报缺失时段 · 点击时段缩窄范围
-          </p>
-        </div>
-      </div>
-      <TrendChart
-        v-if="trendPoints.some((p) => p.reported)"
-        :points="trendPoints"
-        :hourly="chartGrain === 'hour'"
-        :dark="dark"
-        :height="196"
-        clickable
-        @pick="onPickTrend"
-      />
-      <div v-else class="empty" style="padding: 24px 0">
-        <h3>当前筛选范围内暂无趋势数据</h3>
-      </div>
-    </section>
-
-    <!-- 占比分布（非时间维度） -->
-    <section v-if="showCategorySplit" class="card">
-      <div class="split-grid">
-        <div class="split-col">
-          <h3 class="split-title">业务流量占比</h3>
-          <ShareDonut
-            :items="dimSlices"
-            :total-bytes="dimTotal"
-            :total-label="dimTotalLabel"
-            empty-text="当前范围暂无分类流量"
-            @pick="onPickDim"
+          <h3 class="card-title">流量趋势</h3>
+          <p class="card-sub">{{ tzLabel }} · 点击时段筛选 · 橙色为无上报</p>
+          <TrendChart
+            v-if="!chartErr && trendPoints.some((p) => p.reported)"
+            :points="trendPoints"
+            :hourly="chartGrain === 'hour'"
+            :dark="dark"
+            :height="174"
+            clickable
+            @pick="onPickTrend"
           />
+          <div v-else class="empty">{{ chartErr || (chartReport ? '暂无趋势数据' : '正在加载趋势…') }}</div>
         </div>
-        <div class="split-divider"></div>
-        <div class="split-col">
-          <h3 class="split-title">细分服务排行</h3>
-          <div v-if="!svcTopRows.length" class="split-none">当前范围暂无服务流量</div>
-          <button
-            v-for="row in svcTopRows"
-            :key="row.keys[0]"
-            class="svc-top-row"
-            :disabled="row.kind !== 'known'"
-            @click="pickServiceTop(row)"
+      </div>
+
+      <div class="dimensions" role="group" aria-label="分析维度">
+        <button
+          v-for="{ id, label, short } in QUICK_DIMS"
+          :key="id"
+          :aria-label="label"
+          :aria-pressed="group1 === id"
+          @click="selectGroup(id)"
+        >
+          <span class="full-label">{{ label }}</span>
+          <span class="short-label">{{ short }}</span>
+        </button>
+        <label class="more-dims" :class="{ selected: moreGroup }">
+          {{ moreGroup ? ALL_DIMS[moreGroup] : '更多' }} <ChevronDown :size="14" />
+          <select
+            aria-label="更多维度"
+            :value="moreGroup"
+            @change="selectGroup(($event.target as HTMLSelectElement).value)"
           >
-            <span class="svc-top-name" :title="svcTopLabel(row)">{{ svcTopLabel(row) }}</span>
-            <span class="svc-top-bar"><i :style="{ width: Math.max(3, ((row.share || 0) / svcTopMax) * 100) + '%' }"></i></span>
-            <span class="svc-top-right num">
-              <span class="svc-top-pct">{{ pctText(row.share) }}</span>
-              <span class="svc-top-bytes">{{ bytes(total(row)) }}</span>
-            </span>
-          </button>
-          <span v-if="svcTopRows.length" class="field-hint" style="margin-top: 8px">点击服务可筛选后下钻</span>
-        </div>
-      </div>
-    </section>
-    <section v-else-if="showSplit && dimSlices.length" class="card card-tight">
-      <div class="compact-donut">
-        <h3 class="split-title">
-          占比分布 · {{ sortBy === 'starts' ? '按连接数' : '按流量' }}
-        </h3>
-        <ShareDonut
-          :items="dimSlices"
-          :total-bytes="dimTotal"
-          :total-label="dimTotalLabel"
-          empty-text="暂无数据"
-          @pick="onPickDim"
-        />
-      </div>
-    </section>
-
-    <!-- Breakdown List -->
-    <section class="card">
-      <div v-if="report" class="toolbar" style="margin-bottom: 14px">
-        <div class="pills num">
-          <span class="tag accent">总量 {{ bytes(total(report)) }}</span>
-          <span class="tag">下载 {{ bytes(report.downlink_bytes) }}</span>
-          <span class="tag">上传 {{ bytes(report.uplink_bytes) }}</span>
-          <span class="tag">新建 {{ report.starts }}</span>
-          <span v-if="report.gaps" class="tag warn">缺口 {{ report.gaps }}</span>
-        </div>
-        <div class="spacer"></div>
-        <select class="select" aria-label="排行条数" v-model.number="limit">
-          <option :value="10">Top 10</option>
-          <option :value="20">Top 20</option>
-          <option :value="50">Top 50</option>
-        </select>
+            <option value="" disabled>更多维度</option>
+            <optgroup v-for="(dims, section) in MORE_DIMS" :key="section" :label="section">
+              <option v-for="(label, id) in dims" :key="id" :value="id">{{ label }}</option>
+            </optgroup>
+          </select>
+        </label>
       </div>
 
-      <div v-if="!report?.rows.length" class="empty">
+      <div v-if="scope && !analysisErr && !report?.rows.length" class="empty">
         <h3>{{ analysisBusy ? '正在汇总…' : '暂无匹配流量记录' }}</h3>
       </div>
 
-      <div v-else class="list breakdown-list">
-        <button
-          v-for="(row, idx) in report.rows"
-          :key="idx"
-          class="list-row clickable breakdown-row"
-          :disabled="row.kind === 'other' || row.kind === 'unknown_remainder'"
-          @click="drillRow(row)"
-        >
-          <div class="bd-top">
-            <div class="bd-main">
-              <div class="row-title">
-                <span :class="{ mono: group1 === 'source_ip' || group1 === 'domain' || group1 === 'user_id' }">
-                  {{ rowTitle(row) }}
-                </span>
-                <span v-for="badge in rowGeoBadges(row)" :key="badge" class="tag">{{ badge }}</span>
-                <span v-for="note in rowNoteBadges(row)" :key="'note-' + note" class="tag">{{ note }}</span>
-                <span v-if="row.kind === 'unknown'" class="tag">未知</span>
-                <span v-if="row.partial" class="tag warn">不完整</span>
-              </div>
-              <div class="row-meta num">
-                ↓ {{ bytes(row.downlink_bytes) }} · ↑ {{ bytes(row.uplink_bytes) }} · {{ row.starts }} 次连接
-              </div>
-            </div>
-            <div class="bd-right num">
-              <span class="bd-bytes">{{ bytes(total(row)) }}</span>
-              <span class="bd-pct">{{ pctText(row.share) }}</span>
-            </div>
-          </div>
-          <div class="bd-bar">
-            <i :style="{ width: Math.max(2, row.share * 100) + '%' }"></i>
-          </div>
-        </button>
-      </div>
+      <TrafficRanking v-if="report?.rows.length" :report="report" :nodes="nodes" :show-details="showDetails" @drill="drillRow" @expired="emit('expired')" />
     </section>
   </template>
 
@@ -1103,17 +890,16 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <div class="card">
-      <div class="toolbar" style="margin-bottom: 12px">
-        <select class="select" aria-label="连接节点" v-model="liveNodeFilter">
+    <div class="card live-card">
+      <div class="live-tools">
+        <select v-if="!standalone" class="select" aria-label="连接节点" v-model="liveNodeFilter">
           <option value="">全部节点</option>
           <option v-for="n in nodes" :key="n.id" :value="n.id">{{ n.name }}</option>
         </select>
         <div class="search-box">
           <Search :size="14" />
-          <input v-model="liveSearch" class="input" aria-label="搜索连接" placeholder="搜索 IP、域名、用户、节点…" />
+          <input v-model="liveSearch" type="search" class="input" aria-label="搜索连接" placeholder="搜索 IP、域名、用户、节点…" />
         </div>
-        <div class="spacer"></div>
         <select class="select" aria-label="连接排序" v-model="liveSort">
           <option value="rate">按实时速率</option>
           <option value="bytes">按累计流量</option>
@@ -1125,8 +911,7 @@ onBeforeUnmount(() => {
 
       <div v-if="!flatFlows.length" class="empty">
         <Activity :size="24" />
-        <h3>当前没有活跃连接</h3>
-        <p>节点每秒推送逻辑连接快照，新流量建立后将实时出现在这里。</p>
+        <h3>{{ liveSearch.trim() ? '没有匹配的连接' : '当前没有活跃连接' }}</h3>
       </div>
 
       <div v-else class="list">
@@ -1139,18 +924,20 @@ onBeforeUnmount(() => {
           <div class="row-main">
             <div class="row-title">
               <span class="mono">{{ f.domain || f.target_ip || '未知目标' }}</span>
-              <span v-if="geoBadgeText(f.target_geo)" class="tag">{{ geoBadgeText(f.target_geo) }}</span>
-              <span class="tag">{{ f.network.toUpperCase() }}</span>
-              <span v-if="f.service" class="tag accent">{{ f.service }}</span>
+              <span v-if="f.user_id || f.user_label" class="tag accent bd-user" :title="f.user_id">
+                <UserRound :size="12" aria-hidden="true" /><span>{{ displayUser(f.user_id, f.user_label) }}</span>
+              </span>
+              <span v-if="f.service" class="tag">{{ f.service }}</span>
             </div>
-            <div class="row-meta mono">
+            <div class="row-meta">
               {{ f.source_ip || '未知来源' }}{{ geoBadgeText(f.source_geo) ? ' (' + geoBadgeText(f.source_geo) + ')' : '' }} ·
-              {{ f.nodeName }} · {{ f.inbound || '—' }} → {{ f.outbound || '—' }}
+              {{ f.nodeName }} · {{ f.network.toUpperCase() }} · {{ f.inbound || '—' }} → {{ f.outbound || '—' }}
             </div>
           </div>
-          <div class="row-right num" style="flex-direction: column; align-items: flex-end; gap: 2px">
-            <span style="font-weight: 650; color: var(--down)">↓ {{ speed(f.down_bps) }}</span>
-            <span class="row-meta">↑ {{ speed(f.up_bps) }} · {{ bytes(f.downlink + f.uplink) }} · {{ duration(Date.now() - f.started_ms) }}</span>
+          <div class="flow-rate num">
+            <span>↓ {{ speed(f.down_bps) }}</span>
+            <span>↑ {{ speed(f.up_bps) }}</span>
+            <span class="row-meta">{{ bytes(f.downlink + f.uplink) }} · {{ duration(Date.now() - f.started_ms) }}</span>
           </div>
         </button>
       </div>
@@ -1164,42 +951,36 @@ onBeforeUnmount(() => {
       :subtitle="`${inspected.nodeName} · 逻辑流 #${inspected.id}`"
       @close="inspected = undefined"
     >
-      <div class="kv-grid">
+      <div class="kv-grid flow-detail">
         <div class="kv">
-          <span class="kv-k">来源 IP / 端口</span>
-          <span class="kv-v mono">{{ inspected.source_ip || '未知' }}:{{ inspected.source_port }}</span>
+          <span class="kv-k">用户</span>
+          <span class="kv-v" :title="inspected.user_id">{{ displayUser(inspected.user_id, inspected.user_label) }}</span>
         </div>
         <div class="kv">
-          <span class="kv-k">来源归属</span>
-          <span class="kv-v">{{ geoText(inspected.source_geo) }}</span>
-        </div>
-        <div class="kv">
-          <span class="kv-k">目标地址</span>
-          <span class="kv-v mono">{{ inspected.target_ip || '—' }}:{{ inspected.target_port }}</span>
-        </div>
-        <div class="kv">
-          <span class="kv-k">目标归属</span>
-          <span class="kv-v">{{ geoText(inspected.target_geo) }}</span>
-        </div>
-        <div class="kv">
-          <span class="kv-k">入站 → 出站</span>
-          <span class="kv-v mono">{{ inspected.inbound || '—' }} → {{ inspected.outbound || '—' }}</span>
-        </div>
-        <div class="kv">
-          <span class="kv-k">业务分类</span>
+          <span class="kv-k">业务</span>
           <span class="kv-v">{{ inspected.category || '未知' }}{{ inspected.service ? ' · ' + inspected.service : '' }}</span>
         </div>
         <div class="kv">
-          <span class="kv-k">下载 / 上传（精确）</span>
-          <span class="kv-v num">{{ inspected.downlink.toLocaleString() }} B / {{ inspected.uplink.toLocaleString() }} B</span>
+          <span class="kv-k">来源</span>
+          <span class="kv-v mono">{{ endpoint(inspected.source_ip, inspected.source_port) }}</span>
+          <span class="row-meta">{{ geoText(inspected.source_geo) }}</span>
         </div>
         <div class="kv">
-          <span class="kv-k">承载关系</span>
-          <span class="kv-v">{{ inspected.carrier ? 'Mux 子流 #' + inspected.carrier : '独立承载' }}</span>
+          <span class="kv-k">目标</span>
+          <span class="kv-v mono">{{ endpoint(inspected.target_ip || inspected.domain, inspected.target_port) }}</span>
+          <span v-if="inspected.target_ip" class="row-meta">{{ geoText(inspected.target_geo) }}</span>
         </div>
-        <div class="kv" style="grid-column: 1 / -1">
-          <span class="kv-k">用户标识</span>
-          <span class="kv-v mono">{{ inspected.user_id || '未识别' }}</span>
+        <div class="kv">
+          <span class="kv-k">入站 → 出站</span>
+          <span class="kv-v">{{ inspected.inbound || '—' }} → {{ inspected.outbound || '—' }}</span>
+        </div>
+        <div class="kv">
+          <span class="kv-k">协议与承载</span>
+          <span class="kv-v">{{ inspected.network.toUpperCase() }} · {{ inspected.carrier ? 'Mux 子流 #' + inspected.carrier : '独立承载' }}</span>
+        </div>
+        <div class="kv">
+          <span class="kv-k">下载 / 上传</span>
+          <span class="kv-v num">{{ inspected.downlink.toLocaleString() }} B / {{ inspected.uplink.toLocaleString() }} B</span>
         </div>
         <div class="kv">
           <span class="kv-k">建立时间</span>
@@ -1211,14 +992,14 @@ onBeforeUnmount(() => {
 
       <div class="toolbar" style="margin-top: 8px">
         <button
-          v-if="!standalone && inspected.source_ip"
+          v-if="inspected.source_ip"
           class="btn btn-sm"
           @click="emit('openPolicy', { node: inspected.nodeId, kind: 'ip', subject: inspected.source_ip })"
         >
           <Shield :size="13" />来源 IP 策略
         </button>
         <button
-          v-if="!standalone && inspected.user_id"
+          v-if="inspected.user_id"
           class="btn btn-sm"
           @click="emit('openPolicy', { node: inspected.nodeId, kind: 'user', subject: inspected.user_id })"
         >
@@ -1247,17 +1028,15 @@ onBeforeUnmount(() => {
     <section class="card">
       <div class="card-head">
         <div class="geo-head">
-          <h2 class="card-title geo-title">
-            <Globe :size="16" />GeoIP / ip2region / GeoSite 离线规则库
-            <span v-for="b in geoBadges" :key="b.text" class="tag" :class="b.cls">{{ b.text }}</span>
+          <h2 class="card-title">
+            <Globe :size="16" />离线规则库
           </h2>
-          <p class="card-sub">
-            默认来源 Loyalsoldier/geoip、lionsoul2014/ip2region（国内省市运营商 + 海外城市）与 v2ray-rules-dat · 可点「补全历史」回填缺失项
-          </p>
+          <div class="pills" style="margin-top: 8px">
+            <span v-for="b in geoBadges" :key="b.text" class="tag" :class="b.cls">{{ b.text }}</span>
+          </div>
         </div>
         <div v-if="geoip" class="toolbar">
           <template v-if="geoManagedAny">
-            <button class="btn btn-sm" :disabled="geoSaving" @click="saveGeo">保存设置</button>
             <button
               class="btn-primary btn-sm"
               :disabled="geoUpdating || !!geoip.updating || geoBackfilling || !!geoip.backfilling"
@@ -1287,104 +1066,40 @@ onBeforeUnmount(() => {
         当前使用本地挂载归属库（NEXUS_LOCATIONS），在线自动更新已停用
       </div>
 
-      <div class="geo-grid">
-        <div class="geo-cell">
-          <span class="field-label">GeoIP 网段数</span>
-          <span class="geo-val num">{{ geoip?.loaded ? geoip.entries.toLocaleString() : '—' }}</span>
+      <details v-if="geoManagedAny" class="disclosure">
+        <summary>数据源与更新设置</summary>
+        <div class="disclosure-body">
+          <div class="toolbar">
+            <label class="geo-check-row">
+              <input v-model="geoAuto" type="checkbox" />自动更新
+            </label>
+            <select v-model.number="geoInterval" class="select" aria-label="更新周期">
+              <option :value="24">每天</option>
+              <option :value="72">每 3 天</option>
+              <option :value="168">每周</option>
+              <option :value="336">每两周</option>
+              <option :value="720">每 30 天</option>
+            </select>
+            <span v-if="geoip?.last_checked_at" class="field-hint">上次检查 {{ dateTime(geoip.last_checked_at) }}</span>
+          </div>
+          <label v-if="geoip?.mode === 'managed'" class="field">
+            <span class="field-label">GeoIP · {{ geoip.updated_at ? dateTime(geoip.updated_at) : '尚未更新' }}</span>
+            <input v-model.trim="geoUrl" class="input mono" aria-label="GeoIP 数据源 URL" placeholder="默认数据源" />
+          </label>
+          <label v-if="geoip?.region_mode === 'managed'" class="field">
+            <span class="field-label">ip2region · {{ geoip.region_updated_at ? dateTime(geoip.region_updated_at) : '尚未更新' }}</span>
+            <input v-model.trim="regionUrl" class="input mono" aria-label="ip2region 省市运营商库 URL" placeholder="默认数据源" />
+          </label>
+          <label v-if="geoip?.geosite_mode === 'managed'" class="field">
+            <span class="field-label">GeoSite · {{ geoip.geosite_updated_at ? dateTime(geoip.geosite_updated_at) : '尚未更新' }}</span>
+            <input v-model.trim="geositeUrl" class="input mono" aria-label="GeoSite 数据源 URL" placeholder="默认数据源" />
+          </label>
+          <div class="toolbar">
+            <span class="field-hint">填写 HTTPS 镜像地址，留空恢复默认。</span>
+            <button class="btn btn-sm" :disabled="geoSaving" @click="saveGeo">保存设置</button>
+          </div>
         </div>
-        <div class="geo-cell">
-          <span class="field-label">GeoIP SHA-256 前 12 位</span>
-          <span class="geo-val mono">{{ geoip?.sha256 ? geoip.sha256.slice(0, 12) : '—' }}</span>
-        </div>
-        <div class="geo-cell">
-          <span class="field-label">GeoIP 上次更新</span>
-          <span class="geo-val">{{ geoip?.updated_at ? dateTime(geoip.updated_at) : '尚未更新' }}</span>
-        </div>
-        <div class="geo-cell">
-          <span class="field-label">ip2region 分段数</span>
-          <span class="geo-val num">{{ geoip?.region_loaded ? (geoip.region_entries || 0).toLocaleString() : '—' }}</span>
-        </div>
-        <div class="geo-cell">
-          <span class="field-label">ip2region SHA-256 前 12 位</span>
-          <span class="geo-val mono">{{ geoip?.region_sha256 ? geoip.region_sha256.slice(0, 12) : '—' }}</span>
-        </div>
-        <div class="geo-cell">
-          <span class="field-label">ip2region 上次更新</span>
-          <span class="geo-val">{{ geoip?.region_updated_at ? dateTime(geoip.region_updated_at) : '尚未更新' }}</span>
-        </div>
-        <div class="geo-cell">
-          <span class="field-label">GeoSite 域名数</span>
-          <span class="geo-val num">{{ geoip?.geosite_loaded ? (geoip.geosite_entries || 0).toLocaleString() : '—' }}</span>
-        </div>
-        <div class="geo-cell">
-          <span class="field-label">GeoSite SHA-256 前 12 位</span>
-          <span class="geo-val mono">{{ geoip?.geosite_sha256 ? geoip.geosite_sha256.slice(0, 12) : '—' }}</span>
-        </div>
-        <div class="geo-cell">
-          <span class="field-label">GeoSite 上次更新</span>
-          <span class="geo-val">{{ geoip?.geosite_updated_at ? dateTime(geoip.geosite_updated_at) : '尚未更新' }}</span>
-        </div>
-        <div class="geo-cell">
-          <span class="field-label">上次检查</span>
-          <span class="geo-val">{{ geoip?.last_checked_at ? dateTime(geoip.last_checked_at) : '尚未检查' }}</span>
-        </div>
-      </div>
-
-      <div v-if="geoManagedAny" class="geo-form">
-        <label class="field geo-check">
-          <span class="field-label">后台自动更新</span>
-          <span class="geo-check-row">
-            <input v-model="geoAuto" type="checkbox" />
-            <span>启用后台自动更新</span>
-          </span>
-        </label>
-        <label class="field">
-          <span class="field-label">更新周期</span>
-          <select v-model.number="geoInterval" class="select" aria-label="更新周期">
-            <option :value="24">24（每天）</option>
-            <option :value="72">72（每 3 天）</option>
-            <option :value="168">168（每周，推荐）</option>
-            <option :value="336">336（每两周）</option>
-            <option :value="720">720（每 30 天）</option>
-          </select>
-        </label>
-        <label class="field geo-span">
-          <span class="field-label">GeoIP 数据源 URL</span>
-          <input
-            v-model.trim="geoUrl"
-            class="input mono"
-            placeholder="https://github.com/Loyalsoldier/geoip/releases/latest/download/geoip.dat"
-            aria-label="GeoIP 数据源 URL"
-          />
-          <span class="field-hint">支持留空恢复默认，或填写 HTTPS 加速镜像；更新时自动校验 .sha256sum</span>
-        </label>
-        <label class="field geo-span">
-          <span class="field-label">ip2region 省市运营商库 URL</span>
-          <input
-            v-model.trim="regionUrl"
-            class="input mono"
-            :disabled="geoip?.region_mode !== 'managed'"
-            placeholder="https://raw.githubusercontent.com/lionsoul2014/ip2region/master/data/ip2region_v4.xdb"
-            aria-label="ip2region 省市运营商库 URL"
-          />
-          <span class="field-hint">
-            {{ geoip?.region_mode === 'managed' ? 'lionsoul2014/ip2region v4 库（中国省市运营商 + 海外城市）· 支持留空恢复默认或填写 HTTPS .xdb 镜像' : 'ip2region 为本地挂载模式，在线更新已停用' }}
-          </span>
-        </label>
-        <label class="field geo-span">
-          <span class="field-label">GeoSite 数据源 URL</span>
-          <input
-            v-model.trim="geositeUrl"
-            class="input mono"
-            :disabled="geoip?.geosite_mode !== 'managed'"
-            placeholder="https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat"
-            aria-label="GeoSite 数据源 URL"
-          />
-          <span class="field-hint">
-            {{ geoip?.geosite_mode === 'managed' ? 'Loyalsoldier/v2ray-rules-dat 域名分类库 · 支持留空恢复默认或填写加速镜像' : 'GeoSite 为本地挂载模式，在线更新已停用' }}
-          </span>
-        </label>
-      </div>
+      </details>
     </section>
 
     <section class="card">
@@ -1392,7 +1107,7 @@ onBeforeUnmount(() => {
         <div>
           <h2 class="card-title"><SlidersHorizontal :size="16" />业务分类规则</h2>
           <p class="card-sub">
-            按优先级匹配 · 仅影响新入账流量 · GeoSite {{ hasGeosite ? '已加载' : '未挂载' }} · 归属库 {{ hasGeo ? '已加载' : '未挂载' }}
+            按优先级匹配，仅影响新入账流量
           </p>
         </div>
         <div class="toolbar">
@@ -1404,28 +1119,45 @@ onBeforeUnmount(() => {
       <div v-if="rulesErr" class="banner danger" style="margin-bottom: 12px">{{ rulesErr }}</div>
       <div v-if="rulesNotice" class="banner ok" style="margin-bottom: 12px">{{ rulesNotice }}</div>
 
-      <div class="list">
-        <div v-for="(r, idx) in rules" :key="idx" class="rule-row">
-          <select class="select" v-model="r.match" aria-label="匹配类型">
-            <option value="domain">完整域名</option>
-            <option value="suffix">域名后缀</option>
-            <option value="regex">正则</option>
-            <option value="cidr">IP / CIDR</option>
-            <option value="geosite">GeoSite</option>
-          </select>
-          <input v-model.trim="r.pattern" class="input mono" placeholder="如 openai.com" aria-label="匹配模式" />
-          <input v-model.trim="r.category" class="input" placeholder="业务分类" aria-label="业务分类" />
-          <input v-model.trim="r.service" class="input" placeholder="细分服务" aria-label="细分服务" />
-          <input v-model.number="r.priority" type="number" class="input num" style="width: 78px" aria-label="优先级" />
-          <button class="btn-icon" aria-label="删除规则" @click="rules.splice(idx, 1)"><Trash2 :size="14" /></button>
+      <details ref="rulesPanel" class="disclosure">
+        <summary>管理规则（{{ rules.length }}）</summary>
+        <div class="disclosure-body">
+          <div class="toolbar">
+            <div class="search-box">
+              <Search :size="14" />
+              <input v-model="ruleSearch" class="input" type="search" placeholder="搜索域名、分类或服务" aria-label="搜索规则" />
+            </div>
+            <template v-if="rulePages > 1">
+              <button class="btn btn-sm" :disabled="!rulePage" @click="rulePage--">上一页</button>
+              <span class="field-hint num">{{ rulePage + 1 }} / {{ rulePages }}</span>
+              <button class="btn btn-sm" :disabled="rulePage + 1 >= rulePages" @click="rulePage++">下一页</button>
+            </template>
+          </div>
+          <div v-if="!visibleRules.length" class="field-hint">暂无匹配规则</div>
+          <div v-else class="list">
+            <div v-for="r in visibleRules" :key="r.id" class="rule-row">
+              <select class="select" v-model="r.match" aria-label="匹配类型">
+                <option value="domain">完整域名</option>
+                <option value="suffix">域名后缀</option>
+                <option value="regex">正则</option>
+                <option value="cidr">IP / CIDR</option>
+                <option value="geosite">GeoSite</option>
+              </select>
+              <input v-model.trim="r.pattern" class="input mono" placeholder="如 openai.com" aria-label="匹配模式" />
+              <input v-model.trim="r.category" class="input" placeholder="业务分类" aria-label="业务分类" />
+              <input v-model.trim="r.service" class="input" placeholder="细分服务" aria-label="细分服务" />
+              <input v-model.number="r.priority" type="number" class="input num" style="width: 78px" aria-label="优先级" />
+              <button class="btn-icon" aria-label="删除规则" @click="rules.splice(rules.indexOf(r), 1)"><Trash2 :size="14" /></button>
+            </div>
+          </div>
         </div>
-      </div>
+      </details>
     </section>
 
     <section class="card">
       <div class="card-head">
         <div>
-          <h2 class="card-title">分层数据保留</h2>
+          <h2 class="card-title">数据保留天数</h2>
           <p class="card-sub">
             自动将过期明细降采样汇总 · 上次维护 {{ retention.last_run ? dateTime(retention.last_run) : '尚未运行' }}
           </p>
@@ -1438,15 +1170,15 @@ onBeforeUnmount(() => {
 
       <div class="ret-grid">
         <label class="field">
-          <span class="field-label">分钟明细（天）</span>
+          <span class="field-label">分钟明细</span>
           <input v-model.number="retention.minute_days" type="number" min="1" max="365" class="input num" />
         </label>
         <label class="field">
-          <span class="field-label">小时汇总（天）</span>
+          <span class="field-label">小时汇总</span>
           <input v-model.number="retention.hour_days" type="number" min="1" max="3650" class="input num" />
         </label>
         <label class="field">
-          <span class="field-label">批次去重回执（天）</span>
+          <span class="field-label">去重回执</span>
           <input v-model.number="retention.receipt_days" type="number" min="1" max="365" class="input num" />
         </label>
       </div>
@@ -1455,6 +1187,39 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.live-card { container-type: inline-size; }
+.live-tools {
+  display: grid;
+  grid-template-columns: minmax(115px, 220px) minmax(0, 1fr) auto;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.live-tools .search-box {
+  grid-column: 2;
+  max-width: none;
+}
+.live-tools .search-box:first-child { grid-column: 1 / 3; }
+.flow-rate {
+  font-size: 12px;
+  font-weight: 600;
+  text-align: right;
+  flex: none;
+  display: grid;
+  gap: 2px;
+}
+.flow-rate > :first-child { color: var(--down); }
+.flow-rate > :nth-child(2) { color: var(--up); }
+.flow-rate .row-meta { font-weight: 400; }
+.flow-detail { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+@container (max-width: 530px) {
+  .live-tools { grid-template-columns: minmax(0, 1fr) auto; }
+  .live-tools .search-box:not(:first-child) { grid-area: 2 / 1 / 3 / -1; }
+  .live-tools .search-box:first-child { grid-column: 1; }
+  .live-tools .select { padding-right: 8px; }
+  .flow-row { flex-direction: column; align-items: stretch; gap: 6px; padding-inline: 0; }
+  .flow-rate { display: flex; flex-wrap: wrap; gap: 4px 10px; }
+  .flow-rate .row-meta { margin-left: auto; }
+}
 .rule-row {
   display: grid;
   grid-template-columns: 112px minmax(140px, 1.4fr) minmax(90px, 1fr) minmax(90px, 1fr) 78px 34px;
@@ -1471,242 +1236,252 @@ onBeforeUnmount(() => {
 .geo-head {
   min-width: 0;
 }
-.breakdown-row .row-title,
 .flow-row .row-title {
   flex-wrap: wrap;
   white-space: normal;
 }
-.breakdown-row .row-title > span:first-child,
 .flow-row .row-title > span:first-child {
   overflow-wrap: anywhere;
 }
 
-/* ---- 占比分布卡片 ---- */
-.split-grid {
+/* Analysis controls */
+.export-menu {
+  position: relative;
+}
+.export-menu summary {
+  cursor: pointer;
+  list-style: none;
+}
+.export-menu summary::-webkit-details-marker {
+  display: none;
+}
+.export-actions {
+  position: absolute;
+  z-index: 5;
+  top: calc(100% + 6px);
+  right: 0;
   display: grid;
-  grid-template-columns: minmax(0, 1.1fr) auto minmax(0, 1fr);
-  gap: 20px;
-  align-items: start;
-  min-width: 0;
+  padding: 4px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  box-shadow: var(--shadow-sm);
 }
-.split-col {
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-}
-.split-divider {
-  width: 1px;
-  align-self: stretch;
-  background: var(--border);
-}
-.split-title {
-  margin: 0 0 12px;
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--muted);
-  letter-spacing: 0.01em;
-}
-.split-none {
-  font-size: 12.5px;
-  color: var(--muted);
-  padding: 6px 0;
-}
-.svc-top-row {
-  display: grid;
-  grid-template-columns: minmax(58px, 30%) minmax(0, 1fr) auto;
-  align-items: center;
-  gap: 10px;
-  width: 100%;
-  min-width: 0;
-  padding: 6px 4px;
-  border-radius: 8px;
-  text-align: left;
-  transition: background 0.12s ease;
-}
-.svc-top-row:hover:not(:disabled) {
-  background: var(--surface-2);
-}
-.svc-top-name {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-size: 12.5px;
-  font-weight: 550;
-  color: var(--ink-2);
-}
-.svc-top-bar {
-  display: block;
-  height: 7px;
-  border-radius: 999px;
-  background: var(--bg-soft, rgba(148, 163, 184, 0.18));
-  overflow: hidden;
-  min-width: 0;
-}
-.svc-top-bar i {
-  display: block;
-  height: 100%;
-  border-radius: 999px;
-  background: linear-gradient(90deg, var(--accent, #5b7ce6), #47a3c7);
-  transition: width 0.3s ease;
-}
-.svc-top-right {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex: none;
-  font-variant-numeric: tabular-nums;
-}
-.svc-top-pct {
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--ink-2);
-  white-space: nowrap;
-  min-width: 34px;
-  text-align: right;
-}
-.svc-top-bytes {
-  font-size: 12px;
-  color: var(--muted);
-  white-space: nowrap;
-}
-.compact-donut {
+.analysis-controls {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  gap: 4px;
-  min-width: 0;
-}
-.compact-donut .split-title {
-  margin-bottom: 4px;
-}
-
-/* ---- 排行卡片行：两段式（标题/数值 + 全宽细进度条） ---- */
-.breakdown-list {
-  gap: 8px;
-}
-.list-row.breakdown-row {
-  display: flex;
-  flex-direction: column;
-  align-items: stretch;
-  gap: 8px;
-  padding: 11px 12px 11px;
-  border: 1px solid var(--border);
-  border-radius: 12px;
-  border-bottom: 1px solid var(--border);
-  transition: background 0.12s ease, border-color 0.12s ease;
-}
-.list-row.breakdown-row:hover:not(:disabled) {
-  background: var(--surface-2);
-  border-color: var(--border-strong);
-}
-.bd-top {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
   gap: 10px;
   min-width: 0;
-  width: 100%;
+  container-type: inline-size;
 }
-.bd-main {
+.analysis-tools,
+.analysis-range {
+  display: flex;
   min-width: 0;
-  flex: 1;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-.bd-right {
-  display: flex;
-  align-items: baseline;
   gap: 8px;
-  flex: none;
-  min-width: 0;
-  text-align: right;
 }
-.bd-bytes {
-  font-weight: 650;
-  font-size: 13px;
+.analysis-range {
+  flex: 0 1 338px;
+}
+.analysis-range .select {
+  flex: 1;
+  text-overflow: ellipsis;
+}
+.analysis-range .select:first-child:not(:only-child) {
+  flex: 0 0 128px;
+}
+.analysis-tools .search-box {
+  max-width: none;
+}
+.analysis-tools .btn[aria-expanded='true'] {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent);
+}
+.analysis-controls label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  color: var(--muted);
+  font-size: 12px;
   white-space: nowrap;
+}
+.rank-options,
+.time-range {
+  gap: 10px 22px;
+}
+.analysis-controls .chip {
+  max-width: 100%;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+.chip svg {
+  flex: none;
+}
+.analysis-card {
+  container-type: inline-size;
+}
+.analysis-summary {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+  margin-bottom: 10px;
+}
+.analysis-summary button {
+  text-align: left;
+  padding: 9px 14px;
+  border-radius: 9px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.analysis-summary button:hover {
+  background: var(--surface-2);
+}
+.analysis-summary span {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.analysis-summary strong {
+  display: block;
+  font-size: 21px;
+  font-weight: 650;
+  color: var(--ink);
+  letter-spacing: -0.025em;
+  overflow-wrap: anywhere;
+}
+.analysis-summary button[aria-pressed='true'] {
+  background: var(--accent-soft);
+  color: var(--accent-hover);
+}
+.analysis-summary button[aria-pressed='true'] strong {
+  color: inherit;
+}
+#analysis-charts {
+  display: grid;
+  gap: 20px;
+  border-top: 1px solid var(--border);
+  padding: 16px 0;
+}
+#analysis-charts .card-title {
+  font-size: 14px;
+  margin-bottom: 5px;
+}
+.dimensions {
+  display: flex;
+  gap: 22px;
+  border-bottom: 1px solid var(--border);
+  font-size: 13px;
+  color: var(--muted);
+}
+.dimensions button,
+.more-dims {
+  padding: 10px 0;
+  border-bottom: 2px solid transparent;
+  white-space: nowrap;
+}
+.more-dims {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  position: relative;
+}
+.more-dims select {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+  cursor: pointer;
+}
+.more-dims:focus-within {
+  outline: 2px solid var(--accent-border);
+}
+.dimensions button:hover,
+.more-dims:hover {
   color: var(--ink);
 }
-.bd-pct {
-  font-size: 12px;
-  color: var(--muted);
+.dimensions [aria-pressed='true'],
+.more-dims.selected {
+  color: var(--accent);
+  font-weight: 650;
+  border-color: currentColor;
+}
+.short-label {
+  display: none;
+}
+
+.bd-user svg {
+  flex: none;
+}
+.bd-user span {
+  max-width: 15em;
   white-space: nowrap;
-  min-width: 36px;
-  text-align: right;
-  font-variant-numeric: tabular-nums;
-}
-.bd-bar {
-  width: 100%;
-  height: 6px;
-  border-radius: 999px;
-  background: var(--bg-soft, rgba(148, 163, 184, 0.18));
   overflow: hidden;
+  text-overflow: ellipsis;
 }
-.bd-bar i {
-  display: block;
-  height: 100%;
-  border-radius: 999px;
-  background: linear-gradient(90deg, var(--accent, #5b7ce6), #47a3c7);
-  transition: width 0.3s ease;
-}
-@media (max-width: 820px) {
-  .split-grid {
-    grid-template-columns: minmax(0, 1fr);
-    gap: 14px;
+@container (max-width: 660px) {
+  .analysis-tools {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto auto;
   }
-  .split-divider {
-    width: 100%;
-    height: 1px;
+  .analysis-range {
+    grid-column: 1 / -1;
+  }
+  .analysis-tools .btn {
+    padding-inline: 9px;
+  }
+  .rank-options label,
+  .rank-options select,
+  .time-range label {
+    flex: 1 1 100%;
+  }
+  .dimensions {
+    justify-content: space-between;
+    gap: 4px;
+  }
+  .analysis-summary button {
+    padding: 6px 9px;
+  }
+  .analysis-summary strong {
+    font-size: 17px;
   }
 }
-.geo-title {
-  flex-wrap: wrap;
-  min-width: 0;
-  row-gap: 4px;
+@container (max-width: 485px) {
+  .full-label { display: none; }
+  .short-label { display: inline; }
+  .dimensions { font-size: 12.5px; }
 }
-.geo-title .tag,
-.breakdown-row .tag,
+@container (min-width: 324px) and (max-width: 485px) {
+  .analysis-summary { gap: 2px; }
+  .analysis-summary button { padding: 7px 4px; }
+  .analysis-summary strong { font-size: min(4.2cqi, 17px); }
+  .analysis-summary span { gap: 3px; }
+}
+@container (max-width: 323px) {
+  .analysis-summary {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 4px 8px;
+  }
+}
+.live-pause[aria-pressed='true'] { color: var(--warn); background: var(--warn-soft); }
+@media (max-width: 360px) {
+  .live-pause span { display: none; }
+}
+@media (max-width: 430px) {
+  .traffic-nav .segmented button { padding-inline: 8px; }
+  .traffic-nav .spacer,
+  .export-menu summary span { display: none; }
+  .traffic-nav { justify-content: space-between; }
+}
 .flow-row .tag {
   max-width: 100%;
   white-space: normal;
   overflow-wrap: anywhere;
 }
-.geo-head .card-sub {
-  overflow-wrap: anywhere;
-}
 .geo-break {
   word-break: break-word;
-}
-.geo-grid {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 12px;
-}
-.geo-cell {
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-  min-width: 0;
-  max-width: 100%;
-}
-.geo-val {
-  font-size: 13px;
-  font-weight: 550;
-  min-width: 0;
-  max-width: 100%;
-  overflow-wrap: anywhere;
-}
-.geo-form {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-  gap: 12px;
-  margin-top: 14px;
-  padding-top: 14px;
-  border-top: 1px solid var(--border);
-}
-.geo-span {
-  grid-column: 1 / -1;
 }
 .geo-check-row {
   display: flex;
@@ -1723,25 +1498,9 @@ onBeforeUnmount(() => {
   margin: 0;
 }
 @media (max-width: 780px) {
-  .geo-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-}
-@media (max-width: 560px) {
-  .geo-grid,
-  .geo-form {
-    grid-template-columns: minmax(0, 1fr);
-  }
-  .geo-span {
-    grid-column: auto;
-  }
-}
-@media (max-width: 780px) {
   .rule-row {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
-  .ret-grid {
-    grid-template-columns: minmax(0, 1fr);
-  }
+  .ret-grid { gap: 6px; }
 }
 </style>

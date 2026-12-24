@@ -2,11 +2,11 @@
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import {
   Check,
+  ChevronRight,
   Copy,
   FileCode2,
   GitCompare,
   KeyRound,
-  Link2,
   Network,
   Play,
   Plus,
@@ -14,48 +14,59 @@ import {
   RotateCw,
   Save,
   Search,
-  Shield,
   ShieldAlert,
   Square,
   Upload,
   Users,
-  Wand2,
 } from '@lucide/vue'
 import ConfigCanvas from '../components/ConfigCanvas.vue'
 import ConfigTreeNode from '../components/ConfigTreeNode.vue'
-import ConfigWizard from '../components/ConfigWizard.vue'
 import ModalDrawer from '../components/ModalDrawer.vue'
+import SubscriptionsPanel from '../components/SubscriptionsPanel.vue'
+import UserLimits from '../components/UserLimits.vue'
+import { userLimitDraft, userLimitPayload } from '../lib/userLimits'
+import UsersPanel from '../components/UsersPanel.vue'
 import {
   api,
   ApiError,
   bytes,
-  dateTime,
+  displayUser,
   geoBadgeText,
   outcomeLabel,
-  parseLocalDateEndUnix,
-  toLocalDateInput,
   type ConfigDoc,
   type Edit,
   type GeoInfo,
   type ManagedState,
   type NodeInfo,
+  type RangeHandoff,
   type SubjectLink,
+  type UnifiedUser,
 } from '../lib/api'
 import { diffEntries, diffSummary } from '../lib/diff'
 
 const props = defineProps<{
   nodes: NodeInfo[]
   standalone?: boolean
-  initialTab?: 'core' | 'access' | 'subs'
+  initialTab?: 'core' | 'users' | 'access' | 'subs'
   initialPolicy?: SubjectLink
 }>()
 
 const emit = defineEmits<{
   expired: []
   changed: []
+  openTraffic: [handoff: RangeHandoff]
 }>()
 
-const tab = ref<'core' | 'access' | 'subs'>(props.initialTab || 'core')
+const tab = ref<'core' | 'users' | 'access' | 'subs'>(props.initialTab || 'core')
+const presetSubUser = ref<UnifiedUser>()
+watch(tab, (t) => {
+  if (t !== 'subs') presetSubUser.value = undefined
+})
+
+function openSubForUser(u: UnifiedUser) {
+  presetSubUser.value = { ...u }
+  tab.value = 'subs'
+}
 const activeNodes = computed(() => props.nodes.filter((n) => !n.revoked))
 const selectedNode = ref(props.initialPolicy?.node || activeNodes.value[0]?.id || props.nodes[0]?.id || '')
 
@@ -86,7 +97,7 @@ const doc = ref<ConfigDoc>()
 const origin = ref<{ label: string; document: Record<string, unknown> }>()
 const runningDoc = ref<{ revision: number; document: Record<string, unknown> }>()
 
-const editorMode = ref<'canvas' | 'tree' | 'wizard' | 'raw'>('canvas')
+const editorMode = ref<'canvas' | 'tree' | 'raw'>('canvas')
 const coreBusy = ref(false)
 const coreNotice = ref('')
 const coreErr = ref('')
@@ -370,16 +381,45 @@ interface AccessItem {
   tags: string
   quota: number
   expiry: number
+  reset_days?: number
+  last_reset_at?: string | null
   max_ips: number
   max_connections: number
   alias: string
+  client_label?: string
+  inbound_tag?: string
+  protocol?: string
   geo?: GeoInfo
   used: number
+  uplink?: number
+  downlink?: number
   first_at: string | null
   last_at: string | null
 }
 
 const accessKind = ref<'user' | 'ip'>(props.initialPolicy?.kind || 'user')
+const policyNodeId = ref('')
+const policyNode = computed({
+  get: () => policyNodeId.value || selectedNode.value,
+  set: (node: string) => { policyNodeId.value = node },
+})
+const userTab = computed(() => tab.value === 'users' || (tab.value === 'access' && accessKind.value === 'user'))
+const userScope = computed({
+  get: () => tab.value === 'users' ? '' : policyNode.value,
+  set: (node: string) => {
+    if (node) policyNode.value = node
+    accessKind.value = 'user'
+    tab.value = node ? 'access' : 'users'
+    accessSearch.value = ''
+  },
+})
+
+function openIPPolicies() {
+  accessKind.value = 'ip'
+  accessSearch.value = ''
+  tab.value = 'access'
+}
+
 const accessSearch = ref('')
 const accessItems = ref<AccessItem[]>([])
 const accessAllowlist = ref(false)
@@ -393,10 +433,7 @@ const editOriginAlias = ref('')
 const editMode = ref<'normal' | 'block' | 'allow'>('normal')
 const editNote = ref('')
 const editTags = ref('')
-const editQuotaGB = ref(0)
-const editMaxIPs = ref(0)
-const editMaxConns = ref(0)
-const editExpiryDate = ref('')
+const limits = ref(userLimitDraft())
 const editResetUsage = ref(false)
 const editConfirmAllow = ref(false)
 const editIsNewIP = ref(false)
@@ -404,29 +441,48 @@ const editSubjectInput = ref('')
 const policyBusy = ref(false)
 const policyErr = ref('')
 
+function policyName(item: AccessItem) {
+  return item.kind === 'ip' ? item.note || item.subject : displayUser(item.subject, item.alias || item.client_label)
+}
+
 const policySubtitle = computed(() => {
   const s = editingSubject.value
   if (!s) return ''
-  if (s.kind === 'user') return '用户标识：' + s.subject
+  if (s.kind === 'user') {
+    const node = props.nodes.find((n) => n.id === policyNode.value)
+    return ['节点限制', node?.name, s.inbound_tag, s.client_label !== policyName(s) && s.client_label].filter(Boolean).join(' · ')
+  }
   const badge = geoBadgeText(s.geo)
-  return badge ? `来源 IP 准入策略 · ${badge}` : '来源 IP 准入策略'
+  return [s.note ? s.subject : '来源 IP 准入策略', badge].filter(Boolean).join(' · ')
 })
 
-async function loadAccess() {
-  if (props.standalone || !selectedNode.value || tab.value !== 'access') return
+let accessSeq = 0
+async function loadAccess(link?: SubjectLink) {
+  const seq = ++accessSeq
+  if (!policyNode.value || tab.value !== 'access') return
   accessBusy.value = true
   accessErr.value = ''
   try {
     const q = new URLSearchParams({ kind: accessKind.value })
-    if (accessSearch.value.trim()) q.set('q', accessSearch.value.trim())
-    const res = await api<{ items: AccessItem[]; allowlist: boolean }>(`nodes/${selectedNode.value}/access?` + q)
-    accessItems.value = res.items || []
+    const search = link?.subject || accessSearch.value.trim()
+    if (search) q.set('q', search)
+    const res = await api<{ items: AccessItem[]; allowlist: boolean }>(`nodes/${policyNode.value}/access?` + q)
+    if (seq !== accessSeq) return
     accessAllowlist.value = !!res.allowlist
+    if (link) {
+      const hit = res.items?.find((item) => item.subject === link.subject)
+      if (hit) openPolicyEditor(hit)
+      else if (link.kind === 'ip') openNewIPRule(link.subject)
+      else accessErr.value = '未找到该用户的策略记录'
+    } else {
+      accessItems.value = res.items || []
+    }
   } catch (e) {
+    if (seq !== accessSeq) return
     if (e instanceof ApiError && e.status === 401) emit('expired')
     else accessErr.value = (e as Error).message
   } finally {
-    accessBusy.value = false
+    if (seq === accessSeq) accessBusy.value = false
   }
 }
 
@@ -439,21 +495,18 @@ function openPolicyEditor(item: AccessItem, isNew = false) {
   editMode.value = item.mode || 'normal'
   editNote.value = item.note || ''
   editTags.value = item.tags || ''
-  editQuotaGB.value = item.quota ? Math.round((item.quota / 1e9) * 100) / 100 : 0
-  editMaxIPs.value = item.max_ips || 0
-  editMaxConns.value = item.max_connections || 0
-  editExpiryDate.value = item.expiry ? toLocalDateInput(item.expiry * 1000) : ''
+  limits.value = userLimitDraft(item)
   editResetUsage.value = false
   editConfirmAllow.value = item.mode === 'allow'
   policyErr.value = ''
 }
 
-function openNewIPRule() {
+function openNewIPRule(subject = '') {
   openPolicyEditor(
     {
       kind: 'ip',
-      subject: '',
-      mode: 'block',
+      subject,
+      mode: subject ? 'normal' : 'block',
       note: '',
       tags: '',
       quota: 0,
@@ -471,7 +524,7 @@ function openNewIPRule() {
 
 async function savePolicy() {
   const item = editingSubject.value
-  if (!item || !selectedNode.value) return
+  if (!item || !policyNode.value) return
   policyBusy.value = true
   policyErr.value = ''
   const messages: string[] = []
@@ -483,25 +536,22 @@ async function savePolicy() {
     }
 
     const aliasChanged = item.kind === 'user' && editAlias.value.trim() !== editOriginAlias.value.trim()
-    const nextQuota = item.kind === 'user' ? Math.max(0, Math.round(editQuotaGB.value * 1e9)) : 0
-    const nextExpiry =
-      item.kind === 'user' && editExpiryDate.value ? parseLocalDateEndUnix(editExpiryDate.value) : 0
-    const nextMaxIPs = item.kind === 'user' ? Math.max(0, Math.floor(editMaxIPs.value)) : 0
-    const nextMaxConns = item.kind === 'user' ? Math.max(0, Math.floor(editMaxConns.value)) : 0
+    const nextLimits = userLimitPayload(limits.value)
 
     const policyChanged =
       editIsNewIP.value ||
       editMode.value !== item.mode ||
       editNote.value !== item.note ||
       editTags.value !== item.tags ||
-      nextQuota !== item.quota ||
-      nextExpiry !== item.expiry ||
-      nextMaxIPs !== item.max_ips ||
-      nextMaxConns !== item.max_connections ||
+      nextLimits.quota !== item.quota ||
+      nextLimits.reset_days !== (item.reset_days || 0) ||
+      nextLimits.expiry !== item.expiry ||
+      nextLimits.max_ips !== item.max_ips ||
+      nextLimits.max_connections !== item.max_connections ||
       editResetUsage.value
 
     if (aliasChanged) {
-      await api(`nodes/${selectedNode.value}/fleet`, {
+      await api(`nodes/${policyNode.value}/fleet`, {
         user: subj,
         alias: editAlias.value.trim(),
         confirm: true,
@@ -510,16 +560,13 @@ async function savePolicy() {
     }
 
     if (policyChanged || !aliasChanged) {
-      await api(`nodes/${selectedNode.value}/access`, {
+      await api(`nodes/${policyNode.value}/access`, {
         kind: item.kind,
         subject: subj,
         mode: editMode.value,
         note: editNote.value.trim(),
         tags: editTags.value.trim(),
-        quota: nextQuota,
-        expiry: nextExpiry,
-        max_ips: nextMaxIPs,
-        max_connections: nextMaxConns,
+        ...nextLimits,
         reset: editResetUsage.value,
         confirm_allow: editMode.value === 'allow' ? editConfirmAllow.value : false,
       })
@@ -528,7 +575,6 @@ async function savePolicy() {
 
     editingSubject.value = undefined
     accessNotice.value = messages.join(' · ')
-    await loadAccess()
     emit('changed')
   } catch (e) {
     if (e instanceof ApiError && e.status === 401) emit('expired')
@@ -538,207 +584,33 @@ async function savePolicy() {
   }
 }
 
+// 从连接打开策略时精准查找，关闭抽屉后回到完整列表。搜索框只显示手动输入。
 watch(
   () => props.initialPolicy,
-  async (link) => {
-    if (!link || props.standalone) return
+  (link) => {
+    if (!link) return
     tab.value = 'access'
-    selectedNode.value = link.node
+    policyNode.value = link.node
     accessKind.value = link.kind
-    accessSearch.value = link.subject
-    await loadAccess()
-    const hit = accessItems.value.find((i) => i.subject === link.subject)
-    if (hit) openPolicyEditor(hit)
-    else if (link.kind === 'ip') {
-      openPolicyEditor(
-        {
-          kind: 'ip',
-          subject: link.subject,
-          mode: 'normal',
-          note: '',
-          tags: '',
-          quota: 0,
-          expiry: 0,
-          max_ips: 0,
-          max_connections: 0,
-          alias: '',
-          used: 0,
-          first_at: null,
-          last_at: null,
-        },
-        true,
-      )
-    }
+    accessSearch.value = ''
   },
   { immediate: true },
 )
 
-// ==================== TAB 3: SUBSCRIPTIONS ====================
-interface SubItem {
-  id: string
-  name: string
-  revision: number
-  expires_at: string
-  active: boolean
-}
-
-const subs = ref<SubItem[]>([])
-const subRev = ref<number>(0)
-const subDoc = ref<ConfigDoc>()
-const subHost = ref('')
-const subName = ref('')
-const subDays = ref(30)
-const selectedPicks = ref<string[]>([])
-const exportedLinks = ref<string[]>([])
-const issuedSubUrl = ref('')
-const subBusy = ref(false)
-const subErr = ref('')
-const subNotice = ref('')
-
-const exportableClients = computed(() => {
-  const arr = Array.isArray(subDoc.value?.document?.inbounds) ? (subDoc.value!.document.inbounds as Record<string, unknown>[]) : []
-  const list: { key: string; inbound: number; client: number; label: string }[] = []
-  arr.forEach((ib, i) => {
-    const proto = String(ib.protocol || '').toLowerCase()
-    if (!['vless', 'trojan', 'shadowsocks'].includes(proto)) return
-    const tag = String(ib.tag || `${proto}-${ib.port || i + 1}`)
-    const settings = (ib.settings || {}) as Record<string, unknown>
-    const clients = Array.isArray(settings.clients) ? (settings.clients as Record<string, unknown>[]) : []
-    if (clients.length) {
-      clients.forEach((c, ci) => {
-        const who = String(c.email || `用户 #${ci + 1}`)
-        list.push({ key: `${i}:${ci}`, inbound: i, client: ci, label: `${tag} (${proto}) · ${who}` })
-      })
-    } else if (proto === 'shadowsocks') {
-      list.push({ key: `${i}:0`, inbound: i, client: 0, label: `${tag} (shadowsocks)` })
-    }
-  })
-  return list
-})
-
-async function loadSubs() {
-  if (props.standalone || !selectedNode.value || tab.value !== 'subs') return
-  subErr.value = ''
-  try {
-    const [sRes, cRes] = await Promise.all([
-      api<{ subscriptions: SubItem[] }>(`nodes/${selectedNode.value}/subscriptions`),
-      api<{ versions: { revision: number; created_at: string }[] }>(`nodes/${selectedNode.value}/configs`).catch(() => ({
-        versions: [],
-      })),
-    ])
-    subs.value = sRes.subscriptions || []
-    versions.value = cRes.versions || []
-    if (!subRev.value && versions.value.length) {
-      subRev.value = managed.value?.applied || versions.value[0].revision
-    }
-    if (subRev.value) await loadSubDoc(subRev.value)
-  } catch (e) {
-    if (e instanceof ApiError && e.status === 401) emit('expired')
-    else subErr.value = (e as Error).message
-  }
-}
-
-async function loadSubDoc(rev: number) {
-  if (!selectedNode.value || !rev) return
-  try {
-    subDoc.value = await api<ConfigDoc>(`nodes/${selectedNode.value}/configs?revision=${rev}`)
-    selectedPicks.value = exportableClients.value.map((c) => c.key)
-  } catch {
-    subDoc.value = undefined
-  }
-}
-
-function buildSelections() {
-  return selectedPicks.value.map((k) => {
-    const [inbound, client] = k.split(':').map(Number)
-    return { inbound, client }
-  })
-}
-
-async function generateLinks() {
-  subErr.value = ''
-  subNotice.value = ''
-  exportedLinks.value = []
-  if (!subHost.value.trim()) return (subErr.value = '请填写对外连接主机名或 IP（不含端口）')
-  const selections = buildSelections()
-  if (!selections.length) return (subErr.value = '请至少勾选一个可导出入站用户')
-  subBusy.value = true
-  try {
-    const res = await api<{ links: string[] }>(`nodes/${selectedNode.value}/subscriptions`, {
-      action: 'links',
-      revision: subRev.value,
-      host: subHost.value.trim(),
-      selections,
-    })
-    exportedLinks.value = res.links || []
-    subNotice.value = `已导出 ${exportedLinks.value.length} 条客户端链接`
-  } catch (e) {
-    subErr.value = (e as Error).message
-  } finally {
-    subBusy.value = false
-  }
-}
-
-async function issueSubscription() {
-  subErr.value = ''
-  subNotice.value = ''
-  issuedSubUrl.value = ''
-  if (!subName.value.trim()) return (subErr.value = '请填写订阅名称')
-  if (!subHost.value.trim()) return (subErr.value = '请填写对外连接主机名或 IP')
-  const selections = buildSelections()
-  if (!selections.length) return (subErr.value = '请至少勾选一个可导出入站用户')
-  subBusy.value = true
-  try {
-    const res = await api<{ id: string; token: string }>(`nodes/${selectedNode.value}/subscriptions`, {
-      action: 'subscribe',
-      name: subName.value.trim(),
-      revision: subRev.value,
-      host: subHost.value.trim(),
-      days: subDays.value,
-      selections,
-    })
-    issuedSubUrl.value = `${window.location.origin}/sub/${res.token}`
-    subName.value = ''
-    subNotice.value = '订阅已签发，一次性链接请立即复制保存'
-    await loadSubs()
-  } catch (e) {
-    subErr.value = (e as Error).message
-  } finally {
-    subBusy.value = false
-  }
-}
-
-async function mutateSub(id: string, action: 'rotate_subscription' | 'revoke_subscription') {
-  subBusy.value = true
-  subErr.value = ''
-  try {
-    const res = await api<{ token?: string }>(`nodes/${selectedNode.value}/subscriptions`, { action, id })
-    if (res.token) {
-      issuedSubUrl.value = `${window.location.origin}/sub/${res.token}`
-      subNotice.value = '订阅链接已轮换，请复制新链接'
-    } else {
-      subNotice.value = '订阅已撤销'
-    }
-    await loadSubs()
-  } catch (e) {
-    subErr.value = (e as Error).message
-  } finally {
-    subBusy.value = false
-  }
-}
-
 watch([tab, selectedNode], () => {
   if (tab.value === 'core') loadCoreNode()
-  else if (tab.value === 'access') loadAccess()
-  else if (tab.value === 'subs') loadSubs()
+  else clearInterval(mgrPoll)
 }, { immediate: true })
 
-watch([accessKind, accessSearch], () => {
-  if (tab.value === 'access') loadAccess()
-})
+watch([tab, policyNode, accessKind, accessSearch, () => props.initialPolicy], ([t, , , , link], prev) => {
+  accessItems.value = []
+  accessNotice.value = ''
+  if (t === 'access') loadAccess(link !== prev[4] ? link : undefined)
+  else accessSeq++
+}, { immediate: true })
 
-watch(subRev, (r) => {
-  if (tab.value === 'subs' && r) loadSubDoc(r)
+watch(editingSubject, (item) => {
+  if (!item) loadAccess()
 })
 
 onBeforeUnmount(() => clearInterval(mgrPoll))
@@ -746,34 +618,30 @@ onBeforeUnmount(() => clearInterval(mgrPoll))
 
 <template>
   <!-- Top Sub-tab & Node Selector -->
-  <div class="toolbar">
+  <div class="toolbar config-nav">
     <div class="segmented" role="tablist">
       <button role="tab" :aria-selected="tab === 'core'" :class="{ active: tab === 'core' }" @click="tab = 'core'">
         Xray 配置
       </button>
-      <button
-        v-if="!standalone"
-        role="tab"
-        :aria-selected="tab === 'access'"
-        :class="{ active: tab === 'access' }"
-        @click="tab = 'access'"
-      >
-        用户与 IP 策略
+      <button role="tab" :aria-selected="userTab" :class="{ active: userTab }" @click="!userTab && (tab = 'users')">
+        用户管理
       </button>
-      <button
-        v-if="!standalone"
-        role="tab"
-        :aria-selected="tab === 'subs'"
-        :class="{ active: tab === 'subs' }"
-        @click="tab = 'subs'"
-      >
+      <button role="tab" :aria-selected="tab === 'access' && !userTab" :class="{ active: tab === 'access' && !userTab }" @click="openIPPolicies">
+        IP 策略
+      </button>
+      <button role="tab" :aria-selected="tab === 'subs'" :class="{ active: tab === 'subs' }" @click="tab = 'subs'">
         订阅分发
       </button>
     </div>
 
-    <div class="spacer"></div>
-
-    <select v-if="nodes.length" v-model="selectedNode" class="select" aria-label="目标节点">
+    <select v-if="nodes.length && userTab" v-model="userScope" class="select" aria-label="用户管理范围">
+      <option value="">统一用户</option>
+      <option v-for="n in activeNodes" :key="n.id" :value="n.id">节点限制 · {{ n.name }}</option>
+    </select>
+    <select v-else-if="nodes.length && !standalone && tab === 'access'" v-model="policyNode" class="select" aria-label="策略节点">
+      <option v-for="n in activeNodes" :key="n.id" :value="n.id">{{ n.name }}</option>
+    </select>
+    <select v-else-if="nodes.length && !standalone && tab === 'core'" v-model="selectedNode" class="select" aria-label="目标节点">
       <option v-for="n in activeNodes.length ? activeNodes : nodes" :key="n.id" :value="n.id">{{ n.name }}</option>
     </select>
   </div>
@@ -817,44 +685,42 @@ onBeforeUnmount(() => clearInterval(mgrPoll))
 
         <div class="spacer"></div>
 
-        <button
-          class="btn-primary btn-sm"
-          :disabled="coreBusy || !chosenRev || !managed?.enrolled || managed?.state === 'offline'"
-          @click="askCoreAction('apply')"
-        >
-          应用 v{{ chosenRev || '—' }}
-        </button>
-        <button
-          class="btn btn-sm"
-          :disabled="coreBusy || !managed?.enrolled || managed?.state === 'offline'"
-          @click="askCoreAction('restart')"
-        >
-          <RotateCw :size="13" />重启
-        </button>
-        <button
-          class="btn btn-sm"
-          :disabled="coreBusy || !managed?.enrolled || managed?.state === 'offline'"
-          @click="askCoreAction('start')"
-        >
-          <Play :size="13" />启动
-        </button>
-        <button
-          class="btn-danger btn-sm"
-          :disabled="coreBusy || !managed?.enrolled || managed?.state === 'offline'"
-          @click="askCoreAction('stop')"
-        >
-          <Square :size="12" />停止
-        </button>
+        <template v-if="managed?.enrolled">
+          <button
+            class="btn-primary btn-sm"
+            :disabled="coreBusy || !chosenRev || !managed?.enrolled || managed?.state === 'offline'"
+            @click="askCoreAction('apply')"
+          >
+            应用 v{{ chosenRev || '—' }}
+          </button>
+          <button
+            class="btn btn-sm"
+            :disabled="coreBusy || !managed?.enrolled || managed?.state === 'offline'"
+            @click="askCoreAction('restart')"
+          >
+            <RotateCw :size="13" />重启
+          </button>
+          <button
+            class="btn btn-sm"
+            :disabled="coreBusy || !managed?.enrolled || managed?.state === 'offline'"
+            @click="askCoreAction('start')"
+          >
+            <Play :size="13" />启动
+          </button>
+          <button
+            class="btn-danger btn-sm"
+            :disabled="coreBusy || !managed?.enrolled || managed?.state === 'offline'"
+            @click="askCoreAction('stop')"
+          >
+            <Square :size="12" />停止
+          </button>
+        </template>
         <button v-if="!standalone" class="btn-ghost btn-sm" :disabled="coreBusy" @click="askCoreAction('control_key')">
           <KeyRound :size="13" />托管令牌
         </button>
         <button class="btn-icon" @click="loadCoreNode" aria-label="刷新托管状态">
           <RefreshCw :size="14" />
         </button>
-      </div>
-
-      <div v-if="standalone" class="field-hint" style="margin-top: 8px">
-        单机模式下由本机 systemd 凭据托管核心，无需单独生成托管令牌。
       </div>
 
       <div v-if="controlToken" class="banner ok" style="margin-top: 10px; flex-wrap: wrap">
@@ -885,7 +751,6 @@ onBeforeUnmount(() => clearInterval(mgrPoll))
         <span v-if="hasRiskChanges" class="tag warn">可能影响现有连接</span>
       </summary>
       <div class="fold-body">
-        <div class="field-hint">为防密钥泄露，仅展示经白名单脱敏的结构路径，绝不显示具体配置值。</div>
         <div v-if="hasUnsafeChanges" class="banner danger">
           <span>检测到超出 JS 安全整数范围的数值变更，请通过 JSON 原文编辑后再保存。</span>
         </div>
@@ -903,15 +768,12 @@ onBeforeUnmount(() => clearInterval(mgrPoll))
 
     <!-- Main Config Editor Card -->
     <section class="card" style="display: flex; flex-direction: column; gap: 16px">
-      <div class="toolbar">
-        <div class="segmented" role="tablist" aria-label="配置编辑视图">
+      <div class="toolbar editor-tools">
+        <div class="segmented editor-modes" role="tablist" aria-label="配置编辑视图">
           <button :class="{ active: editorMode === 'canvas' }" @click="editorMode = 'canvas'">
             <Network :size="13" style="vertical-align: -2px; margin-right: 4px" />可视化连线
           </button>
           <button :class="{ active: editorMode === 'tree' }" @click="editorMode = 'tree'">结构编辑</button>
-          <button :class="{ active: editorMode === 'wizard' }" @click="editorMode = 'wizard'">
-            <Wand2 :size="13" style="vertical-align: -2px; margin-right: 4px" />快捷向导
-          </button>
           <button :class="{ active: editorMode === 'raw' }" @click="editorMode = 'raw'">JSON 原文</button>
         </div>
 
@@ -929,14 +791,6 @@ onBeforeUnmount(() => clearInterval(mgrPoll))
         <button class="btn-primary btn-sm" :disabled="coreBusy || hasUnsafeChanges" @click="saveNewVersion">
           <Save :size="13" />保存新版本
         </button>
-      </div>
-
-      <!-- Summary Pills -->
-      <div v-if="doc" class="pills num">
-        <span class="tag accent">入站 {{ doc.summary.inbounds }}</span>
-        <span class="tag">出站 {{ doc.summary.outbounds }}</span>
-        <span class="tag">用户 {{ doc.summary.clients }}</span>
-        <span class="tag">路由规则 {{ doc.summary.rules }}</span>
       </div>
 
       <!-- Editor View 0: Visual Drag-and-Drop Wiring Canvas -->
@@ -964,21 +818,10 @@ onBeforeUnmount(() => clearInterval(mgrPoll))
           <FileCode2 :size="24" />
           <h3>尚未载入配置</h3>
           <p>请点击「导入」上传已有 Xray JSON，或切到「JSON 原文」粘贴后点击「校验」。</p>
-          <button class="btn btn-sm" @click="editorMode = 'raw'">切换到 JSON 原文</button>
         </div>
       </div>
 
-      <!-- Editor View 2: Quick Insert Wizard -->
-      <div v-else-if="editorMode === 'wizard'">
-        <ConfigWizard v-if="doc" :document="doc.document" :busy="coreBusy" @apply-edit="applyStructuredEdit" />
-        <div v-else class="empty">
-          <Wand2 :size="24" />
-          <h3>请先载入或粘贴一份基础配置</h3>
-          <p>向导将精准追加条目并保留你原有的高级字段与注释。</p>
-        </div>
-      </div>
-
-      <!-- Editor View 3: Raw JSON -->
+      <!-- Raw JSON -->
       <div v-else class="field">
         <textarea
           v-model="rawText"
@@ -988,7 +831,6 @@ onBeforeUnmount(() => clearInterval(mgrPoll))
           placeholder='粘贴 Xray JSON / JSONC 配置，点击上方「校验」后即可切到结构视图或保存…'
           spellcheck="false"
         ></textarea>
-        <span class="field-hint">支持带注释 JSONC；结构化修改仅更新目标节点，不会重排或丢失你手写的高级字段。</span>
       </div>
     </section>
 
@@ -1024,38 +866,36 @@ onBeforeUnmount(() => clearInterval(mgrPoll))
     </ModalDrawer>
   </template>
 
-  <!-- ==================== TAB 2: ACCESS POLICIES ==================== -->
-  <template v-else-if="tab === 'access' && !standalone">
+  <!-- ==================== TAB 2: UNIFIED USERS ==================== -->
+  <template v-else-if="tab === 'users'">
+    <UsersPanel
+      :nodes="nodes"
+      :standalone="standalone"
+      @expired="emit('expired')"
+      @changed="emit('changed')"
+      @open-sub-for-user="openSubForUser"
+      @open-traffic="emit('openTraffic', $event)"
+    />
+  </template>
+
+  <!-- ==================== TAB 3: ACCESS POLICIES ==================== -->
+  <template v-else-if="tab === 'access'">
     <section class="card">
       <div class="toolbar" style="margin-bottom: 14px">
-        <div class="segmented">
-          <button :class="{ active: accessKind === 'user' }" @click="accessKind = 'user'">
-            <Users :size="13" style="vertical-align: -2px; margin-right: 4px" />用户策略
-          </button>
-          <button :class="{ active: accessKind === 'ip' }" @click="accessKind = 'ip'">
-            <Shield :size="13" style="vertical-align: -2px; margin-right: 4px" />来源 IP 策略
-          </button>
-        </div>
-
         <div class="search-box">
           <Search :size="14" />
-          <input v-model="accessSearch" class="input" placeholder="搜索标识、别名、备注、标签…" />
+          <input v-model="accessSearch" type="search" class="input" aria-label="搜索策略" :placeholder="accessKind === 'ip' ? '搜索 IP、备注或标签' : '搜索用户、邮箱或标签'" />
         </div>
 
         <div class="spacer"></div>
 
-        <button v-if="accessKind === 'ip'" class="btn-primary btn-sm" @click="openNewIPRule">
+        <button v-if="accessKind === 'ip'" class="btn-primary btn-sm" @click="openNewIPRule()">
           <Plus :size="13" />添加 IP 规则
         </button>
       </div>
 
-      <div class="field-hint" style="margin-bottom: 12px">
-        <template v-if="accessKind === 'user'">
-          身份别名用于跨节点归并「按用户身份」分析维度（仅对后续查询生效，不回溯历史）；准入与限额仍按单节点生效。
-        </template>
-        <template v-else>
-          {{ accessAllowlist ? '当前节点已开启 IP 白名单模式，未列入白名单的来源 IP 将被拒绝。' : '默认放行，可针对特定 IP 设置拉黑或开启白名单。' }}
-        </template>
+      <div v-if="accessKind === 'ip' && accessAllowlist" class="banner warn" style="margin-bottom: 10px">
+        已开启白名单，未列入的来源 IP 将被拒绝。
       </div>
 
       <div v-if="accessNotice" class="banner ok" style="margin-bottom: 10px">{{ accessNotice }}</div>
@@ -1064,7 +904,7 @@ onBeforeUnmount(() => clearInterval(mgrPoll))
       <div v-if="!accessItems.length" class="empty">
         <Users :size="24" />
         <h3>{{ accessBusy ? '加载中…' : '暂无记录' }}</h3>
-        <p>{{ accessKind === 'user' ? '该节点产生用户流量上报后会自动出现在此处。' : '点击右上角「添加 IP 规则」或等待连接上报。' }}</p>
+        <p>{{ accessKind === 'user' ? '节点应用含客户端的配置或产生用户流量上报后将自动出现在此处。' : '点击右上角「添加 IP 规则」或等待连接上报。' }}</p>
       </div>
 
       <div v-else class="list">
@@ -1072,28 +912,31 @@ onBeforeUnmount(() => clearInterval(mgrPoll))
           v-for="item in accessItems"
           :key="item.subject"
           class="list-row clickable subject-row"
+          :title="item.subject"
           @click="openPolicyEditor(item)"
         >
           <div class="row-main">
             <div class="row-title">
-              <span>{{ item.alias || item.note || item.subject }}</span>
-              <span v-if="item.alias" class="tag accent">身份：{{ item.alias }}</span>
+              <span>{{ policyName(item) }}</span>
+              <span v-if="item.inbound_tag" class="tag mono">{{ item.inbound_tag }}</span>
               <span v-if="item.mode === 'block'" class="tag danger">已禁用</span>
               <span v-else-if="item.mode === 'allow'" class="tag ok">白名单</span>
+              <span v-if="item.reset_days" class="tag accent">每 {{ item.reset_days }} 天重置</span>
               <span v-if="item.tags" class="tag">{{ item.tags }}</span>
               <span v-if="item.kind === 'ip' && geoBadgeText(item.geo)" class="tag">{{ geoBadgeText(item.geo) }}</span>
             </div>
-            <div class="row-meta mono">
-              {{ item.subject }}
+            <div v-if="item.kind === 'user' || item.note" class="row-meta num">
               <template v-if="item.kind === 'user'">
-                · 已用 {{ bytes(item.used) }}
+                <template v-if="item.note">{{ item.note }} · </template>
+                已用 {{ bytes(item.used) }}
                 <template v-if="item.quota"> / 限额 {{ bytes(item.quota) }}</template>
                 <template v-if="item.max_ips"> · IP≤{{ item.max_ips }}</template>
                 <template v-if="item.max_connections"> · 连接≤{{ item.max_connections }}</template>
               </template>
+              <span v-else class="mono">{{ item.subject }}</span>
             </div>
           </div>
-          <div class="row-right field-hint">编辑 →</div>
+          <ChevronRight :size="15" aria-label="编辑" />
         </button>
       </div>
     </section>
@@ -1102,10 +945,14 @@ onBeforeUnmount(() => clearInterval(mgrPoll))
     <ModalDrawer
       v-if="editingSubject"
       drawer
-      :title="editIsNewIP ? '新增 IP 规则' : editingSubject.alias || editingSubject.note || editingSubject.subject"
+      :title="editIsNewIP ? '新增 IP 规则' : policyName(editingSubject)"
       :subtitle="policySubtitle"
       @close="editingSubject = undefined"
     >
+      <details v-if="editingSubject.kind === 'user'" class="disclosure">
+        <summary>核对用户标识</summary>
+        <span class="kv-v mono">{{ editingSubject.subject }}</span>
+      </details>
       <div class="form-grid">
         <div v-if="editIsNewIP" class="field span-2">
           <label class="field-label">来源 IP 地址</label>
@@ -1115,7 +962,6 @@ onBeforeUnmount(() => clearInterval(mgrPoll))
         <div v-if="editingSubject.kind === 'user'" class="field span-2">
           <label class="field-label" for="pol-alias">身份别名（跨节点聚合用）</label>
           <input id="pol-alias" v-model="editAlias" class="input" placeholder="例如 alice（留空解除关联）" />
-          <span class="field-hint">用于分析页「用户身份」维度跨节点聚合，不回溯历史原始数据。</span>
         </div>
 
         <div class="field">
@@ -1142,25 +988,10 @@ onBeforeUnmount(() => clearInterval(mgrPoll))
         </label>
 
         <template v-if="editingSubject.kind === 'user'">
-          <div class="field">
-            <label class="field-label">流量额度 (GB，0 为不限)</label>
-            <input v-model.number="editQuotaGB" type="number" min="0" step="1" class="input num" />
-          </div>
-          <div class="field">
-            <label class="field-label">到期日（本地时间，留空不限）</label>
-            <input v-model="editExpiryDate" type="date" class="input" />
-          </div>
-          <div class="field">
-            <label class="field-label" for="pol-max-ips">同时在线 IP 上限 (0 不限)</label>
-            <input id="pol-max-ips" v-model.number="editMaxIPs" type="number" min="0" class="input num" />
-          </div>
-          <div class="field">
-            <label class="field-label" for="pol-max-conns">并发连接上限 (0 不限)</label>
-            <input id="pol-max-conns" v-model.number="editMaxConns" type="number" min="0" class="input num" />
-          </div>
+          <UserLimits v-model="limits" />
           <label class="span-2" style="display: flex; align-items: center; gap: 8px; font-size: 13px; cursor: pointer">
             <input v-model="editResetUsage" type="checkbox" />
-            <span>重置已用流量基线（当前已用 {{ bytes(editingSubject.used) }}）</span>
+            <span>立即重置已用流量基线（当前已用 {{ bytes(editingSubject.used) }}）</span>
           </label>
         </template>
       </div>
@@ -1176,115 +1007,46 @@ onBeforeUnmount(() => clearInterval(mgrPoll))
     </ModalDrawer>
   </template>
 
-  <!-- ==================== TAB 3: SUBSCRIPTIONS ==================== -->
-  <template v-else-if="tab === 'subs' && !standalone">
-    <div class="bento-2">
-      <!-- Export & Issue Card -->
-      <section class="card" style="display: flex; flex-direction: column; gap: 14px">
-        <div class="card-head" style="margin-bottom: 0">
-          <div>
-            <h2 class="card-title"><Link2 :size="16" />生成分享链接 / 签发订阅</h2>
-            <p class="card-sub">仅导出客户端连接参数，绝不暴露服务端私钥与路由规则</p>
-          </div>
-        </div>
-
-        <div class="form-grid">
-          <div class="field">
-            <label class="field-label">配置版本</label>
-            <select v-model.number="subRev" class="select" style="width: 100%">
-              <option v-for="v in versions" :key="v.revision" :value="v.revision">v{{ v.revision }}</option>
-            </select>
-          </div>
-          <div class="field">
-            <label class="field-label" for="sub-host">对外主机名或 IP</label>
-            <input id="sub-host" v-model="subHost" class="input mono" placeholder="edge.example.com" />
-          </div>
-        </div>
-
-        <div class="field">
-          <span class="field-label">选择可导出的入站用户</span>
-          <div v-if="!exportableClients.length" class="field-hint">该版本中暂无支持导出的 VLESS / Trojan / Shadowsocks 客户端。</div>
-          <div v-else class="pick-list">
-            <label v-for="c in exportableClients" :key="c.key" class="pick-item">
-              <input v-model="selectedPicks" type="checkbox" :value="c.key" />
-              <span class="mono">{{ c.label }}</span>
-            </label>
-          </div>
-        </div>
-
-        <div class="form-grid" style="border-top: 1px solid var(--border); padding-top: 12px">
-          <div class="field">
-            <label class="field-label">订阅名称（签发订阅时必填）</label>
-            <input v-model="subName" class="input" placeholder="例如 个人主力订阅" />
-          </div>
-          <div class="field">
-            <label class="field-label">有效天数 (1–365)</label>
-            <input v-model.number="subDays" type="number" min="1" max="365" class="input num" />
-          </div>
-        </div>
-
-        <div class="toolbar">
-          <button class="btn" :disabled="subBusy" @click="generateLinks">导出分享链接</button>
-          <button class="btn-primary" :disabled="subBusy" @click="issueSubscription">签发长期订阅</button>
-        </div>
-
-        <div v-if="subNotice" class="banner ok">{{ subNotice }}</div>
-        <div v-if="subErr" class="banner danger">{{ subErr }}</div>
-
-        <div v-if="issuedSubUrl" class="token-box">
-          <span class="field-label">订阅地址（仅显示一次）：</span>
-          <code class="mono">{{ issuedSubUrl }}</code>
-          <button class="btn btn-sm" @click="copyText(issuedSubUrl)"><Copy :size="12" />复制订阅地址</button>
-        </div>
-
-        <div v-if="exportedLinks.length" class="field">
-          <div class="toolbar">
-            <span class="field-label">客户端分享链接</span>
-            <div class="spacer"></div>
-            <button class="btn-ghost btn-sm" @click="exportedLinks = []">隐藏凭据</button>
-          </div>
-          <div v-for="(u, i) in exportedLinks" :key="i" class="token-box">
-            <code class="mono">{{ u }}</code>
-            <button class="btn btn-sm" @click="copyText(u)"><Copy :size="12" />复制</button>
-          </div>
-        </div>
-      </section>
-
-      <!-- Active Subscriptions List -->
-      <section class="card">
-        <div class="card-head">
-          <div>
-            <h2 class="card-title">已签发订阅</h2>
-            <p class="card-sub">仅当目标配置版本正在节点运行时订阅生效</p>
-          </div>
-          <button class="btn-icon" @click="loadSubs" aria-label="刷新订阅"><RefreshCw :size="14" /></button>
-        </div>
-
-        <div v-if="!subs.length" class="empty">
-          <h3>暂无有效订阅</h3>
-        </div>
-        <div v-else class="list">
-          <div v-for="s in subs" :key="s.id" class="list-row">
-            <div class="row-main">
-              <div class="row-title">
-                <span>{{ s.name }}</span>
-                <span class="tag" :class="s.active ? 'ok' : 'warn'">{{ s.active ? '生效中' : '未激活' }}</span>
-                <span class="tag">v{{ s.revision }}</span>
-              </div>
-              <div class="row-meta num">到期 {{ dateTime(s.expires_at) }}</div>
-            </div>
-            <div class="row-right">
-              <button class="btn btn-sm" :disabled="subBusy" @click="mutateSub(s.id, 'rotate_subscription')">轮换</button>
-              <button class="btn-danger btn-sm" :disabled="subBusy" @click="mutateSub(s.id, 'revoke_subscription')">撤销</button>
-            </div>
-          </div>
-        </div>
-      </section>
-    </div>
+  <!-- ==================== TAB 4: SUBSCRIPTIONS ==================== -->
+  <template v-else-if="tab === 'subs'">
+    <SubscriptionsPanel
+      :nodes="nodes"
+      :selected-node="selectedNode"
+      :standalone="standalone"
+      :preset-user="presetSubUser"
+      @expired="emit('expired')"
+      @changed="emit('changed')"
+    />
   </template>
 </template>
 
 <style scoped>
+.config-nav {
+  justify-content: space-between;
+}
+.config-nav .select {
+  text-overflow: ellipsis;
+}
+@media (max-width: 540px) {
+  .config-nav > * { width: 100%; }
+  .config-nav .segmented button,
+  .editor-modes button {
+    flex: 1;
+    padding-inline: 4px;
+    font-size: 12px;
+  }
+  .editor-modes { width: 100%; }
+  .editor-modes svg,
+  .editor-tools .spacer { display: none; }
+  .editor-tools .select { flex: 1 0 128px; padding-right: 8px; }
+  .editor-tools .btn-sm { padding-inline: 7px; }
+}
+.subject-row .tag {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
 .core-status {
   display: flex;
   align-items: center;

@@ -11,11 +11,9 @@ package central
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"io"
 	"net/http"
 	"time"
 
@@ -23,14 +21,12 @@ import (
 )
 
 func (s *localServer) localReceive(w http.ResponseWriter, r *http.Request) {
-	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, meter.MaxBody))
-	dec.DisallowUnknownFields()
-	var batch meter.Batch
-	if dec.Decode(&batch) != nil || dec.Decode(new(any)) != io.EOF || batch.Validate(time.Now()) != nil {
+	batch, delta, ok := decodeFrame(w, r)
+	if !ok {
 		fail(w, 400, "批次格式无效")
 		return
 	}
-	duplicate, err := s.storeLocalBatch(r.Context(), batch)
+	duplicate, err := s.storeLocalBatchFrame(r.Context(), batch, delta)
 	switch {
 	case errors.Is(err, errConflict):
 		fail(w, 409, "已接收同号不同内容的批次")
@@ -41,19 +37,21 @@ func (s *localServer) localReceive(w http.ResponseWriter, r *http.Request) {
 	default:
 		// Standalone has no queued disconnect commands yet; the ACK shape
 		// matches the central endpoint so the same agent client can talk to it.
+		w.Header().Set(meter.DeltaHeader, meter.DeltaV1)
 		reply(w, 200, map[string]any{"epoch": batch.Epoch, "seq": batch.Seq, "duplicate": duplicate, "disconnect": []meter.Disconnect{}})
 	}
 }
 
 func (s *localServer) storeLocalBatch(ctx context.Context, b meter.Batch) (bool, error) {
-	// Digest the canonical re-marshal like the central endpoint: two byte-for-byte
-	// different bodies carrying the same batch stay idempotent, same number with
-	// different content is a conflict.
-	payload, err := json.Marshal(b)
-	if err != nil {
-		return false, err
+	return s.storeLocalBatchFrame(ctx, b, nil)
+}
+
+func (s *localServer) storeLocalBatchFrame(ctx context.Context, b meter.Batch, delta *meter.Delta) (bool, error) {
+	var digest [32]byte
+	if delta == nil {
+		digest = b.Digest()
 	}
-	digest := sha256.Sum256(payload)
+
 	duplicate := false
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -65,7 +63,7 @@ func (s *localServer) storeLocalBatch(ctx context.Context, b meter.Batch) (bool,
 	err = tx.QueryRowContext(ctx, `SELECT digest FROM traffic_batch_receipts WHERE node_id=? AND epoch=? AND seq=?`, node, b.Epoch, b.Seq).Scan(&old)
 	switch {
 	case err == nil:
-		if !bytes.Equal(digest[:], old) {
+		if delta != nil || !bytes.Equal(digest[:], old) {
 			return false, errConflict
 		}
 		if err := tx.Commit(); err != nil {
@@ -90,6 +88,12 @@ func (s *localServer) storeLocalBatch(ctx context.Context, b meter.Batch) (bool,
 	}
 	// A node can never return to an epoch it has left. The epochs table is the
 	// append-only record; a replayed old epoch collides here and is rejected.
+	if delta != nil {
+		b, digest, err = expandFrame(prev, delta)
+		if err != nil {
+			return false, err
+		}
+	}
 	if prev.Epoch != b.Epoch {
 		result, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO traffic_epochs(node_id,epoch) VALUES(?,?)`, node, b.Epoch)
 		if err != nil {
@@ -157,7 +161,23 @@ func writeLocalFacts(ctx context.Context, tx *sql.Tx, node string, c changes) er
 		return err
 	}
 	defer stmt.Close()
+	type subjectKey struct{ kind, subject string }
+	type totals struct{ up, down, first, last int64 }
+	subjects := make(map[subjectKey]totals)
 	for _, f := range c.Facts {
+		for _, key := range [...]subjectKey{{"ip", f.Source}, {"user", f.User}} {
+			if key.subject == "" {
+				continue
+			}
+			v, ok := subjects[key]
+			if !ok || f.First.UnixMilli() < v.first {
+				v.first = f.First.UnixMilli()
+			}
+			v.last = max(v.last, f.Last.UnixMilli())
+			v.up += f.Up
+			v.down += f.Down
+			subjects[key] = v
+		}
 		bucket := f.Bucket.UnixMilli()
 		sourceGeo, err := json.Marshal(f.SourceGeo)
 		if err != nil {
@@ -177,6 +197,19 @@ func writeLocalFacts(ctx context.Context, tx *sql.Tx, node string, c changes) er
 		agg[0] += f.Up
 		agg[1] += f.Down
 		hours[hour] = agg
+	}
+	subjectStmt, err := tx.PrepareContext(ctx, `INSERT INTO traffic_subjects(node_id,kind,subject,usage,uplink,downlink,first_ms,last_ms)
+		VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(node_id,kind,subject) DO UPDATE SET
+		usage=usage+excluded.usage,uplink=uplink+excluded.uplink,downlink=downlink+excluded.downlink,
+		first_ms=min(first_ms,excluded.first_ms),last_ms=max(last_ms,excluded.last_ms)`)
+	if err != nil {
+		return err
+	}
+	defer subjectStmt.Close()
+	for key, v := range subjects {
+		if _, err := subjectStmt.ExecContext(ctx, node, key.kind, key.subject, v.up+v.down, v.up, v.down, v.first, v.last); err != nil {
+			return err
+		}
 	}
 	hourStmt, err := tx.PrepareContext(ctx, `INSERT INTO traffic_node_hour(node_id,bucket_ms,uplink,downlink) VALUES(?,?,?,?)
 		ON CONFLICT(node_id,bucket_ms) DO UPDATE SET uplink=uplink+excluded.uplink,downlink=downlink+excluded.downlink`)

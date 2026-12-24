@@ -2,6 +2,7 @@ package classify
 
 import (
 	"net/netip"
+	"slices"
 	"testing"
 
 	"google.golang.org/protobuf/encoding/protowire"
@@ -243,6 +244,41 @@ func TestDefaults(t *testing.T) {
 	}
 }
 
+func TestGeoSiteAdDomains(t *testing.T) {
+	var empty *Set
+	if suffix, full := empty.AdDomains(); len(suffix)+len(full) != 0 {
+		t.Fatal("unexpected domains without a snapshot")
+	}
+	ads := []siteDomain{
+		{2, "DoubleClick.NET"}, {2, "ad.qq.com"}, {2, "ad.qq.com."}, {3, "one.example.org"},
+		{0, "ads"}, {1, "^ad[0-9]+"}, {2, "cn"}, {2, "com.cn"}, {2, "127.0.0.1"}, {2, "bad,rule.test"},
+	}
+	data := siteList(siteGroup("category-ads-all", ads...), siteGroup("CATEGORY-ADS", siteDomain{2, "other.test"}))
+	for _, explicit := range []bool{false, true} {
+		var rules []Rule
+		if explicit {
+			rules = []Rule{{"custom", "geosite", "category-ads-all", 5, "c", "s"}}
+		}
+		s, err := Compile(rules, data, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		suffix, full := s.AdDomains()
+		// CATEGORY-ADS is already used for traffic labels, not for subscriptions.
+		if s.SiteCount() != len(ads)+1 || !slices.Equal(suffix, []string{"ad.qq.com", "doubleclick.net"}) ||
+			!slices.Equal(full, []string{"one.example.org"}) {
+			t.Fatal(s.SiteCount(), suffix, full)
+		}
+		want := ""
+		if explicit {
+			want = "custom"
+		}
+		if got := s.Match("ad.qq.com", ""); got.ID != want {
+			t.Fatal("unexpected traffic classification", got)
+		}
+	}
+}
+
 func TestGeoSiteFallback(t *testing.T) {
 	var none *Set
 	if none.SiteCount() != 0 {
@@ -328,5 +364,33 @@ func TestGeoIPFallback(t *testing.T) {
 	}
 	if got := s2.Match("", "91.108.4.5"); got.ID != "mine" {
 		t.Fatal("explicit cidr first", got)
+	}
+}
+
+func TestSubscriptionMainlandRoutes(t *testing.T) {
+	geo := geoList(
+		geoEntry("CN", geoCIDR(ip4("203.0.113.17"), 24), geoCIDR(ip4("203.0.113.0"), 24), geoCIDR(ip6("2001:db8::"), 32)),
+		geoEntry("CN", geoCIDR(ip4("0.0.0.0"), 0), geoCIDR(ip6("::"), 0)),
+		geoEntry("OTHER", geoCIDR(ip4("192.0.2.0"), 24)),
+	)
+	sites := siteList(
+		siteGroup("GEOLOCATION-CN", siteDomain{2, "jd.com"}, siteDomain{3, "www.example.org"}, siteDomain{0, "ignore"}),
+		siteGroup("GEOLOCATION-!CN", siteDomain{2, "other.example"}),
+	)
+	set, err := Compile(nil, sites, geo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	suffix, full, networks := set.MainlandRoutes()
+	if !slices.Equal(suffix, []string{"jd.com"}) || !slices.Equal(full, []string{"www.example.org"}) ||
+		!slices.Equal(networks, []string{"2001:db8::/32", "203.0.113.0/24"}) {
+		t.Fatal(suffix, full, networks)
+	}
+	set, err = Compile(nil, nil, []byte("cidr,country,region,isp,asn\n203.0.113.0/24,CN,,,\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, networks := set.MainlandRoutes(); len(networks) != 0 {
+		t.Fatal("custom labels influenced routing")
 	}
 }

@@ -3,6 +3,8 @@ package supervisor
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -14,6 +16,7 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode"
 
 	"xraynexus/internal/xconfig"
 )
@@ -27,6 +30,23 @@ func (r Report) Valid() bool {
 	}
 	if r.Fingerprint != "" && (len(r.Fingerprint) != 64 || strings.Trim(r.Fingerprint, "0123456789abcdef") != "") {
 		return false
+	}
+	if len(r.Clients) > maxClientBindings {
+		return false
+	}
+	for _, c := range r.Clients {
+		if c.ClientIndex < 0 || len(c.UserID) != 32 || strings.Trim(c.UserID, "0123456789abcdef") != "" {
+			return false
+		}
+		if c.InboundTag == "" || len(c.InboundTag) > 128 || strings.IndexFunc(c.InboundTag, unicode.IsControl) >= 0 {
+			return false
+		}
+		if c.Protocol == "" || len(c.Protocol) > 32 || strings.Trim(c.Protocol, "abcdefghijklmnopqrstuvwxyz0123456789-") != "" {
+			return false
+		}
+		if len(c.Label) > 128 || strings.IndexFunc(c.Label, unicode.IsControl) >= 0 {
+			return false
+		}
 	}
 	if r.ID == 0 {
 		return r.Result == ""
@@ -93,7 +113,12 @@ func (m *Manager) Run(ctx context.Context, origin, token string) error {
 }
 
 func (m *Manager) exchange(ctx context.Context, c *http.Client, endpoint, token string) (*Job, error) {
-	body, err := json.Marshal(m.Report())
+	report := m.Report()
+	cached := report.Fingerprint != "" && report.Fingerprint == m.sentDirectory && time.Now().Before(m.refreshDirectory)
+	if cached {
+		report.Clients = nil
+	}
+	body, err := json.Marshal(report)
 	if err != nil {
 		return nil, err
 	}
@@ -103,11 +128,27 @@ func (m *Manager) exchange(ctx context.Context, c *http.Client, endpoint, token 
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+token)
+	if cached {
+		req.Header.Set("X-Nexus-Directory", "cached")
+	}
+	// Only advertise a policy already persisted locally, not the last one seen.
+	if raw, err := os.ReadFile(filepath.Join(m.settings.Directory, "access.json")); err == nil && len(raw) <= 2<<20 {
+		sum := sha256.Sum256(raw)
+		req.Header.Set("X-Nexus-Policy", hex.EncodeToString(sum[:16]))
+	}
 	res, err := c.Do(req)
 	if err != nil {
 		return nil, err
 	}
 	defer res.Body.Close()
+	if (res.StatusCode == 200 || res.StatusCode == 204) && res.Header.Get("X-Nexus-Directory") == "stored" {
+		if !cached {
+			m.sentDirectory = report.Fingerprint
+			m.refreshDirectory = time.Now().Add(5 * time.Minute)
+		}
+	} else {
+		m.sentDirectory = ""
+	}
 	if res.StatusCode == 204 {
 		return nil, nil
 	}

@@ -93,6 +93,48 @@ func TestDisposableLedger(t *testing.T) {
 	if _, err = s.storeBatch(ctx, digest, b); !errors.Is(err, errConflict) {
 		t.Fatal("unexpected replay acceptance", err)
 	}
+	t.Run("delta receipt recovery and byte conservation", func(t *testing.T) {
+		// Reuse the now-empty cursor after seq 2, then close the new flow by delta.
+		first := meter.Batch{Epoch: b.Epoch, Seq: 3, At: at + 2, Flows: []meter.Sample{flow}}
+		first.Flows[0].ID = 2
+		if _, err := s.storeBatch(ctx, digest, first); err != nil {
+			t.Fatal(err)
+		}
+		next := first
+		next.Seq++
+		next.At++
+		next.Flows = append([]meter.Sample(nil), first.Flows...)
+		next.Flows[0].Ended = next.At
+		next.Flows[0].Down += 1234
+		d, ok := meter.Difference(first, next)
+		if !ok {
+			t.Fatal("no delta")
+		}
+		send := func(status int) {
+			body, _ := json.Marshal(d)
+			req := httptest.NewRequest("POST", "/api/v2/batches", strings.NewReader(string(gzipFrame(t, body)))).WithContext(ctx)
+			req.Header.Set("Authorization", "Bearer "+token)
+			req.Header.Set(meter.DeltaHeader, meter.DeltaV1)
+			req.Header.Set("Content-Encoding", "gzip")
+			rec := httptest.NewRecorder()
+			s.receive(rec, req)
+			if rec.Code != status {
+				t.Fatalf("got %d, want %d: %s", rec.Code, status, rec.Body.String())
+			}
+		}
+		d.Digest[0] ^= 1
+		send(409)
+		d.Digest[0] ^= 1
+		send(200)
+		send(409)
+		if dup, err := s.storeBatch(ctx, digest, next); err != nil || !dup {
+			t.Fatal("full replay", dup, err)
+		}
+		got, err := s.snapshot(ctx, "24h", &id)
+		if err != nil || got.Nodes[0].Active != 0 || got.Nodes[0].Up != 46 || got.Nodes[0].Down != 912+911+1234 {
+			t.Fatal("wrong totals", err)
+		}
+	})
 	t.Run("enrollment expiry while locked", func(t *testing.T) {
 		server := &Server{db: db, limits: make(map[string]attempts)}
 		key := "ne_" + randomKey()
@@ -180,4 +222,5 @@ func TestDisposableLedger(t *testing.T) {
 		exec("ALTER TABLE control.security_events DROP CONSTRAINT fixture_no_audit")
 		disable(totp(secret, time.Now().Unix()/30), 200)
 	})
+	t.Run("unified user accounting and delivery", func(t *testing.T) { testUserLedger(t, db) })
 }

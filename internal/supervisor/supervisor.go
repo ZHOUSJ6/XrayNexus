@@ -44,6 +44,14 @@ type Manager struct {
 	failures int
 	version  string
 	draining []*drainingProc
+	// Pseudonymous client bindings for the active configuration, cached by
+	// its fingerprint. Report runs on the same serial supervision goroutine
+	// as Execute, so the cache needs no lock.
+	clientFP    string
+	clientCache []ClientBinding
+	// Reuse a directory only after the receiving server confirms storing it.
+	sentDirectory    string
+	refreshDirectory time.Time
 }
 
 func Open(settings Settings) (*Manager, error) {
@@ -453,7 +461,20 @@ func (m *Manager) Report() Report {
 		r.State = "running"
 		r.Uptime = int64(time.Since(m.start) / time.Second)
 	}
+	r.Clients = m.clientBindings()
 	return r
+}
+
+// clientBindings lists the active configuration's clients as pseudonyms,
+// cached by fingerprint so the two-second heartbeat never reparses unchanged
+// JSONC.
+func (m *Manager) clientBindings() []ClientBinding {
+	fp := fingerprint(m.saved.Active.Text)
+	if m.clientFP != fp {
+		m.clientFP = fp
+		m.clientCache = extractClientBindings(m.saved.Active.Text, m.db.userKey)
+	}
+	return m.clientCache
 }
 
 func (m *Manager) Execute(job Job) error {

@@ -1,5 +1,5 @@
-// Package classify is offline and does not affect routing. Compiled sets
-// are immutable; callers atomically publish a complete validated set.
+// Package classify compiles immutable offline rule sets. Classification is
+// independent of the GeoSite domains exported for client subscriptions.
 package classify
 
 import (
@@ -10,11 +10,13 @@ import (
 	"fmt"
 	"net/netip"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"unicode"
 
 	"golang.org/x/net/idna"
+	"golang.org/x/net/publicsuffix"
 )
 
 type Rule struct {
@@ -82,6 +84,10 @@ type Set struct {
 	region           xdbIndex
 	siteEntries      int
 	geoSiteFallbacks []fallbackSite
+	adSuffixes       []string
+	adHosts          []string
+	cnSuffixes       []string
+	cnHosts          []string
 }
 
 // LocationCount reports how many CIDR entries the offline location index holds.
@@ -114,12 +120,50 @@ func (s *Set) LocationFormat() string {
 }
 
 // SiteCount reports how many GeoSite domain entries the set loaded from the
-// offline geosite.dat: explicit rule categories plus built-in fallback groups.
+// offline geosite.dat, counting each selected category once.
 func (s *Set) SiteCount() int {
 	if s == nil {
 		return 0
 	}
 	return s.siteEntries
+}
+
+// AdDomains exposes read-only lists from the same GeoSite snapshot. User
+// classification rules and their priorities never decide subscription routes.
+func (s *Set) AdDomains() (suffixes, hosts []string) {
+	if s == nil {
+		return nil, nil
+	}
+	return s.adSuffixes, s.adHosts
+}
+
+// MainlandRoutes exports only the community lists, independent of traffic labels.
+func (s *Set) MainlandRoutes() (suffixes, hosts, networks []string) {
+	if s == nil {
+		return nil, nil, nil
+	}
+	return s.cnSuffixes, s.cnHosts, s.locations.mainland
+}
+
+// Keep full and suffix matches distinct. Do not turn keyword/regexp patterns,
+// IPs, or entire public suffixes into domain blocks.
+func exportDomains(names map[string]bool) []string {
+	out := make([]string, 0, len(names))
+	for raw := range names {
+		d := Domain(raw)
+		if !strings.Contains(d, ".") || strings.HasSuffix(d, ".") {
+			continue
+		}
+		if _, err := netip.ParseAddr(d); err == nil {
+			continue
+		}
+		if tld, _ := publicsuffix.PublicSuffix(d); tld == d {
+			continue
+		}
+		out = append(out, d)
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
 }
 
 // fallbackSite is one built-in GeoSite community category consulted when no
@@ -306,6 +350,8 @@ func CompileWithRegion(rules []Rule, sites, geo, region []byte) (*Set, error) {
 	// Explicit categories stay mandatory; the built-in community groups are
 	// optional, and sites are always wire-validated even without geosite rules.
 	if len(want) > 0 || len(sites) > 0 {
+		const ads = "CATEGORY-ADS-ALL"
+		optional[ads] = &site{full: map[string]bool{}, suffix: map[string]bool{}}
 		for _, fb := range defaultGeoSiteFallbacks {
 			optional[fb.code] = &site{full: map[string]bool{}, suffix: map[string]bool{}}
 		}
@@ -319,6 +365,11 @@ func CompileWithRegion(rules []Rule, sites, geo, region []byte) (*Set, error) {
 			return nil, err
 		}
 		set.siteEntries = entries
+		set.adSuffixes = exportDomains(optional[ads].suffix)
+		set.adHosts = exportDomains(optional[ads].full)
+		cn := optional["GEOLOCATION-CN"]
+		set.cnSuffixes = exportDomains(cn.suffix)
+		set.cnHosts = exportDomains(cn.full)
 		for _, fb := range defaultGeoSiteFallbacks {
 			m := optional[fb.code]
 			if m == nil || m.empty() {

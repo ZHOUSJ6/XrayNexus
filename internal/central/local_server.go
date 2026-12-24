@@ -5,14 +5,14 @@ package central
 import (
 	"bytes"
 	"context"
-	"crypto/aes"
+
 	"crypto/cipher"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"database/sql"
 	"encoding/base64"
-	"encoding/hex"
+
 	"encoding/json"
 	"errors"
 	"io"
@@ -123,15 +123,7 @@ func localDecode(w http.ResponseWriter, r *http.Request, obj any) bool {
 // cipher: AES-256-GCM keyed by 32 hex-encoded bytes, independent of admin
 // passwords, sessions and machine tokens.
 func localCipher(encoded string) (cipher.AEAD, error) {
-	key, err := hex.DecodeString(encoded)
-	if err != nil || len(key) != 32 {
-		return nil, errors.New("NEXUS_CONFIG_KEY requires 32 hex-encoded bytes")
-	}
-	block, err := aes.NewCipher(key)
-	if err != nil {
-		return nil, err
-	}
-	return cipher.NewGCMWithRandomNonce(block)
+	return openCipher(encoded)
 }
 
 // localFileOwned requires a regular, singly linked file owned by the running
@@ -420,6 +412,17 @@ func (s *localServer) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/nodes/{id}/manager", s.localSession(s.localNode(s.localManager)))
 	mux.HandleFunc("GET /api/v1/nodes/{id}/configs", s.localSession(s.localNode(s.localConfigs)))
 	mux.HandleFunc("POST /api/v1/nodes/{id}/configs", s.localSession(s.localNode(s.localConfigs)))
+	mux.HandleFunc("GET /api/v1/nodes/{id}/access", s.localSession(s.localNode(s.localAccess)))
+	mux.HandleFunc("POST /api/v1/nodes/{id}/access", s.localSession(s.localNode(s.localAccess)))
+	mux.HandleFunc("POST /api/v1/nodes/{id}/fleet", s.localSession(s.localNode(s.localFleet)))
+	mux.HandleFunc("GET /api/v1/nodes/{id}/subscriptions", s.localSession(s.localNode(s.localNodeSubscriptions)))
+	mux.HandleFunc("POST /api/v1/nodes/{id}/subscriptions", s.localSession(s.localNode(s.localNodeSubscriptions)))
+	mux.HandleFunc("POST /api/v1/keygen", s.localSession(keygen))
+	mux.HandleFunc("GET /api/v1/users", s.localSession(s.localUsers))
+	mux.HandleFunc("POST /api/v1/users", s.localSession(s.localUsers))
+	mux.HandleFunc("GET /api/v1/subscriptions", s.localSession(s.localDynamicSubscriptions))
+	mux.HandleFunc("POST /api/v1/subscriptions", s.localSession(s.localDynamicSubscriptions))
+	mux.HandleFunc("GET /sub/{token}", s.localConsume)
 	mux.HandleFunc("POST /api/v2/batches", s.localMachine(false, s.localReceive))
 	mux.HandleFunc("POST /api/v2/control", s.localMachine(true, s.localControl))
 	mux.HandleFunc("POST /api/v2/system", s.localMachine(false, s.localRecordSystem))

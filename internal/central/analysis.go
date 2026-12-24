@@ -41,6 +41,7 @@ type filter struct {
 	End    time.Time         `json:"end"`
 	Metric string            `json:"metric"`
 	Limit  int               `json:"limit"`
+	Offset int               `json:"offset,omitempty"`
 	Values map[string]string `json:"filters"`
 	Search string            `json:"search"`
 	// TZ echoes the requested IANA timezone ("UTC" when absent); loc keeps
@@ -118,6 +119,13 @@ func parseFilter(v url.Values, now time.Time) (filter, error) {
 		}
 		f.Limit = limit
 	}
+	if v.Has("offset") {
+		offset, err := strconv.ParseUint(v.Get("offset"), 10, 31)
+		if err != nil {
+			return f, errQuery
+		}
+		f.Offset = int(offset)
+	}
 	switch v.Get("period") {
 	case "", "24h":
 		f.Start = f.End.Add(-24 * time.Hour)
@@ -152,7 +160,7 @@ func parseFilter(v url.Values, now time.Time) (filter, error) {
 			return f, errQuery
 		}
 		switch key {
-		case "group", "sort", "limit", "period", "q", "format", "start", "end", "tz":
+		case "group", "sort", "limit", "offset", "period", "q", "format", "start", "end", "tz":
 			continue
 		}
 		name, ok := strings.CutPrefix(key, "f.")
@@ -168,15 +176,16 @@ func parseFilter(v url.Values, now time.Time) (filter, error) {
 }
 
 type resultRow struct {
-	Keys    []string  `json:"keys"`
-	Kind    string    `json:"kind"`
-	Up      int64     `json:"uplink_bytes"`
-	Down    int64     `json:"downlink_bytes"`
-	Starts  int64     `json:"starts"`
-	Partial bool      `json:"partial"`
-	First   time.Time `json:"first_at"`
-	Last    time.Time `json:"last_at"`
-	Share   float64   `json:"share"`
+	Keys      []string  `json:"keys"`
+	Kind      string    `json:"kind"`
+	Remaining int64     `json:"remaining,omitempty"`
+	Up        int64     `json:"uplink_bytes"`
+	Down      int64     `json:"downlink_bytes"`
+	Starts    int64     `json:"starts"`
+	Partial   bool      `json:"partial"`
+	First     time.Time `json:"first_at"`
+	Last      time.Time `json:"last_at"`
+	Share     float64   `json:"share"`
 }
 
 func (row resultRow) value(metric string) int64 {
@@ -192,7 +201,8 @@ func (row resultRow) value(metric string) int64 {
 }
 
 type analysisResult struct {
-	Precision string `json:"precision"`
+	UserLabels map[string]string `json:"user_labels,omitempty"`
+	Precision  string            `json:"precision"`
 	filter
 	Rows   []resultRow `json:"rows"`
 	Up     int64       `json:"uplink_bytes"`
@@ -206,6 +216,31 @@ type analysisResult struct {
 	// control.access holds for them, so the ranking card can show the
 	// label beside the location; only source-IP responses carry it.
 	IPNotes map[string]string `json:"ip_notes,omitempty"`
+}
+
+// Known and unknown groups are ranked independently. Earlier pages still
+// contribute to the totals and shares, but are never sent as result rows.
+func (result *analysisResult) addRow(row resultRow, count int64) {
+	result.Up += row.Up
+	result.Down += row.Down
+	result.Starts += row.Starts
+	switch row.Kind {
+	case "skipped":
+		return
+	case "other", "unknown_remainder":
+		row.Keys = []string{}
+		row.Remaining = count
+	}
+	result.Rows = append(result.Rows, row)
+}
+
+func (result *analysisResult) setShares() {
+	totals := resultRow{Up: result.Up, Down: result.Down, Starts: result.Starts}
+	if denominator := totals.value(result.Metric); denominator > 0 {
+		for i, row := range result.Rows {
+			result.Rows[i].Share = float64(row.value(result.Metric)) / float64(denominator)
+		}
+	}
 }
 
 // enrichAnalysisGeo annotates the response's grouped IP keys and IP filter
@@ -250,17 +285,21 @@ func enrichAnalysisGeo(result *analysisResult, rules *Rules) {
 // analysisSourceIPs lists the distinct non-empty source IPs the response
 // carries, from grouped keys and the source_ip filter value.
 func analysisSourceIPs(result *analysisResult) []string {
-	var ips []string
+	return analysisKeys(result, "source_ip")
+}
+
+func analysisKeys(result *analysisResult, key string) []string {
+	var values []string
 	seen := map[string]bool{}
-	add := func(ip string) {
-		if ip == "" || seen[ip] {
+	add := func(value string) {
+		if value == "" || seen[value] {
 			return
 		}
-		seen[ip] = true
-		ips = append(ips, ip)
+		seen[value] = true
+		values = append(values, value)
 	}
 	for i, column := range result.Group {
-		if column != "source_ip" {
+		if column != key {
 			continue
 		}
 		for _, row := range result.Rows {
@@ -269,8 +308,8 @@ func analysisSourceIPs(result *analysisResult) []string {
 			}
 		}
 	}
-	add(result.Values["source_ip"])
-	return ips
+	add(result.Values[key])
+	return values
 }
 
 // ipNotes returns the administrator note control.access holds for each listed
@@ -390,19 +429,25 @@ func (f filter) query() (string, []any) {
 			order = "kind,labels"
 		}
 	}
+	shift := ""
+	if f.Offset > 0 {
+		args = append(args, f.Offset)
+		shift = fmt.Sprintf(" - $%d::bigint", len(args))
+	}
 	return `WITH groups AS (
  SELECT ARRAY[` + strings.Join(columns, ",") + `]::text[] labels,sum(m.uplink) up,sum(m.downlink) down,
  sum(m.starts) starts,bool_or(m.partial) partial,min(m.first_at) first_at,max(m.last_at) last_at` + source + ` WHERE ` + where + ` GROUP BY 1
  ), ranked AS (
- SELECT *, row_number() OVER(PARTITION BY ''=ANY(labels) ORDER BY ` + metric + ` DESC,labels) rn FROM groups
+ SELECT *, row_number() OVER(PARTITION BY ''=ANY(labels) ORDER BY ` + metric + ` DESC,labels)` + shift + ` rn FROM groups
  ), folded AS (
- SELECT CASE WHEN rn<=$3 THEN labels ELSE ARRAY[]::text[] END labels,
- CASE WHEN ''=ANY(labels) THEN CASE WHEN rn<=$3 THEN 'unknown' ELSE 'unknown_remainder' END
+ SELECT CASE WHEN rn BETWEEN 1 AND $3 THEN labels ELSE ARRAY[]::text[] END labels,
+ CASE WHEN rn<=0 THEN 'skipped'
+ WHEN ''=ANY(labels) THEN CASE WHEN rn<=$3 THEN 'unknown' ELSE 'unknown_remainder' END
  WHEN rn>$3 THEN 'other' ELSE 'known' END kind,
- sum(up) up,sum(down) down,sum(starts) starts,bool_or(partial) partial,min(first_at) first_at,max(last_at) last_at
+ count(*) group_count,sum(up) up,sum(down) down,sum(starts) starts,bool_or(partial) partial,min(first_at) first_at,max(last_at) last_at
  FROM ranked GROUP BY 1,2
  )
- SELECT labels,kind,up::bigint,down::bigint,starts::bigint,partial,first_at,last_at
+ SELECT labels,kind,group_count,up::bigint,down::bigint,starts::bigint,partial,first_at,last_at
  FROM folded ORDER BY ` + order, args
 }
 
@@ -420,26 +465,18 @@ func (s *Server) analyze(ctx context.Context, f filter) (analysisResult, error) 
 			return err
 		}
 		defer rows.Close()
-		var denominator int64
 		for rows.Next() {
 			var r resultRow
-			if err := rows.Scan(&r.Keys, &r.Kind, &r.Up, &r.Down, &r.Starts, &r.Partial, &r.First, &r.Last); err != nil {
+			var count int64
+			if err := rows.Scan(&r.Keys, &r.Kind, &count, &r.Up, &r.Down, &r.Starts, &r.Partial, &r.First, &r.Last); err != nil {
 				return err
 			}
-			result.Rows = append(result.Rows, r)
-			denominator += r.value(f.Metric)
-			result.Up += r.Up
-			result.Down += r.Down
-			result.Starts += r.Starts
+			result.addRow(r, count)
 		}
 		if err := rows.Err(); err != nil {
 			return err
 		}
-		if denominator > 0 {
-			for i, r := range result.Rows {
-				result.Rows[i].Share = float64(r.value(f.Metric)) / float64(denominator)
-			}
-		}
+		result.setShares()
 		// Source-IP responses also carry each IP's administrator note, so the
 		// ranking card can show the label beside the GeoIP location.
 		if slices.Contains(f.Group, "source_ip") || f.Values["source_ip"] != "" {
@@ -451,6 +488,25 @@ func (s *Server) analyze(ctx context.Context, f filter) (analysisResult, error) 
 				if len(notes) > 0 {
 					result.IPNotes = notes
 				}
+			}
+		}
+		if ids := analysisKeys(&result, "user_id"); len(ids) > 0 {
+			rows, err := tx.Query(ctx, `SELECT DISTINCT ON (user_id) user_id,label FROM (`+labelSourcesSQL+`) l
+    WHERE ($2='' OR node_id::text=$2) ORDER BY user_id,priority,label`, ids, f.Values["node"])
+			if err != nil {
+				return err
+			}
+			defer rows.Close()
+			result.UserLabels = map[string]string{}
+			for rows.Next() {
+				var id, label string
+				if err := rows.Scan(&id, &label); err != nil {
+					return err
+				}
+				result.UserLabels[id] = label
+			}
+			if err := rows.Err(); err != nil {
+				return err
 			}
 		}
 		return tx.QueryRow(ctx, `SELECT count(*) FROM traffic.gaps WHERE reason<>'write_error' AND observed_at>=$1 AND observed_at<$2 AND ($3='' OR node_id::text=$3)`, f.Start, f.End, f.Values["node"]).Scan(&result.Gaps)
@@ -528,6 +584,7 @@ func maskAnalysis(result *analysisResult) {
 	result.Geo = nil
 	// Notes name raw IPs, so redacted exports must not carry them either.
 	result.IPNotes = nil
+	result.UserLabels = nil
 	var key [32]byte
 	rand.Read(key[:])
 	for i, r := range result.Rows {

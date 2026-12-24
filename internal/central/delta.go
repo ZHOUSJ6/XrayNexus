@@ -12,6 +12,7 @@ import (
 var errSequence = errors.New("invalid batch sequence or inconsistent counters")
 
 type liveFlow struct {
+	UserLabel string            `json:"user_label,omitempty"`
 	SourceGeo classify.Location `json:"source_geo"`
 	TargetGeo classify.Location `json:"target_geo"`
 	meter.Sample

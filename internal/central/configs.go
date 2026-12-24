@@ -5,6 +5,8 @@ import (
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/hmac"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -30,7 +32,13 @@ func openCipher(encoded string) (cipher.AEAD, error) {
 	if err != nil {
 		return nil, err
 	}
-	return cipher.NewGCMWithRandomNonce(block)
+	aead, err := cipher.NewGCMWithRandomNonce(block)
+	if err != nil {
+		return nil, err
+	}
+	derive := hmac.New(sha256.New, key)
+	derive.Write([]byte("xray-nexus/subscription-identity/v1"))
+	return &subscriptionVault{aead, derive.Sum(nil)}, nil
 }
 func OpenVault(ctx context.Context, db *pgxpool.Pool, encoded string) (cipher.AEAD, error) {
 	if encoded == "" {

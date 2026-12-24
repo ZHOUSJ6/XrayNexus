@@ -1,6 +1,6 @@
 # Xray Nexus 中央端部署
 
-当前公开版本是 `0.2.0-preview.1`，发布后的加固变更见[安全复核](security-review.md)。使用本地修复时需从工作区构建镜像，并从该镜像导出 Compose，将 `NEXUS_IMAGE` 设为本地标签。新模板默认固定 PostgreSQL 18.7 的多架构摘要，可通过 `NEXUS_POSTGRES_IMAGE` 显式覆盖。旧卷不会重跑首装授权。更新前应备份并在隔离环境恢复演练，勿覆盖现有 `.env` 和配置密钥。
+当前公开版本号以 [README](../README.md) 为准，发布后的加固变更见[安全复核](security-review.md)。使用本地修复时需从工作区构建镜像，并从该镜像导出 Compose，将 `NEXUS_IMAGE` 设为本地标签。新模板默认固定 PostgreSQL 18.7 的多架构摘要，可通过 `NEXUS_POSTGRES_IMAGE` 显式覆盖。旧卷不会重跑首装授权。更新前应备份并在隔离环境恢复演练，勿覆盖现有 `.env` 和配置密钥。
 
 ## 0.1.0-preview.1 历史部署和兼容接口
 
@@ -90,6 +90,22 @@
 ```
 
 升级时核对目标版本说明与 Compose 差异，在 `.env` 设置明确的 `NEXUS_IMAGE`，执行 `docker compose pull server` 和 `docker compose up -d --wait`。若新版本更改了表结构，回退应恢复匹配旧版的备份到独立数据库，确认数据后再切换。不要直接降级 PostgreSQL 数据卷。
+
+从中央端 `0.2.0-preview.9` 至 `0.2.0-preview.16` 中的任一版本升级到 `0.2.0-preview.17`（迁移号 18），可将 [upgrade-central.sh](../scripts/upgrade-central.sh) 保存到部署服务器，在含 `.env` 和 `compose.yaml` 的部署目录运行以下命令。需要 Bash、flock，并确保 Compose 的 server 镜像引用 `NEXUS_IMAGE`。
+
+```sh
+docker buildx imagetools inspect zhousj6/xray-nexus:0.2.0-preview.17
+# 核对发布记录中的多平台清单摘要后再执行
+bash ./upgrade-central.sh "$VERIFIED_DIGEST"
+```
+
+脚本先给正在运行的旧镜像 ID 加本地标签，在 `backup/preview17.*` 备份配置并用 pg_restore 读取完整转储。切换仅重建 server。若切换或健康检查失败，脚本尝试用本地标签回滚并核对旧镜像 ID。请保密备份目录并保留回滚镜像，避免使用会变动的 `latest` 回退。
+
+仅升级中央端无需重启节点。若旧节点使用 `v0.2.0-preview.5` 且需统一用户匹配，请单独[升级节点程序](node.md#已有节点升级)。中央端重建后需重新登录控制台。概览排行和多维分析会沿用相同的节点和时间范围。使用 Clash Verge 时，刷新原远程订阅即可取得[精简的 Mihomo 配置](node.md#订阅分流与节点选择)。首次切换后建议手动更新一次 GeoSite 和 GeoIP。
+
+在安装了 PyYAML 的可信环境中，用 `python3 scripts/check-reality-subscription.py < subscription.yaml` 检查已下载的 Clash 配置。至少需一个 REALITY 节点，且每个 REALITY 节点的 `reality-opts` 都须含公钥和布尔值 `support-x25519mlkem768: true`。配置含凭据，请勿上传或写入日志。
+
+通过 SSH 远程执行升级脚本时，先把脚本写到远端文件再执行。经 stdin 送入 `bash -s` 的脚本会被 `docker compose exec -T` 读走剩余内容，在备份之后静默中断。调用控制台 API 的 `POST` 请求须带 `X-Nexus-Request: console`。动态订阅令牌只保存摘要，无法从数据库取回原文；需要在服务器上核对订阅输出时，可创建一条短期订阅，读取后立即吊销。
 
 ## 发布与复验
 

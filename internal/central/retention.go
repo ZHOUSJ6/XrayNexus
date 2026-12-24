@@ -89,7 +89,9 @@ func RunMaintenance(ctx context.Context, db *pgxpool.Pool) {
 		case <-timer.C:
 		}
 		work, cancel := context.WithTimeout(ctx, 45*time.Second)
+		resetErr := advancePeriodicResets(work, db)
 		n, err := maintain(work, db)
+		err = errors.Join(err, resetErr)
 		cancel()
 		delay := time.Hour
 		if err != nil {

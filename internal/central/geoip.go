@@ -20,14 +20,15 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"xraynexus/internal/classify"
+	"xraynexus/internal/share"
 )
 
 const (
 	// DefaultGeoIPURL is the managed GeoIP source preloaded into control.geoip.
-	DefaultGeoIPURL = "https://github.com/Loyalsoldier/geoip/releases/latest/download/geoip.dat"
+	DefaultGeoIPURL = share.DefaultGeoIPURL
 	// DefaultGeoSiteURL is the managed geosite source preloaded into
 	// control.geoip next to the GeoIP one.
-	DefaultGeoSiteURL = "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat"
+	DefaultGeoSiteURL = share.DefaultGeoSiteURL
 	// DefaultRegionURL is the managed ip2region .xdb source preloaded into
 	// control.geoip: it carries the region and ISP fields the .dat libraries
 	// lack.

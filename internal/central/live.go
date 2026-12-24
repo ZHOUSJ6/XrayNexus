@@ -8,6 +8,10 @@ import (
 	"xraynexus/internal/classify"
 )
 
+const labelSourcesSQL = `SELECT node_id,user_id,alias AS label,0 AS priority FROM control.identities
+ WHERE user_id=ANY($1) AND alias<>'' UNION ALL
+ SELECT node_id,user_id,label,1 AS priority FROM control.node_clients WHERE user_id=ANY($1) AND label<>''`
+
 type liveNode struct {
 	ID       uuid.UUID  `json:"id"`
 	Name     string     `json:"name"`
@@ -49,6 +53,49 @@ func (s *Server) live(w http.ResponseWriter, r *http.Request) {
 	if rows.Err() != nil {
 		fail(w, 503, "暂时无法获取连接")
 		return
+	}
+	type subject struct {
+		node uuid.UUID
+		user string
+	}
+	flows := map[subject][]*liveFlow{}
+	var ids []string
+	for _, node := range list {
+		for i := range node.Flows {
+			f := &node.Flows[i]
+			if f.User == "" {
+				continue
+			}
+			k := subject{node.ID, f.User}
+			if len(flows[k]) == 0 {
+				ids = append(ids, f.User)
+			}
+			flows[k] = append(flows[k], f)
+		}
+	}
+	if len(ids) > 0 {
+		labels, err := s.db.Query(r.Context(), `SELECT DISTINCT ON (node_id,user_id) node_id,user_id,label
+   FROM (`+labelSourcesSQL+`) l ORDER BY node_id,user_id,priority,label`, ids)
+		if err != nil {
+			fail(w, 503, "用户标签读取失败")
+			return
+		}
+		defer labels.Close()
+		for labels.Next() {
+			var k subject
+			var label string
+			if err := labels.Scan(&k.node, &k.user, &label); err != nil {
+				fail(w, 503, "用户标签读取失败")
+				return
+			}
+			for _, f := range flows[k] {
+				f.UserLabel = label
+			}
+		}
+		if labels.Err() != nil {
+			fail(w, 503, "用户标签读取失败")
+			return
+		}
 	}
 	// Snapshots taken before a location database loaded (or updated) carry
 	// empty locations; fill them from the current offline lookup at read

@@ -15,11 +15,13 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/google/uuid"
+	"xraynexus/internal/classify"
 )
 
 func (s *localServer) localOverview(w http.ResponseWriter, r *http.Request) {
@@ -90,12 +92,12 @@ func (s *localServer) localSnapshot(ctx context.Context, period string, filter *
 		return result, err
 	}
 	defer tx.Rollback()
-	var name, role string
+	var name, role, host string
 	var createdMs int64
 	var lastSeenMs sql.NullInt64
 	var connections int
-	if err := tx.QueryRowContext(ctx, `SELECT name,role,created_ms,last_seen_ms,connections FROM traffic_meta WHERE singleton=1`).
-		Scan(&name, &role, &createdMs, &lastSeenMs, &connections); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT name,role,created_ms,last_seen_ms,connections,public_host FROM traffic_meta WHERE singleton=1`).
+		Scan(&name, &role, &createdMs, &lastSeenMs, &connections, &host); err != nil {
 		return result, err
 	}
 	var observedMs int64
@@ -110,7 +112,7 @@ func (s *localServer) localSnapshot(ctx context.Context, period string, filter *
 	if err := tx.QueryRowContext(ctx, `SELECT coalesce(sum(uplink),0),coalesce(sum(downlink),0) FROM traffic_node_hour WHERE node_id=? AND bucket_ms>=?`, node, startMs).Scan(&up, &down); err != nil {
 		return result, err
 	}
-	n := Node{ID: s.node, Name: name, Created: time.UnixMilli(createdMs).UTC(), Role: role, Up: up, Down: down, Entry: up + down, Active: connections}
+	n := Node{ID: s.node, Name: name, PublicHost: host, Created: time.UnixMilli(createdMs).UTC(), Role: role, Up: up, Down: down, Entry: up + down, Active: connections}
 	if lastSeenMs.Valid {
 		seen := time.UnixMilli(lastSeenMs.Int64).UTC()
 		n.LastSeen = &seen
@@ -125,6 +127,22 @@ func (s *localServer) localSnapshot(ctx context.Context, period string, filter *
 	result.Nodes = append(result.Nodes, n)
 	if filter != nil && *filter != s.node {
 		return result, nil
+	}
+	ops, err := tx.QueryContext(ctx, `SELECT at,action,flow_id,revision,
+ CASE WHEN outcome IN ('pending','queued') AND expires_at<=? THEN 'expired' ELSE outcome END
+ FROM operations WHERE node_id=? ORDER BY id DESC LIMIT 50`, now.Unix(), node)
+	if err != nil {
+		return result, err
+	}
+	result.Operations, err = localCollect(ops, func(row *sql.Rows) (Operation, error) {
+		op := Operation{Name: name}
+		var at int64
+		err := row.Scan(&at, &op.Action, &op.FlowID, &op.Revision, &op.Outcome)
+		op.At = time.Unix(at, 0).UTC()
+		return op, err
+	})
+	if err != nil {
+		return result, err
 	}
 	result.Series = make([]Bucket, count)
 	// Day buckets follow the requester's calendar (DST included), so hourly
@@ -234,27 +252,85 @@ func (s *localServer) queryLocalLive(ctx context.Context, n *liveNode, found *bo
 	if !n.Fresh {
 		n.Flows = []liveFlow{}
 	}
+	ids := []string{}
+	for _, f := range n.Flows {
+		if f.User != "" {
+			ids = append(ids, f.User)
+		}
+	}
+	labels, err := localAnnotations(ctx, tx, node, ids, localLabelsSQL)
+	if err != nil {
+		return err
+	}
+	var cur *classify.Set
+	if s.rules != nil {
+		cur = s.rules.current.Load()
+	}
+	for i := range n.Flows {
+		f := &n.Flows[i]
+		f.UserLabel = labels[f.User]
+		if cur != nil && cur.HasLocations() {
+			if f.SourceGeo == (classify.Location{}) && f.Source != "" {
+				f.SourceGeo = cur.Locate(f.Source)
+			}
+			if f.TargetGeo == (classify.Location{}) && f.Target != "" {
+				f.TargetGeo = cur.Locate(f.Target)
+			}
+		}
+	}
 	*found = true
 	return nil
 }
 
+// Restrict lookups to keys actually present in the response. An explicit
+// identity takes precedence over any of the client's labels.
+const localLabelsSQL = `SELECT j.value,coalesce(nullif(i.alias,''),min(nullif(c.label,'')),'')
+ FROM (SELECT DISTINCT value FROM json_each(?1)) j LEFT JOIN identities i ON i.node_id=?2 AND i.user_id=j.value
+ LEFT JOIN node_clients c ON c.node_id=?2 AND c.user_id=j.value GROUP BY j.value`
+const localNotesSQL = `SELECT subject,note FROM access WHERE node_id=?2 AND kind='ip' AND note<>''
+ AND subject IN (SELECT value FROM json_each(?1))`
+
+func localAnnotations(ctx context.Context, tx *sql.Tx, node string, keys []string, query string) (map[string]string, error) {
+	if len(keys) == 0 {
+		return nil, nil
+	}
+	data, err := json.Marshal(keys)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := tx.QueryContext(ctx, query, string(data), node)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	labels := map[string]string{}
+	for rows.Next() {
+		var k, v string
+		if err := rows.Scan(&k, &v); err != nil {
+			return nil, err
+		}
+		if v != "" {
+			labels[k] = v
+		}
+	}
+	return labels, rows.Err()
+}
+
 var localFields = map[string]string{
-	"country": "coalesce(json_extract(source_geo,'$.country'),'')", "region": "coalesce(json_extract(source_geo,'$.region'),'')",
-	"isp": "coalesce(json_extract(source_geo,'$.isp'),'')", "asn": "coalesce(json_extract(source_geo,'$.asn'),'')",
-	"target_country": "coalesce(json_extract(target_geo,'$.country'),'')", "target_region": "coalesce(json_extract(target_geo,'$.region'),'')",
-	"target_isp": "coalesce(json_extract(target_geo,'$.isp'),'')", "target_asn": "coalesce(json_extract(target_geo,'$.asn'),'')",
-	"rule_id": "rule_id", "rule_version": "rule_version",
-	"source_ip": "source_ip", "user_id": "user_id", "domain": "domain", "target_ip": "target_ip",
-	// Standalone has no cross-node alias mapping, so identity folds to the
-	// unknown placeholder instead of failing the analysis query.
-	"identity": "''",
-	"category": "category", "service": "service", "network": "network", "inbound": "inbound", "outbound": "outbound",
-	"node": "node_id",
+	"country": "coalesce(json_extract(m.source_geo,'$.country'),'')", "region": "coalesce(json_extract(m.source_geo,'$.region'),'')",
+	"isp": "coalesce(json_extract(m.source_geo,'$.isp'),'')", "asn": "coalesce(json_extract(m.source_geo,'$.asn'),'')",
+	"target_country": "coalesce(json_extract(m.target_geo,'$.country'),'')", "target_region": "coalesce(json_extract(m.target_geo,'$.region'),'')",
+	"target_isp": "coalesce(json_extract(m.target_geo,'$.isp'),'')", "target_asn": "coalesce(json_extract(m.target_geo,'$.asn'),'')",
+	"rule_id": "m.rule_id", "rule_version": "m.rule_version",
+	"source_ip": "m.source_ip", "user_id": "m.user_id", "domain": "m.domain", "target_ip": "m.target_ip",
+	"identity": "coalesce(i.alias,'')",
+	"category": "m.category", "service": "m.service", "network": "m.network", "inbound": "m.inbound", "outbound": "m.outbound",
+	"node": "m.node_id",
 	// 'unixepoch' is always UTC, so labels stay comparable with stored buckets.
-	"minute": "strftime('%Y-%m-%d %H:%M',bucket_ms/1000,'unixepoch')",
-	"hour":   "strftime('%Y-%m-%d %H:00',bucket_ms/1000,'unixepoch')",
-	"day":    "strftime('%Y-%m-%d',bucket_ms/1000,'unixepoch')",
-	"month":  "strftime('%Y-%m',bucket_ms/1000,'unixepoch')",
+	"minute": "strftime('%Y-%m-%d %H:%M',m.bucket_ms/1000,'unixepoch')",
+	"hour":   "strftime('%Y-%m-%d %H:00',m.bucket_ms/1000,'unixepoch')",
+	"day":    "strftime('%Y-%m-%d',m.bucket_ms/1000,'unixepoch')",
+	"month":  "strftime('%Y-%m',m.bucket_ms/1000,'unixepoch')",
 }
 
 const localGrainSpan = `CASE grain WHEN 2 THEN 86400000 ELSE 3600000 END`
@@ -294,9 +370,8 @@ func localPrecision(ctx context.Context, tx *sql.Tx, f filter) (string, error) {
 // string, and kind keeps folded known rows apart from folded unknown rows.
 // A non-UTC timezone shifts time-key labels by the fixed offset at the
 // window end (a window crossing a DST switch folds to one offset); the
-// offset travels as a bound modifier argument in exact placeholder order —
-// SELECT group expressions first, then the WHERE range, each filtered value,
-// then search and the fold limits.
+// timezone offset travels as a bound modifier argument in the group and
+// filter expressions, before the pagination arguments.
 func localAnalysisQuery(f filter) (string, []any) {
 	offset := 0
 	if f.loc != nil && f.loc != time.UTC {
@@ -321,22 +396,25 @@ func localAnalysisQuery(f filter) (string, []any) {
 		groupRefs = append(groupRefs, name)
 		groupCols = append(groupCols, expr+" "+name)
 		emptyTests = append(emptyTests, name+"=''")
-		foldCols = append(foldCols, "CASE WHEN rn<=? THEN "+name+" ELSE '' END f"+strconv.Itoa(i))
+		foldCols = append(foldCols, "CASE WHEN rn BETWEEN 1 AND ? THEN "+name+" ELSE '' END f"+strconv.Itoa(i))
 		jsonKeys = append(jsonKeys, "f"+strconv.Itoa(i))
 	}
 	whereArgs := append(selectArgs, f.Start.UnixMilli(), f.End.UnixMilli())
-	where := "bucket_ms>=? AND bucket_ms<?"
+	source := "traffic_minute m"
+	if _, ok := f.Values["identity"]; ok || slices.Contains(f.Group, "identity") {
+		source += " LEFT JOIN identities i ON i.node_id=m.node_id AND i.user_id=m.user_id"
+	}
+	where := "m.bucket_ms>=? AND m.bucket_ms<?"
 	for k, v := range f.Values {
 		where += " AND " + localExpr(k, &whereArgs) + "=?"
 		whereArgs = append(whereArgs, v)
 	}
 	if f.Search != "" {
 		whereArgs = append(whereArgs, f.Search)
-		where += " AND instr(lower(source_ip||' '||user_id||' '||domain||' '||target_ip||' '||inbound||' '||outbound||' '||category||' '||service||' '||network),lower(?))>0"
+		where += " AND instr(lower(m.source_ip||' '||m.user_id||' '||m.domain||' '||m.target_ip||' '||m.inbound||' '||m.outbound||' '||m.category||' '||m.service||' '||m.network),lower(?))>0"
 	}
-	// Placeholders follow SQL text order: limit once per folded key column,
-	// then twice inside the kind CASE.
-	args := whereArgs
+	// The offset precedes one limit per folded key and two in the kind CASE.
+	args := append(whereArgs, f.Offset)
 	for i := 0; i < len(f.Group)+2; i++ {
 		args = append(args, f.Limit)
 	}
@@ -349,19 +427,20 @@ func localAnalysisQuery(f filter) (string, []any) {
 		}
 	}
 	query := `WITH groups AS (
-	 SELECT ` + strings.Join(groupCols, ",") + `,sum(uplink) up,sum(downlink) down,sum(starts) starts,
-	 max(partial) partial,min(first_ms) first_ms,max(last_ms) last_ms
-	 FROM traffic_minute WHERE ` + where + ` GROUP BY ` + strings.Join(groupRefs, ",") + `
+	 SELECT ` + strings.Join(groupCols, ",") + `,sum(m.uplink) up,sum(m.downlink) down,sum(m.starts) starts,
+	 max(m.partial) partial,min(m.first_ms) first_ms,max(m.last_ms) last_ms
+	 FROM ` + source + ` WHERE ` + where + ` GROUP BY ` + strings.Join(groupRefs, ",") + `
 	 ), ranked AS (
-	 SELECT *,row_number() OVER(PARTITION BY ` + strings.Join(emptyTests, " OR ") + ` ORDER BY ` + metric + ` DESC,` + strings.Join(groupRefs, ",") + `) rn FROM groups
+	 SELECT *,row_number() OVER(PARTITION BY ` + strings.Join(emptyTests, " OR ") + ` ORDER BY ` + metric + ` DESC,` + strings.Join(groupRefs, ",") + `) - ? rn FROM groups
 	 ), folded AS (
 	 SELECT ` + strings.Join(foldCols, ",") + `,
-	 CASE WHEN ` + strings.Join(emptyTests, " OR ") + ` THEN CASE WHEN rn<=? THEN 'unknown' ELSE 'unknown_remainder' END
+	 CASE WHEN rn<=0 THEN 'skipped'
+	 WHEN ` + strings.Join(emptyTests, " OR ") + ` THEN CASE WHEN rn<=? THEN 'unknown' ELSE 'unknown_remainder' END
 	 WHEN rn>? THEN 'other' ELSE 'known' END kind,
-	 sum(up) up,sum(down) down,sum(starts) starts,max(partial) partial,min(first_ms) first_ms,max(last_ms) last_ms
+	 count(*) group_count,sum(up) up,sum(down) down,sum(starts) starts,max(partial) partial,min(first_ms) first_ms,max(last_ms) last_ms
 	 FROM ranked GROUP BY ` + strings.Join(jsonKeys, ",") + `,kind
 	 )
-	 SELECT json_array(` + strings.Join(jsonKeys, ",") + `) labels,kind,up,down,starts,partial,first_ms,last_ms
+	 SELECT json_array(` + strings.Join(jsonKeys, ",") + `) labels,kind,group_count,up,down,starts,partial,first_ms,last_ms
 	 FROM folded ORDER BY ` + order
 	return query, args
 }
@@ -384,38 +463,34 @@ func (s *localServer) analyzeLocal(ctx context.Context, f filter) (analysisResul
 		return result, err
 	}
 	defer rows.Close()
-	var denominator int64
 	for rows.Next() {
 		var r resultRow
 		var labels string
 		var partial int
-		var firstMs, lastMs int64
-		if err := rows.Scan(&labels, &r.Kind, &r.Up, &r.Down, &r.Starts, &partial, &firstMs, &lastMs); err != nil {
+		var count, firstMs, lastMs int64
+		if err := rows.Scan(&labels, &r.Kind, &count, &r.Up, &r.Down, &r.Starts, &partial, &firstMs, &lastMs); err != nil {
 			return result, err
 		}
 		if json.Unmarshal([]byte(labels), &r.Keys) != nil {
 			return result, errors.New("analysis labels are corrupt")
 		}
-		// Folded rows carry placeholder keys; the central fold stores an empty
-		// array there instead.
-		if r.Kind == "other" || r.Kind == "unknown_remainder" {
-			r.Keys = []string{}
-		}
 		r.Partial = partial != 0
 		r.First = time.UnixMilli(firstMs).UTC()
 		r.Last = time.UnixMilli(lastMs).UTC()
-		result.Rows = append(result.Rows, r)
-		denominator += r.value(f.Metric)
-		result.Up += r.Up
-		result.Down += r.Down
-		result.Starts += r.Starts
+		result.addRow(r, count)
 	}
 	if err := rows.Err(); err != nil {
 		return result, err
 	}
-	if denominator > 0 {
-		for i, r := range result.Rows {
-			result.Rows[i].Share = float64(r.value(f.Metric)) / float64(denominator)
+	result.setShares()
+	if node := s.node.String(); f.Values["node"] == "" || f.Values["node"] == node {
+		result.IPNotes, err = localAnnotations(ctx, tx, node, analysisSourceIPs(&result), localNotesSQL)
+		if err != nil {
+			return result, err
+		}
+		result.UserLabels, err = localAnnotations(ctx, tx, node, analysisKeys(&result, "user_id"), localLabelsSQL)
+		if err != nil {
+			return result, err
 		}
 	}
 	gapsQuery := `SELECT count(*) FROM traffic_gaps WHERE reason<>'write_error' AND observed_ms>=? AND observed_ms<?`

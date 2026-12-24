@@ -12,6 +12,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"xraynexus/internal/meter"
 )
@@ -24,13 +25,24 @@ type Job struct {
 	Text     string        `json:"text,omitempty"`
 	Deadline int64         `json:"deadline"`
 }
+
+// ClientBinding names one authenticatable client of one inbound. UserID is
+// the node-local HMAC pseudonym, never a UUID, password or private key.
+type ClientBinding struct {
+	InboundTag  string `json:"inbound_tag"`
+	Protocol    string `json:"protocol"`
+	ClientIndex int    `json:"client_index"`
+	Label       string `json:"label,omitempty"`
+	UserID      string `json:"user_id"`
+}
 type Report struct {
-	ID          int64  `json:"id"`
-	Result      string `json:"result"`
-	State       string `json:"state"`
-	Version     string `json:"version"`
-	Fingerprint string `json:"fingerprint"`
-	Uptime      int64  `json:"uptime"`
+	ID          int64           `json:"id"`
+	Result      string          `json:"result"`
+	State       string          `json:"state"`
+	Version     string          `json:"version"`
+	Fingerprint string          `json:"fingerprint"`
+	Uptime      int64           `json:"uptime"`
+	Clients     []ClientBinding `json:"clients,omitempty"`
 }
 type snapshot struct {
 	Text     string
@@ -47,6 +59,9 @@ type checkpoint struct {
 type stateStore struct {
 	dir   *os.File
 	vault cipher.AEAD
+	// userKey holds the trimmed user.key file text. The meter hashes labels
+	// with exactly these bytes, so pseudonyms here and in the core match.
+	userKey []byte
 }
 
 func persist(dir *os.File, name string, payload []byte, mode os.FileMode) error {
@@ -126,6 +141,11 @@ func (s *stateStore) load() (checkpoint, error) {
 		if err != nil {
 			return state, errors.New("cannot load supervisor keys")
 		}
+		if name == "user.key" {
+			// The meter keys HMACs with the trimmed file text (never the
+			// decoded value), so keep exactly those bytes.
+			b = []byte(strings.TrimSpace(string(b)))
+		}
 		key, err := hex.DecodeString(string(b))
 		if err != nil || len(key) != 32 {
 			return state, errors.New("invalid supervisor keys")
@@ -139,6 +159,8 @@ func (s *stateStore) load() (checkpoint, error) {
 			if err != nil {
 				return state, err
 			}
+		} else {
+			s.userKey = b
 		}
 	}
 	if fresh {

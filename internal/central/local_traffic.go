@@ -28,9 +28,21 @@ var localTrafficSchema = []string{
 		singleton INTEGER PRIMARY KEY CHECK(singleton=1),
 		name TEXT NOT NULL,
 		role TEXT NOT NULL,
+		public_host TEXT NOT NULL DEFAULT '',
 		created_ms INTEGER NOT NULL,
 		last_seen_ms INTEGER,
 		connections INTEGER NOT NULL DEFAULT 0
+	)`,
+	`CREATE TABLE IF NOT EXISTS traffic_subjects (
+		node_id TEXT NOT NULL,
+		kind TEXT NOT NULL CHECK(kind IN ('ip','user')),
+		subject TEXT NOT NULL,
+		usage INTEGER NOT NULL DEFAULT 0 CHECK(usage>=0),
+		uplink INTEGER NOT NULL DEFAULT 0 CHECK(uplink>=0),
+		downlink INTEGER NOT NULL DEFAULT 0 CHECK(downlink>=0),
+		first_ms INTEGER NOT NULL,
+		last_ms INTEGER NOT NULL,
+		PRIMARY KEY(node_id,kind,subject)
 	)`,
 	`CREATE TABLE IF NOT EXISTS traffic_epochs (
 		node_id TEXT NOT NULL,
@@ -112,9 +124,33 @@ func (s *localServer) initTraffic() error {
 		return err
 	}
 	defer tx.Rollback()
+	var hasSubjects bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='traffic_subjects')`).Scan(&hasSubjects); err != nil {
+		return err
+	}
 	for _, ddl := range localTrafficSchema {
 		if _, err := tx.Exec(ddl); err != nil {
 			return err
+		}
+	}
+	var hasHost bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pragma_table_info('traffic_meta') WHERE name='public_host')`).Scan(&hasHost); err != nil {
+		return err
+	}
+	if !hasHost {
+		if _, err := tx.ExecContext(ctx, `ALTER TABLE traffic_meta ADD COLUMN public_host TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
+	}
+	// Older databases have minute facts but no subject ledger. Seed it once,
+	// atomically with table creation, so reopening never counts traffic twice.
+	if !hasSubjects {
+		for _, col := range []struct{ kind, field string }{{"ip", "source_ip"}, {"user", "user_id"}} {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO traffic_subjects(node_id,kind,subject,usage,uplink,downlink,first_ms,last_ms)
+				SELECT node_id,?,`+col.field+`,sum(uplink+downlink),sum(uplink),sum(downlink),min(first_ms),max(last_ms)
+				FROM traffic_minute WHERE `+col.field+`<>'' GROUP BY node_id,`+col.field, col.kind); err != nil {
+				return err
+			}
 		}
 	}
 	if _, err := tx.Exec(`INSERT OR IGNORE INTO traffic_meta(singleton,name,role,created_ms)

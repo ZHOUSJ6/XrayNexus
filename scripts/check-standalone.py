@@ -1,7 +1,9 @@
 """Exercise one actual Linux bundle in three processes with no PostgreSQL."""
 
+import base64
 import contextlib
 import csv
+import http.client
 import importlib.util
 import io
 import json
@@ -74,14 +76,27 @@ def check_batches(token):
 
 def check_memory(processes):
     # Restrict measurement to our four service processes, excluding the harness.
-    pgids = {x.pid for x in processes}
-    for f in Path("/proc").glob("[0-9]*/status"):
-        values = dict(
-            line.split(":", 1) for line in f.read_text().splitlines() if ":" in line
-        )
-        if int(values["PPid"]) == processes[-1].pid:
-            pgids.add(int(f.parent.name))
-    assert len(pgids) == 4
+    # Allow a brief window for any SIGUSR2-draining Xray child from a recent graceful
+    # config switch to finish its handshake grace period and exit cleanly.
+    def collect():
+        pgids = {x.pid for x in processes}
+        for f in Path("/proc").glob("[0-9]*/status"):
+            try:
+                values = dict(
+                    line.split(":", 1) for line in f.read_text().splitlines() if ":" in line
+                )
+            except OSError:
+                continue
+            if int(values.get("PPid", 0)) == processes[-1].pid:
+                pgids.add(int(f.parent.name))
+        return pgids
+
+    deadline = time.monotonic() + 8
+    pgids = collect()
+    while len(pgids) != 4 and time.monotonic() < deadline:
+        time.sleep(0.2)
+        pgids = collect()
+    assert len(pgids) == 4, f"expected 4 processes, got {sorted(pgids)}"
     rss = pss = 0
     for pid in pgids:
         info = Path(f"/proc/{pid}/smaps_rollup").read_text().splitlines()
@@ -235,6 +250,140 @@ def test():
             "PASS standalone: active transfer during SIGKILL, WAL reopen + replay, 440 up / 19917 down"
         )
         wait(lambda: request(prefix + "manager")["state"] == "running")
+
+        # Standalone Phase 1-3 parity: public_host, keygen, real policy enforcement, unified user sync & dynamic multi-format sub
+        request(prefix + "fleet", {"public_host": "standalone.example.com", "confirm": True}, status=204)
+        assert request(base + "overview")["nodes"][0]["public_host"] == "standalone.example.com"
+        kg = request(base + "keygen", {"kind": "reality"})
+        assert kg["private_key"] and kg["public_key"] and kg["short_id"]
+
+        wait(
+            lambda: any(
+                item.get("client_label") == core["USER"]
+                for item in request(prefix + "access?kind=user")["items"]
+            ),
+            15,
+        )
+        socks_user = next(
+            item for item in request(prefix + "access?kind=user")["items"] if item.get("client_label") == core["USER"]
+        )
+        request(
+            prefix + "access",
+            {"kind": "user", "subject": socks_user["subject"], "mode": "block", "note": "single-block"},
+            status=202,
+        )
+        wait(lambda: request(prefix + "access?kind=user")["applied"], 15)
+        core["connect"](stack, port, "127.0.0.2", core["USER"], target, denied=True)
+        request(
+            prefix + "access",
+            {"kind": "user", "subject": socks_user["subject"], "mode": "normal", "note": "single-ok", "reset_days": 30},
+            status=202,
+        )
+        wait(lambda: request(prefix + "access?kind=user")["applied"], 15)
+        c_ok, p_ok = core["connect"](stack, port, "127.0.0.2", core["USER"], target)
+        c_ok.close()
+        p_ok.close()
+
+        # Add VLESS REALITY inbound on standalone, create unified user + sync + dynamic sub
+        with core["listener"]("127.0.0.1") as vl_lock:
+            vl_port = vl_lock.getsockname()[1]
+        cfg_with_vless = "// SENSITIVE_FIXTURE_ONLY\n" + json.dumps(
+            {
+                "log": {"loglevel": "none"},
+                "inbounds": [
+                    {
+                        "tag": "socks-local",
+                        "listen": "127.0.0.1",
+                        "port": port,
+                        "protocol": "socks",
+                        "settings": {"auth": "password", "accounts": [{"user": core["USER"], "pass": core["PASS"]}]},
+                    },
+                    {
+                        "tag": "local-vless",
+                        "listen": "127.0.0.1",
+                        "port": vl_port,
+                        "protocol": "vless",
+                        "settings": {"decryption": "none", "clients": [{"id": str(uuid.uuid4()), "email": "init@local"}]},
+                        "streamSettings": {
+                            "network": "tcp",
+                            "security": "reality",
+                            "realitySettings": {
+                                "target": "127.0.0.1:443",
+                                "serverNames": ["local.example"],
+                                "privateKey": kg["private_key"],
+                                "shortIds": [kg["short_id"]],
+                            },
+                        },
+                    },
+                ],
+                "outbounds": [{"protocol": "freedom"}],
+            }
+        )
+        v3 = request(prefix + "configs", {"text": cfg_with_vless, "save": True}, status=201, version=2)["revision"]
+        request(prefix + "manager", dict(action="apply", revision=v3, confirm=True), status=202)
+        wait(lambda: request(prefix + "manager")["applied"] == v3, 20)
+
+        u_res = request(
+            base + "users",
+            {
+                "action": "create",
+                "name": "local-alice",
+                "email": "local-alice@example.com",
+                "enabled": True,
+                "flow": "xtls-rprx-vision",
+                "quota": 20000000,
+                "reset_days": 30,
+                "targets": [{"node_id": nid, "inbound_tag": "local-vless"}],
+                "sync_config": True,
+                "apply": True,
+            },
+        )
+        wait(lambda: request(prefix + "manager")["applied"] == v3 + 1, 20)
+        sub_res = request(
+            base + "subscriptions",
+            {
+                "action": "create",
+                "name": "单机动态订阅",
+                "user_id": u_res["id"],
+                "options": {
+                    "default_target": "auto",
+                    "emoji": True,
+                    "udp": True,
+                    "fingerprint": "chrome",
+                    "sort": "default",
+                    "update_interval": 24,
+                    "allow_portal": True,
+                },
+                "days": 30,
+            },
+        )
+        stoken = sub_res["token"]
+
+        def fetch_local_sub(tok, qs="", headers=None, expect=200):
+            conn = http.client.HTTPConnection("127.0.0.1", 8080, timeout=5)
+            try:
+                conn.request("GET", "/sub/" + tok + qs, headers=headers or {})
+                resp = conn.getresponse()
+                body = resp.read().decode("utf-8", errors="replace")
+                assert resp.status == expect, (resp.status, body[:200])
+                return resp.headers, body
+            finally:
+                conn.close()
+
+        sh, sb = fetch_local_sub(stoken)
+        assert "total=20000000" in (sh.get("Subscription-Userinfo") or "")
+        assert "vless://" in base64.b64decode(sb).decode()
+        _, sc = fetch_local_sub(stoken, "?target=clash")
+        assert "DOMAIN-SUFFIX,steamcontent.com,DIRECT" in sc and "type: url-test" in sc and sc.endswith("MATCH,PROXY\n")
+        assert "GEOSITE,category-ads-all,REJECT" in sc and "GEOIP,CN,DIRECT,no-resolve" in sc and "rule-providers:" not in sc
+        _, ss = fetch_local_sub(stoken, "?target=singbox")
+        assert json.loads(ss)["route"]["final"] == "proxy"
+        _, sp = fetch_local_sub(stoken, headers={"Accept": "text/html", "User-Agent": "Mozilla/5.0"})
+        assert "<svg" in sp and "<script" not in sp and "Xray Nexus" not in sp
+        request(base + "subscriptions", {"action": "revoke", "id": sub_res["id"]})
+        fetch_local_sub(stoken, expect=404)
+        print("PASS standalone Phase 1-3 parity: live policy block/unblock, unified user sync, dynamic Clash/singbox/portal sub")
+
         check_memory([server, agent, supervisor])
         for proc in [supervisor, agent, server]:
             p.stop(proc)
@@ -246,6 +395,7 @@ def test():
             for secret in (
                 core["PASS"],
                 "SENSITIVE_FIXTURE_ONLY",
+                kg["private_key"],
                 key,
                 token,
                 ctrl,

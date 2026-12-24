@@ -420,6 +420,18 @@ def check_analysis(n):
     data = read(group="source_ip", limit=1)
     assert [row["kind"] for row in data["rows"]] == ["known", "other"]
     assert data["rows"][0]["keys"] == ["127.0.0.3"]
+    assert data["rows"][1]["remaining"] == 1
+    for group, kind in (("source_ip", "known"), ("domain,source_ip", "unknown")):
+        first = read(group=group, limit=1)
+        assert first["rows"][1]["remaining"] == 1
+        page = read(group=group, limit=1, offset=1)
+        assert len(page["rows"]) == 1 and page["rows"][0]["kind"] == kind
+        assert page["rows"][0]["keys"][-1] == "127.0.0.2"
+        assert page["rows"][0]["share"] == first["rows"][1]["share"]
+        assert page["downlink_bytes"] == first["downlink_bytes"]
+        assert read(group=group, limit=1, offset=2)["rows"] == []
+    request("/api/v1/analysis?offset=-1", status=400)
+    request("/api/v1/analysis?offset=1&offset=2", status=400)
     params = {"group": "target_ip", "f.source_ip": "127.0.0.2"}
     data = read(**params)
     assert len(data["rows"]) == 1 and data["rows"][0]["keys"] == ["127.0.0.4"]
@@ -1275,6 +1287,228 @@ def notification_fixture(stack):
     return events
 
 
+def verify_users_and_dynamic_subscriptions(stack):
+    n = node("🇭🇰 HK-统一测试")
+    path = "/api/v1/nodes/" + n["id"]
+    uri = path + "/manager"
+    access = request(uri, {"action": "control_key", "confirm": True})["token"]
+    request(path + "/fleet", {"public_host": "hk-edge.example.com", "confirm": True}, status=204)
+    assert overview(n)["public_host"] == "hk-edge.example.com"
+
+    # Keygen verification
+    kg_uuid = request("/api/v1/keygen", {"kind": "uuid"})
+    kg_reality = request("/api/v1/keygen", {"kind": "reality"})
+    assert len(kg_uuid["uuid"]) == 36 and kg_reality["private_key"] and kg_reality["public_key"] and kg_reality["short_id"]
+
+    state = pathlib.Path(stack.enter_context(tempfile.TemporaryDirectory()))
+    (state / "control.token").write_text(access)
+    (state / "reporter.token").write_text(n["token"])
+    env = {
+        "NEXUS_STATE": str(state),
+        "NEXUS_CONTROL_TOKEN_FILE": str(state / "control.token"),
+        "NEXUS_NODE_TOKEN_FILE": str(state / "reporter.token"),
+        "NEXUS_XRAY": "/lab/xray",
+        "NEXUS_CENTRAL": "http://127.0.0.1:8080",
+        "NEXUS_INTERFACE": "lo",
+    }
+    reporter = process(stack, "agent", env)
+    sup = subprocess.Popen(["/bin/nx/agent", "supervise"], env=env)
+    stack.callback(stop, sup)
+    wait(lambda: request(uri)["state"] == "stopped")
+
+    with core["listener"]("127.0.0.1") as l1, core["listener"]("127.0.0.1") as l2:
+        socks_port = l1.getsockname()[1]
+        vless_port = l2.getsockname()[1]
+
+    seed_uuid = kg_uuid["uuid"]
+    base_cfg = "// KEEP_COMMENT_SYNC\n" + json.dumps(
+        {
+            "log": {"loglevel": "none"},
+            "inbounds": [
+                {
+                    "tag": "socks-in",
+                    "listen": "127.0.0.1",
+                    "port": socks_port,
+                    "protocol": "socks",
+                    "settings": {
+                        "auth": "password",
+                        "accounts": [{"user": core["USER"], "pass": core["PASS"]}],
+                    },
+                },
+                {
+                    "tag": "hk-vless",
+                    "listen": "127.0.0.1",
+                    "port": vless_port,
+                    "protocol": "vless",
+                    "settings": {
+                        "decryption": "none",
+                        "clients": [{"id": seed_uuid, "email": "seed@example.com", "flow": "xtls-rprx-vision"}],
+                    },
+                    "streamSettings": {
+                        "network": "tcp",
+                        "security": "reality",
+                        "realitySettings": {
+                            "target": "127.0.0.1:443",
+                            "serverNames": ["test.example"],
+                            "privateKey": kg_reality["private_key"],
+                            "shortIds": [kg_reality["short_id"]],
+                        },
+                    },
+                },
+            ],
+            "outbounds": [{"protocol": "freedom"}],
+        }
+    )
+    v1 = request(path + "/configs", {"text": base_cfg, "save": True}, status=201, version=0)["revision"]
+    request(uri, {"action": "apply", "revision": v1, "confirm": True}, status=202)
+    wait(lambda: request(uri)["applied"] == v1, 20)
+
+    # Pre-traffic supervisor client binding immediately appears in access list!
+    wait(
+        lambda: any(
+            item.get("client_label") == "seed@example.com" and item.get("inbound_tag") == "hk-vless"
+            for item in request(path + "/access?kind=user")["items"]
+        ),
+        15,
+    )
+    seed_item = next(
+        item for item in request(path + "/access?kind=user")["items"] if item.get("client_label") == "seed@example.com"
+    )
+    request(
+        path + "/access",
+        {
+            "kind": "user",
+            "subject": seed_item["subject"],
+            "mode": "normal",
+            "note": "pre-traffic",
+            "reset_days": 30,
+            "quota": 1000000,
+        },
+        status=202,
+    )
+    assert any(
+        item["subject"] == seed_item["subject"] and item.get("reset_days") == 30
+        for item in request(path + "/access?kind=user")["items"]
+    )
+
+    # Unified User create + lossless JSONC sync + auto-apply
+    created_u = request(
+        "/api/v1/users",
+        {
+            "action": "create",
+            "name": "unified-alice",
+            "email": "u-alice@example.com",
+            "note": "team",
+            "enabled": True,
+            "flow": "xtls-rprx-vision",
+            "quota": 50000000,
+            "reset_days": 30,
+            "targets": [{"node_id": n["id"], "inbound_tag": "hk-vless"}],
+            "sync_config": True,
+            "apply": True,
+        },
+    )
+    uid = created_u["id"]
+    wait(lambda: request(uri)["applied"] == 2, 20)
+    v2_text = request(path + "/configs?revision=2")["text"]
+    assert "// KEEP_COMMENT_SYNC" in v2_text and "u-alice@example.com" in v2_text
+
+    # Reconciled pseudonym on unified user; never leaks raw credentials in list API
+    wait(
+        lambda: any(
+            u["id"] == uid and u["bindings"] and len(u["bindings"][0].get("pseudonym", "")) == 32
+            for u in request("/api/v1/users")["users"]
+        ),
+        15,
+    )
+    users_payload = json.dumps(request("/api/v1/users"))
+    assert kg_reality["private_key"] not in users_payload and seed_uuid not in users_payload
+
+    # A retired template identifier from an older console must have no effect.
+    request("/api/v1/sub-templates", status=404)
+    sub = request(
+        "/api/v1/subscriptions",
+        {
+            "action": "create",
+            "name": "Alice主力订阅",
+            "user_id": uid,
+            "options": {
+                "default_target": "auto",
+                "template": "full",
+                "emoji": True,
+                "udp": True,
+                "fingerprint": "safari",
+                "sort": "default",
+                "update_interval": 12,
+                "allow_portal": True,
+            },
+            "days": 30,
+        },
+    )
+    token = sub["token"]
+
+    def get_sub(tok, qs="", headers=None, expect=200):
+        conn = http.client.HTTPConnection("127.0.0.1", 8080, timeout=5)
+        try:
+            conn.request("GET", "/sub/" + tok + qs, headers=headers or {})
+            resp = conn.getresponse()
+            body = resp.read().decode("utf-8", errors="replace")
+            assert resp.status == expect, (resp.status, body[:200])
+            return resp.headers, body
+        finally:
+            conn.close()
+
+    h_b64, b_b64 = get_sub(token)
+    assert "total=50000000" in (h_b64.get("Subscription-Userinfo") or "")
+    assert (h_b64.get("Profile-Title") or "").startswith("base64:")
+    assert h_b64.get("Profile-Update-Interval") == "12"
+    decoded_links = base64.b64decode(b_b64).decode()
+    assert "vless://" in decoded_links and "fp=safari" in decoded_links and "hk-edge.example.com" in decoded_links
+    assert kg_reality["private_key"] not in decoded_links and seed_uuid not in decoded_links
+
+    h_clash, b_clash = get_sub(token, headers={"User-Agent": "ClashMeta/1.18"})
+    assert "type: select" in b_clash and "type: url-test" in b_clash and "香港节点" not in b_clash
+    _, verge = get_sub(token, headers={"User-Agent": "clash-verge/v2.6.0"})
+    assert verge == b_clash and len(verge.encode()) < 4 * 1024 * 1024 and "rule-providers:" not in verge
+    assert "geox-url:" in verge and "GEOSITE,category-ads-all,REJECT" in verge and "GEOSITE,cn,DIRECT" in verge
+    assert "DOMAIN-SUFFIX,steampowered.com,PROXY" in b_clash and b_clash.endswith("MATCH,PROXY\n")
+    assert "\n      support-x25519mlkem768: true\n" in b_clash
+    _, b_sing = get_sub(token, headers={"User-Agent": "sing-box/1.10"})
+    assert json.loads(b_sing)["route"]["final"] == "proxy"
+    _, b_xray = get_sub(token, "?target=xray")
+    xray_profile = json.loads(b_xray)
+    last_rule = xray_profile["routing"]["rules"][-1]
+    assert last_rule["network"] == "tcp,udp" and (last_rule.get("balancerTag") == "auto" or last_rule.get("outboundTag", "").startswith("node/"))
+    _, b_html = get_sub(token, headers={"Accept": "text/html", "User-Agent": "Mozilla/5.0"})
+    assert "<svg" in b_html and "<script" not in b_html and "Xray Nexus" not in b_html
+
+    # Apply revision v3 on node -> dynamic subscription MUST survive without revocation!
+    v3_text = v2_text.replace("// KEEP_COMMENT_SYNC", "// KEEP_COMMENT_SYNC_V3")
+    v3 = request(path + "/configs", {"text": v3_text, "save": True}, status=201, version=2)["revision"]
+    request(uri, {"action": "apply", "revision": v3, "confirm": True}, status=202)
+    wait(lambda: request(uri)["applied"] == v3, 20)
+    get_sub(token, "?target=clash", expect=200)
+
+    # Disabling unified user hides subscription (404); re-enabling restores it (200)
+    request("/api/v1/users", {"action": "toggle", "id": uid, "enabled": False})
+    get_sub(token, expect=404)
+    request("/api/v1/users", {"action": "toggle", "id": uid, "enabled": True})
+    get_sub(token, expect=200)
+
+    # Rotate & revoke dynamic subscription
+    rot = request("/api/v1/subscriptions", {"action": "rotate", "id": sub["id"]})
+    get_sub(token, expect=404)
+    get_sub(rot["token"], expect=200)
+    request("/api/v1/subscriptions", {"action": "revoke", "id": sub["id"]})
+    get_sub(rot["token"], expect=404)
+
+    stop(reporter)
+    stop(sup)
+    print(
+        "PASS Phase 1-3 central: pre-traffic bindings, unified user JSONC sync, dynamic multi-format subs surviving apply, Userinfo headers & stealth portal"
+    )
+
+
 def test():
     with contextlib.ExitStack() as stack:
         events = notification_fixture(stack)
@@ -1291,6 +1525,7 @@ def test():
         check_offline_closed()
         cfg_url, original = configs()
         managed_node(stack)
+        verify_users_and_dynamic_subscriptions(stack)
         verify_graceful_switch(stack)
         n = node("真实采集")
         state = pathlib.Path(stack.enter_context(tempfile.TemporaryDirectory()))

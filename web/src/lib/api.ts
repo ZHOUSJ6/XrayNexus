@@ -8,6 +8,7 @@ export type NodeRole = 'unknown' | 'entry' | 'relay'
 export interface NodeInfo extends Usage {
   id: string
   name: string
+  public_host?: string
   created_at: string
   last_seen: string | null
   active_connections: number
@@ -94,6 +95,7 @@ export interface LiveFlow {
   source_ip: string
   source_port: number
   user_id: string
+  user_label?: string
   inbound: string
   outbound: string
   domain: string
@@ -197,6 +199,7 @@ export interface HostResource {
 export interface AnalysisRow extends Usage {
   keys: string[]
   kind: 'known' | 'unknown' | 'other' | 'unknown_remainder'
+  remaining?: number
   starts: number
   partial: boolean
   first_at: string
@@ -206,10 +209,11 @@ export interface AnalysisRow extends Usage {
 
 export interface AnalysisReport extends Usage {
   precision: string
+  timezone: string
   group: string[]
   start: string
   end: string
-  metric: string
+  metric: 'total' | 'up' | 'down' | 'starts'
   limit: number
   filters: Record<string, string>
   search: string
@@ -218,6 +222,115 @@ export interface AnalysisReport extends Usage {
   rows: AnalysisRow[]
   geo?: Record<string, GeoInfo>
   ip_notes?: Record<string, string>
+  user_labels?: Record<string, string>
+}
+
+export interface UserBindingInfo {
+  node_id: string
+  node_name: string
+  inbound_tag: string
+  protocol: string
+  pseudonym: string
+  synced_revision: number
+}
+
+export interface UnifiedUser {
+  id: string
+  name: string
+  email: string
+  note: string
+  tags: string
+  enabled: boolean
+  quota: number
+  expiry: number
+  reset_days: number
+  last_reset_at: string | null
+  max_ips: number
+  max_connections: number
+  used: number
+  uplink: number
+  downlink: number
+  flow: string
+  has_uuid: boolean
+  has_password: boolean
+  created_at: string
+  bindings: UserBindingInfo[]
+  subscription_count: number
+}
+
+export interface NodeInboundOption {
+  node_id: string
+  node_name: string
+  public_host: string
+  applied: number | null
+  latest: number
+  inbounds: {
+    index: number
+    tag: string
+    protocol: string
+    port: number
+    network: string
+    security: string
+  }[]
+}
+
+export interface SubTarget {
+  client_ref?: string
+  node_id: string
+  node_name?: string
+  inbound_tag: string
+  client_email?: string
+  client_index?: number
+  host_override?: string
+}
+
+export interface SubOptions {
+  default_target: 'auto' | 'base64' | 'links' | 'clash' | 'singbox' | 'xray'
+  include: string
+  exclude: string
+  emoji: boolean
+  udp: boolean
+  fingerprint: string
+  sort: 'default' | 'name'
+  update_interval: number
+  allow_portal: boolean
+}
+
+export interface DynamicSubItem {
+  id: string
+  name: string
+  user_id: string
+  user_name: string
+  targets: SubTarget[]
+  options: SubOptions
+  expires_at: string | null
+  active: boolean
+  node_count: number
+  created_at: string
+}
+
+export interface AvailableClientOption {
+  client_ref: string
+  node_id: string
+  node_name: string
+  public_host: string
+  applied: number | null
+  inbound_index: number
+  inbound_tag: string
+  protocol: string
+  port: number
+  network: string
+  security: string
+  client_index: number
+  email: string
+}
+
+export interface SkipWarning {
+  node?: string
+  inbound?: string
+  client?: string
+  target?: string
+  reason: string
 }
 
 export interface ManagedState {
@@ -279,7 +392,15 @@ export interface GeoIPStatus {
 
 export type Edit = { op: 'add' | 'set' | 'remove'; path: string[]; value?: unknown }
 export type SubjectLink = { node: string; kind: 'user' | 'ip'; subject: string }
-export type RangeHandoff = { node?: string; start?: string; end?: string; group?: string; note?: string; filters?: Record<string, string> }
+export type RangeHandoff = {
+  node?: string
+  period?: 'today' | '24h' | '7d' | '30d' | 'month'
+  start?: string
+  end?: string
+  group?: string
+  note?: string
+  filters?: Record<string, string>
+}
 
 export const roleLabel: Record<string, string> = {
   entry: '入口',
@@ -307,6 +428,13 @@ export const actionLabel: Record<string, string> = {
   restart: '重启核心',
   role: '节点角色',
   identity: '身份别名',
+  host: '对外地址',
+  user: '用户管理',
+  user_sync: '同步用户',
+  dynamic_subscribe: '签发动态订阅',
+  rotate_dynamic_subscription: '轮换动态订阅',
+  revoke_dynamic_subscription: '撤销动态订阅',
+  sub_template: '订阅模板',
 }
 
 export const outcomeLabel: Record<string, string> = {
@@ -371,6 +499,24 @@ export async function api<T>(path: string, body?: object, token?: string, versio
   return data
 }
 
+export async function generateCredential(protocol: string, method: string): Promise<string> {
+  let kind = 'password'
+  if (protocol === 'vless' || protocol === 'vmess') kind = 'uuid'
+  else if (protocol === 'shadowsocks' && method.startsWith('2022-')) {
+    kind = method.includes('256') ? 'ss2022_256' : 'ss2022_128'
+  }
+  const res = await api<{ uuid?: string; password?: string }>('keygen', { kind })
+  return res.uuid || res.password || ''
+}
+
+/** 仅用于显示。搜索、筛选和策略操作始终使用原始标识。 */
+export function displayUser(id: string, label?: string): string {
+  const name = label?.trim()
+  if (name && name !== id) return name
+  if (!id) return '未识别'
+  return id.length > 10 ? `${id.slice(0, 4)}…${id.slice(-4)}` : id
+}
+
 export function bytes(n: number | null | undefined): string {
   if (n == null || !Number.isFinite(n)) return '—'
   const units = ['B', 'KB', 'MB', 'GB', 'TB', 'PB']
@@ -382,20 +528,6 @@ export function bytes(n: number | null | undefined): string {
   }
   const s = v.toLocaleString('zh-CN', { maximumFractionDigits: i ? 2 : 0 })
   return (n < 0 ? '-' : '') + s + ' ' + units[i]
-}
-
-/** 拆分字节数为 { value, unit }，与 bytes() 保持同一 1000 进制口径，供环形图中心两行排版。 */
-export function bytesParts(n: number): { value: string; unit: string } {
-  if (n == null || !Number.isFinite(n)) return { value: '—', unit: '' }
-  const units = ['B', 'KB', 'MB', 'GB', 'TB', 'PB']
-  let v = Math.abs(n)
-  let i = 0
-  while (v >= 1000 && i < units.length - 1) {
-    v /= 1000
-    i++
-  }
-  const s = v.toLocaleString('zh-CN', { maximumFractionDigits: i ? 2 : 0 })
-  return { value: (n < 0 ? '-' : '') + s, unit: units[i] }
 }
 
 export function speed(bps: number | null | undefined): string {

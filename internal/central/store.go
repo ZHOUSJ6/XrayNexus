@@ -63,18 +63,19 @@ func Migrate(ctx context.Context, db *pgxpool.Pool) error {
 }
 
 type Node struct {
-	ID       uuid.UUID  `json:"id"`
-	Name     string     `json:"name"`
-	Created  time.Time  `json:"created_at"`
-	LastSeen *time.Time `json:"last_seen"`
-	Revoked  bool       `json:"revoked"`
-	Online   bool       `json:"online"`
-	Role     string     `json:"role"`
-	Active   int        `json:"active_connections"`
-	Up       int64      `json:"uplink_bytes"`
-	Down     int64      `json:"downlink_bytes"`
-	Entry    int64      `json:"entry_bytes"`
-	Relay    int64      `json:"relay_bytes"`
+	PublicHost string     `json:"public_host"`
+	ID         uuid.UUID  `json:"id"`
+	Name       string     `json:"name"`
+	Created    time.Time  `json:"created_at"`
+	LastSeen   *time.Time `json:"last_seen"`
+	Revoked    bool       `json:"revoked"`
+	Online     bool       `json:"online"`
+	Role       string     `json:"role"`
+	Active     int        `json:"active_connections"`
+	Up         int64      `json:"uplink_bytes"`
+	Down       int64      `json:"downlink_bytes"`
+	Entry      int64      `json:"entry_bytes"`
+	Relay      int64      `json:"relay_bytes"`
 }
 type Bucket struct {
 	At       time.Time `json:"at"`
@@ -269,7 +270,7 @@ func (s *Server) snapshotIn(ctx context.Context, period string, filter *uuid.UUI
             CASE WHEN c.node_id IS NOT NULL AND c.observed_at NOT BETWEEN now()-interval '5 seconds' AND now()+interval '2 seconds'
              THEN 0 ELSE n.connections END,
             coalesce(t.up,0)::bigint,coalesce(t.down,0)::bigint,coalesce(t.entry,0)::bigint,coalesce(t.relay,0)::bigint,
-            coalesce(r.role,'unknown') FROM control.nodes n
+            coalesce(r.role,'unknown'),n.public_host FROM control.nodes n
             LEFT JOIN (SELECT node_id,sum(uplink) up,sum(downlink) down,sum(entry_bytes) entry,sum(relay_bytes) relay FROM traffic.node_hour WHERE bucket >= $1 GROUP BY node_id) t ON n.id=t.node_id
             LEFT JOIN LATERAL (SELECT role FROM control.roles WHERE node_id=n.id AND effective<=now() ORDER BY effective DESC LIMIT 1) r ON true
             LEFT JOIN traffic.cursors c ON c.node_id=n.id
@@ -279,7 +280,7 @@ func (s *Server) snapshotIn(ctx context.Context, period string, filter *uuid.UUI
 		}
 		for nodes.Next() {
 			var n Node
-			if err = nodes.Scan(&n.ID, &n.Name, &n.Created, &n.LastSeen, &n.Revoked, &n.Active, &n.Up, &n.Down, &n.Entry, &n.Relay, &n.Role); err != nil {
+			if err = nodes.Scan(&n.ID, &n.Name, &n.Created, &n.LastSeen, &n.Revoked, &n.Active, &n.Up, &n.Down, &n.Entry, &n.Relay, &n.Role, &n.PublicHost); err != nil {
 				return err
 			}
 			n.Online = !n.Revoked && n.LastSeen != nil && result.Now.Sub(*n.LastSeen) < 90*time.Second

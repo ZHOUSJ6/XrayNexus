@@ -1,6 +1,18 @@
 # Xray Nexus
 
-> **版本说明 · 2026-12-16**　旧版 `v0.2.0-preview.1` 节点包已停用（新安装脚本会在注册前自动拒绝其摘要），请使用 **`0.2.0-preview.8`**（或 `:latest`）中央端镜像与 **`v0.2.0-preview.5`** 节点包：节点包内嵌核心已升级回官方 **`Xray-core v26.11.9`**（采用上游原生重写的 Shadowsocks-2022，彻底修复 `vless-in → ss2022-out` 空闲连接与内存泄漏；使用 Clash Verge / mihomo 连接 REALITY 节点时请在节点配置中启用 `reality-opts.support-x25519mlkem768: true`）；双端新增正常对端断开（`write_error`）过滤，不再因客户端中途断连误标「不完整」或误报「采集缺口」告警，同时保留崩溃排空核回收等真实采集缺口；中央端全站趋势图、今日/自定义时间筛选、点击下钻、节点今日/本月汇总、账期起止日期与用户到期日统一跟随浏览器本地时区；节点端支持**配置应用/重启零中断优雅热切换**（`SO_REUSEPORT` + `SIGUSR2` 排空 + 多 Epoch 统一流合并）；中央端内置 [Loyalsoldier/geoip](https://github.com/Loyalsoldier/geoip)、[lionsoul2014/ip2region](https://github.com/lionsoul2014/ip2region) 与 [Loyalsoldier/v2ray-rules-dat](https://github.com/Loyalsoldier/v2ray-rules-dat) 三库离线解析与安全自动更新；双端均基于 Go 1.27.5 且 `govulncheck` 零漏洞。详见[安全复核报告](docs/security-review.md)。
+> **节点包与中央端 · 2026-12-24**　[Linux 节点包 `v0.2.0-preview.6`](https://github.com/ZHOUSJ6/XrayNexus/releases/tag/v0.2.0-preview.6) 支持统一用户身份上报和增量计量。中央端 `0.2.0-preview.17` 的来源 IP 和域名排行显示用户名，可逐页查看其余条目。新节点通过面板一键安装。已有节点请按[节点升级说明](docs/node.md#已有节点升级)操作，保留原配置和密钥。
+
+> **控制台精简 · 2026-12-21**　中央端 `0.2.0-preview.16` 合并概览与多维分析的流量排行，明细直接显示用户名。配置页统一用户管理和可视化新增入口，系统页合并审计记录。动态订阅支持[按服务端 GeoIP 添加国家或地区旗帜](docs/node.md#订阅分流与节点选择)，修复 `vless-in` 被误标为印度的问题。
+
+> **Mihomo 在线订阅 · 2026-12-20**　中央端 `0.2.0-preview.15` 和开发树单机端的 Clash/Mihomo 配置直接引用 GeoSite 和 GeoIP，客户端每 24 小时检查更新。生产测试配置约 12 KiB，解决旧版内嵌整库导致的在线更新超限。刷新原远程订阅即可，无需更换链接。保留 Apple 更新、Steam 下载直连和 Steam 登录走代理的例外。[首次使用和分流顺序](docs/node.md#订阅分流与节点选择)
+
+> **未匹配的目标走代理 · 2026-12-19**　中央端 `0.2.0-preview.14` 引入了基于 GeoSite 和 GeoIP 的分流，拦截国内外广告，已识别的国内站点、国内网段、局域网及指定下载服务直连。其余目标走自动测速或手动选中的代理节点。升级服务后刷新原订阅即可同步，无需更新节点。[规则来源与兼容性](docs/node.md#订阅分流与节点选择)
+
+> **历史版本 · 2026-12-19**　中央端 `0.2.0-preview.13` 的订阅统一为一套规则，内置广告拦截，取消自定义分流模板。Apple 更新和 Steam 游戏下载直连，Steam 登录走代理，该版本未匹配的目标默认直连。详见[分流依据和选节点方式](docs/node.md#订阅分流与节点选择)。本次只发布中央端固定版本镜像，无需更新节点。
+
+> **计量优化 · 2026-12-19**　中央端镜像 `zhousj6/xray-nexus:0.2.0-preview.12` 配合本版节点构建支持[增量上报](docs/node.md#增量上报)，保留一秒刷新和断网补报。升级请固定版本或[镜像摘要](docs/docker.md)，旧节点仍可连接。
+
+> **版本说明 · 2026-12-18**　旧版 `v0.2.0-preview.1` 节点包已停用（新安装脚本会在注册前自动拒绝其摘要），`0.2.0-preview.11` 中央端镜像配合对应节点包：中央端与单机模式现全量落地**统一跨节点用户管理与内建零外链多格式动态订阅引擎**（Vault 加密凭据、无损 JSONC 同步与热切换、无流量前客户端假名预绑定、周期自动重置 `reset_days`、跨节点动态聚合订阅且改配置不吊销、UA 自动识别输出 Base64 / Clash·Mihomo / sing-box / Xray JSON / 纯文本、`Subscription-Userinfo`/`Profile-Title` 标准头、纯本地 SVG 二维码与一键导入、无 JS 隐身自助页）；节点包内嵌核心保持官方 **`Xray-core v26.11.9`**（原生 Shadowsocks-2022，支持 `SO_REUSEPORT` + `SIGUSR2` 零中断热切换与多 Epoch 流合并，使用 Clash Verge / mihomo 连接 REALITY 节点时需启用 `reality-opts.support-x25519mlkem768: true`；`0.2.0-preview.10` 起订阅生成的 Clash/Mihomo 配置已自带该字段，`0.2.0-preview.9` 及更早版本生成的订阅需手动添加）；中央端全站统一浏览器本地时区，内置 [Loyalsoldier/geoip](https://github.com/Loyalsoldier/geoip)、[lionsoul2014/ip2region](https://github.com/lionsoul2014/ip2region) 与 [Loyalsoldier/v2ray-rules-dat](https://github.com/Loyalsoldier/v2ray-rules-dat) 三库离线解析与自动更新；双端均基于 Go 1.27.5 且 `govulncheck` 零漏洞。详见[安全复核报告](docs/security-review.md)。
 
 面向自托管 Linux VPS 的 **Xray-core 节点管理、可视化配置与连接级流量分析平台**。
 
@@ -8,7 +20,7 @@
 
 - **技术栈**：Go 1.27.5+ · Vue 3 + TypeScript + Vite · ECharts · PostgreSQL 18 / SQLite · Xray-core `v26.11.9`
 - **目标平台**：Linux `amd64` / `arm64`
-- **两种部署形态**：中央控制台 + 多节点（Docker Compose + PostgreSQL），或独立单机单文件（内嵌 SQLite + Web + Xray-core，约 23 MiB，零数据库依赖）
+- **两种部署形态**：中央控制台 + 多节点（Docker Compose + PostgreSQL），或独立单机单文件（内嵌 SQLite + Web + Xray-core，约 29 MiB，零数据库依赖）
 
 ---
 
@@ -16,14 +28,15 @@
 
 ### 连接级流量计量与多维分析
 - **内核级精确观测**：通过 Go overlay 在 [Xray-core v26.11.9](https://github.com/XTLS/Xray-core/releases/tag/v26.11.9) 的分发与 Linux `splice` 路径植入计量观测点（[corepatch/](corepatch/)），支持活跃连接实时增量、关闭终值与本地持久化离线队列（`0600` 同步落盘，队列容量内补报，按代次和序号去重，未持久化窗口仍有丢失风险）。
-- **实时连接与选择性断连**：查看每个节点的活跃逻辑流、瞬时速率、来源/目标归属地与业务分类，支持针对单条 TCP 连接下发精准断开指令。
-- **多维交叉分析与离线 GeoIP / ip2region / GeoSite**：支持按节点、来源 IP、用户身份别名、域名、目标 IP、国家/地区、省市地区、运营商/组织、业务分类、服务、入站、出站等 20+ 维度交叉下钻与趋势图点击联动，概览与分析页内置纯 SVG 业务流量占比环形图、细分服务横条排行与可原地展开的来源 IP 流量排行卡片（附归属地与管理员备注）；支持 CSV 及脱敏 CSV 导出与分层保留压缩（分钟 / 小时 / 日）。内置原生 `geoip.dat`、`ip2region_v4.xdb`（兼容 v2/v3 IPv4 与 IPv6）与 `geosite.dat` 紧凑解析引擎，自动校验 `.sha256sum` / `ETag` 持久化入库并热更新，提供中国大陆省市+运营商、海外城市+组织标注与 60+ 社区域名分组兜底分类，适配只读根文件系统容器。
+- **实时连接与选择性断连**。查看每个节点的活跃逻辑流、速率、来源和目标归属地、业务分类。实时连接与用户策略优先显示用户名或别名，无名称时用短标识区分。可从连接详情进入对应策略，或断开支持单流控制的 TCP 连接。
+- **概览与多维分析**。概览可切换业务、服务和来源 IP 排行，点击一行进入多维分析，沿用节点和时段。多维分析默认显示近 24 小时的业务排行，可按总流量、下载、上传或新建连接排序。点「明细」按用户查看，点「趋势」选择时段。普通 CSV 保留分组标识，脱敏 CSV 替换标识。
+- **排行明细**。来源 IP 和域名旁直接显示用户名或别名，没有名称时显示短标识。多人共用同一 IP 或访问同一域名时分行统计，点一行只查看该用户的相关流量。在「明细 → 再按什么拆分」中选择来源 IP、域名等，可进一步细分用量。概览和多维分析都可点「查看其余 … 项」逐页查看剩余记录，含未知值的条目单独列出。占比按完整筛选结果计算。概览没有可用实时数据时，速率和在线 IP 显示「—」。
+- **离线 GeoIP / ip2region / GeoSite**。来源 IP 可显示归属地与管理员备注，流量记录分层保留（分钟 / 小时 / 日）。内置原生 `geoip.dat`、`ip2region_v4.xdb`（兼容 v2/v3 IPv4 与 IPv6）与 `geosite.dat` 紧凑解析引擎，自动校验 `.sha256sum` / `ETag` 持久化入库并热更新，提供中国大陆省市+运营商、海外城市+组织标注与 60+ 社区域名分组兜底分类，适配只读根文件系统容器。
 - **多节点流量归属口径**：按节点角色（纯入口 `entry` / 纯中转 `relay` / 未设定 `unknown`）按时间生效拆分全网流量，不回溯改写历史账目，避免入口与中转重复计费。
 
 ### Xray 可视化配置与安全托管
-- **四种模式无缝切换**：
-  - **可视化连线**：卡片式管理入站与出站，拖拽或点击圆点直接生成分流规则、拖拽调整路由优先级，支持出站到出站的链式转发（`dialerProxy`）并自动检测防循环。
-  - **快捷向导**：表单化快速新增入站（`VLESS` / `Trojan` / `Shadowsocks` / `SOCKS` / `HTTP`）、客户端凭据、出站、路由规则与 DNS。
+- **三种编辑方式**
+  - **可视化连线**。在画布上方添加入站、出站、路由、客户端和 DNS。可拖拽或点击圆点生成分流规则，拖拽调整路由优先级，支持出站到出站的链式转发（`dialerProxy`）和循环检测。
   - **结构编辑**：树形逐字段修改，自动对私钥/密码等敏感字段打码脱敏，大整数防精度丢失。
   - **JSON 原文与导入**：支持 JSONC 注释导入，局部改写时原样保留原文件注释、大整数和高级传输参数。
 - **加密版本、零中断热切换与失败自动回滚**：配置使用 `NEXUS_CONFIG_KEY`（AES-GCM，绑定节点与版本号）加密落库；应用前先由节点侧托管进程执行同版核心 `run -test` 校验并以标准输入启动新核心（通过 Linux `SO_REUSEPORT` 共享端口并核对新进程端口归属），确认就绪后向旧核心发送 `SIGUSR2` 仅关闭监听套接字并等待存量连接自然排空退出（默认上限 5 分钟，可通过 `NEXUS_DRAIN_TIMEOUT` 在 `5s`–`30m` 内调整；Unix 域套接字监听配置自动回退受控重启），新核心绑定失败时旧核心保持运行零中断自动回滚。
@@ -35,9 +48,9 @@
 - **绝不破坏已有服务**：检测到任一目标路径已存在时立即中止且零文件修改，绝不覆盖或触碰宿主机原有的 `xray.service`。
 
 ### 主机监控、策略与运维安全
-- **主机资源与 VPS 套餐预测**：采集 CPU、内存、磁盘、负载、网卡流量与自定义 SOCKS5 出站健康探测；支持自然月/固定天数/时区账期计算、线性与工作日/周末差异化用量预测及上一账期对比。
-- **用户策略与订阅分发**：支持按节点设置用户/IP 封禁、有效期、软额度、同时在线 IP 数与并发连接上限，支持跨节点用户身份别名；已应用版本支持导出 VLESS REALITY/TLS、Trojan TLS 与部分 Shadowsocks 分享链接及订阅地址。
-- **安全加固与隐身登录**：未登录时默认呈现中性登录页（不含产品/代理字样，懒加载受认证保护的业务脚本），支持 TOTP 动态码与一次性恢复码、管理端 IP 白/黑名单、只读 API 令牌、手动/ACME TLS 证书管理、Webhook / Telegram / SMTP 告警，以及基于 `age` 的加密逻辑备份与独立库恢复。
+- **主机资源与 VPS 套餐预测**。节点列表显示在线状态、CPU、内存、磁盘、账期用量和探测异常。展开「详情与管理」可查看网卡流量、用量预测和上一账期对比。中央端在「系统 → 告警与探测」查看完整探测结果，单机端在节点详情查看。支持自然月、固定天数和指定时区的账期，提供线性及工作日与周末差异化预测。
+- **统一用户管理、准入策略与多格式动态订阅**。「配置 → 用户管理」可选统一用户或单个节点，分别管理跨节点账户和节点限制。来源 IP 在「配置 → IP 策略」设置。支持创建 Vault 加密凭据的跨节点统一用户并一键无损同步至各节点 Xray 入站配置，支持节点客户端无流量前假名预绑定、封禁/有效期/软额度/周期自动重置（`reset_days`）/同时在线 IP 与并发连接上限，以及跨节点合并限额与流量/实时连接可读标签展示；内建多格式订阅引擎，Mihomo 通过公开链接获取规则库，支持跨节点动态聚合订阅（更新配置不吊销链接）、UA 自动识别与 Base64 / Clash·Mihomo / sing-box / Xray JSON / 纯文本输出、[统一分流、自动测速与手动选节点](docs/node.md#订阅分流与节点选择)、`Subscription-Userinfo`/`Profile-Title` 标准响应头、纯本地 SVG 二维码与一键导入、无 JS 隐身自助页以及向后兼容的单节点分享链接（支持 VLESS REALITY/TLS、VMess、Trojan TLS 与 Shadowsocks）——中央端 PostgreSQL 与独立单机 SQLite 模式全量对齐。
+- **安全加固与隐身登录**。中央端在「系统 → 审计日志」按时间合并展示节点操作和安全事件。未登录时默认呈现中性登录页（不含产品/代理字样，懒加载受认证保护的业务脚本），支持 TOTP 动态码与一次性恢复码、管理端 IP 白/黑名单、只读 API 令牌、手动/ACME TLS 证书管理、Webhook / Telegram / SMTP 告警，以及基于 `age` 的加密逻辑备份与独立库恢复。
 
 ---
 
@@ -63,7 +76,7 @@
 
 ### 方式一：部署中央控制台（Docker Compose）
 
-需要 Docker 与 Docker Compose 2.23.1+。镜像已发布至 Docker Hub（[`zhousj6/xray-nexus:latest`](https://hub.docker.com/r/zhousj6/xray-nexus/tags)，当前指向 `0.2.0-preview.8`，支持 `linux/amd64` 与 `linux/arm64`）。
+需要 Docker 与 Docker Compose 2.23.1+。[Docker Hub 镜像](https://hub.docker.com/r/zhousj6/xray-nexus/tags) `zhousj6/xray-nexus:0.2.0-preview.17` 支持 `linux/amd64` 与 `linux/arm64`。本次未移动 `latest`，请使用固定版本或[清单摘要](docs/docker.md#配置与运维)。
 
 #### 方式 A：一行命令自动初始化（推荐，自动生成 4 组强随机密钥）
 
@@ -73,7 +86,7 @@
   umask 077
   mkdir xray-nexus
   cd xray-nexus
-  image=zhousj6/xray-nexus:latest
+  image=zhousj6/xray-nexus:0.2.0-preview.17
   docker pull "$image"
   docker run --rm --network none "$image" compose > compose.yaml
   docker run --rm --network none "$image" init-env > .env
@@ -123,7 +136,7 @@ services:
       retries: 12
       start_period: 10s
   server:
-    image: ${NEXUS_IMAGE:-zhousj6/xray-nexus:latest}
+    image: ${NEXUS_IMAGE:-zhousj6/xray-nexus:0.2.0-preview.17}
     restart: unless-stopped
     depends_on:
       postgres:

@@ -21,6 +21,7 @@ import (
 )
 
 type Agent struct {
+	sender          batchSender
 	commands        atomic.Pointer[[]meter.Disconnect]
 	queue           *Queue
 	merger          *merger
@@ -85,25 +86,54 @@ func (a *Agent) send(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	var head struct {
-		Epoch string
-		Seq   int64
-	}
-	if json.Unmarshal(data, &head) != nil || head.Epoch == "" || head.Seq < 1 {
+	var b meter.Batch
+	if json.Unmarshal(data, &b) != nil || b.Epoch == "" || b.Seq < 1 {
 		return errors.New("invalid queued batch")
 	}
-	req, err := http.NewRequestWithContext(ctx, "POST", a.endpoint, bytes.NewReader(data))
+	f := a.sender.encode(data, b)
+	err = a.post(ctx, b, f)
+	if errors.Is(err, errNeedFull) && (f.delta || f.compressed) {
+		// Includes lost ACK, receiver rollback, and a stale receiver cursor.
+		// Never drop/renumber a rejected snapshot or replace it with a newer one.
+		a.sender.base = meter.Batch{}
+		f = frame{body: data}
+		err = a.post(ctx, b, f)
+	}
+	if err != nil {
+		return err
+	}
+	a.sender.acknowledged(len(data), f)
+	return a.queue.pop(name, len(data))
+}
+
+var errNeedFull = errors.New("receiver requested full batch")
+
+func (a *Agent) post(ctx context.Context, b meter.Batch, f frame) error {
+	req, err := http.NewRequestWithContext(ctx, "POST", a.endpoint, bytes.NewReader(f.body))
 	if err != nil {
 		return errors.New("invalid central request")
 	}
 	req.Header.Set("Authorization", "Bearer "+a.token)
 	req.Header.Set("Content-Type", "application/json")
+	if f.delta {
+		req.Header.Set(meter.DeltaHeader, meter.DeltaV1)
+	}
+	if f.compressed {
+		req.Header.Set("Content-Encoding", "gzip")
+	}
 	res, err := a.client.Do(req)
 	if err != nil {
 		return errors.New("central server unavailable")
 	}
 	defer res.Body.Close()
 	if res.StatusCode != 200 {
+		_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, 8192))
+		if f.delta || f.compressed {
+			switch res.StatusCode {
+			case 400, 409, 413, 415:
+				return errNeedFull
+			}
+		}
 		return fmt.Errorf("server returned HTTP %d", res.StatusCode)
 	}
 	var ack struct {
@@ -111,11 +141,15 @@ func (a *Agent) send(ctx context.Context) error {
 		Seq        int64
 		Disconnect []meter.Disconnect
 	}
-	if json.NewDecoder(io.LimitReader(res.Body, 8192)).Decode(&ack) != nil || ack.Epoch != head.Epoch || ack.Seq != head.Seq {
+	if json.NewDecoder(io.LimitReader(res.Body, 8192)).Decode(&ack) != nil || ack.Epoch != b.Epoch || ack.Seq != b.Seq {
 		return errors.New("unmatched acknowledgement")
 	}
 	a.commands.Store(&ack.Disconnect)
-	return a.queue.pop(name, len(data))
+	a.sender.base = meter.Batch{}
+	if res.Header.Get(meter.DeltaHeader) == meter.DeltaV1 {
+		a.sender.base = b
+	}
+	return nil
 }
 
 func (a *Agent) forward(ctx context.Context) {

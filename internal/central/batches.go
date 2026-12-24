@@ -4,9 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding/json"
 	"errors"
-	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -34,14 +32,12 @@ func (s *Server) receive(w http.ResponseWriter, r *http.Request) {
 		fail(w, 401, "节点令牌无效")
 		return
 	}
-	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, meter.MaxBody))
-	dec.DisallowUnknownFields()
-	var batch meter.Batch
-	if dec.Decode(&batch) != nil || dec.Decode(new(any)) != io.EOF || batch.Validate(time.Now()) != nil {
+	batch, delta, ok := decodeFrame(w, r)
+	if !ok {
 		fail(w, 400, "批次格式无效")
 		return
 	}
-	duplicate, err := s.storeBatch(r.Context(), key, batch)
+	duplicate, err := s.storeBatchFrame(r.Context(), key, batch, delta)
 	switch {
 	case errors.Is(err, errToken):
 		fail(w, 401, "节点令牌无效")
@@ -52,18 +48,23 @@ func (s *Server) receive(w http.ResponseWriter, r *http.Request) {
 	case err != nil:
 		fail(w, 503, "接收未确认，请保留原批次重试")
 	default:
+		w.Header().Set(meter.DeltaHeader, meter.DeltaV1)
 		reply(w, 200, map[string]any{"epoch": batch.Epoch, "seq": batch.Seq, "duplicate": duplicate, "disconnect": s.commands(r.Context(), key, batch.Epoch)})
 	}
 }
 
 func (s *Server) storeBatch(ctx context.Context, key [32]byte, b meter.Batch) (bool, error) {
-	payload, err := json.Marshal(b)
-	if err != nil {
-		return false, err
+	return s.storeBatchFrame(ctx, key, b, nil)
+}
+
+func (s *Server) storeBatchFrame(ctx context.Context, key [32]byte, b meter.Batch, delta *meter.Delta) (bool, error) {
+	var digest [32]byte
+	if delta == nil {
+		digest = b.Digest()
 	}
-	digest := sha256.Sum256(payload)
+
 	duplicate := false
-	err = pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
+	err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
 		var node uuid.UUID
 		if err := tx.QueryRow(ctx, "SELECT id FROM control.nodes WHERE token_sha=$1 FOR UPDATE", key[:]).Scan(&node); err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
@@ -74,7 +75,7 @@ func (s *Server) storeBatch(ctx context.Context, key [32]byte, b meter.Batch) (b
 		var old []byte
 		err := tx.QueryRow(ctx, "SELECT digest FROM traffic.batch_receipts WHERE node_id=$1 AND epoch=$2 AND seq=$3", node, b.Epoch, b.Seq).Scan(&old)
 		if err == nil {
-			if !bytes.Equal(digest[:], old) {
+			if delta != nil || !bytes.Equal(digest[:], old) {
 				return errConflict
 			}
 			duplicate = true
@@ -87,6 +88,12 @@ func (s *Server) storeBatch(ctx context.Context, key [32]byte, b meter.Batch) (b
 		err = tx.QueryRow(ctx, `SELECT epoch,seq,last_id,observed_at,skipped,live FROM traffic.cursors WHERE node_id=$1`, node).Scan(&prev.Epoch, &prev.Seq, &prev.LastID, &prev.Seen, &prev.Skipped, &prev.Live)
 		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return err
+		}
+		if delta != nil {
+			b, digest, err = expandFrame(prev, delta)
+			if err != nil {
+				return err
+			}
 		}
 		if prev.Epoch != b.Epoch {
 			result, err := tx.Exec(ctx, "INSERT INTO traffic.epochs VALUES ($1,$2) ON CONFLICT DO NOTHING", node, b.Epoch)
@@ -160,11 +167,12 @@ func writeFacts(ctx context.Context, tx pgx.Tx, node uuid.UUID, c changes) error
   SELECT role,effective FROM control.roles WHERE node_id=$1 AND effective<=x.last_at ORDER BY effective DESC LIMIT 1
  ) r ON true
  ), updated_subjects AS (
- INSERT INTO traffic.subjects AS t(node_id,kind,subject,usage,first_at,last_at)
- SELECT $1,k,s,sum(uplink+downlink)::bigint,min(first_at),max(last_at)
+ INSERT INTO traffic.subjects AS t(node_id,kind,subject,usage,first_at,last_at,uplink,downlink)
+ SELECT $1,k,s,sum(uplink+downlink)::bigint,min(first_at),max(last_at),sum(uplink)::bigint,sum(downlink)::bigint
  FROM changes CROSS JOIN LATERAL (VALUES ('ip',source_ip),('user',user_id)) AS names(k,s)
  WHERE s<>'' GROUP BY k,s
  ON CONFLICT(node_id,kind,subject) DO UPDATE SET usage=t.usage+EXCLUDED.usage,
+ uplink=t.uplink+EXCLUDED.uplink,downlink=t.downlink+EXCLUDED.downlink,
  first_at=least(t.first_at,EXCLUDED.first_at),last_at=greatest(t.last_at,EXCLUDED.last_at)
  ), minutes AS (
  INSERT INTO traffic.minute AS m(node_id,bucket,source_ip,user_id,domain,target_ip,inbound,outbound,network,category,service,rule_version,partial,
