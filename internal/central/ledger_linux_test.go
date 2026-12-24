@@ -1,6 +1,7 @@
 package central
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -16,7 +17,9 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"xraynexus/internal/hoststats"
 	"xraynexus/internal/meter"
+	"xraynexus/internal/supervisor"
 )
 
 // The runner creates a new empty database in a networkless disposable container.
@@ -223,4 +226,75 @@ func TestDisposableLedger(t *testing.T) {
 		disable(totp(secret, time.Now().Unix()/30), 200)
 	})
 	t.Run("unified user accounting and delivery", func(t *testing.T) { testUserLedger(t, db) })
+	t.Run("public host defaults", func(t *testing.T) {
+		server := &Server{db: db, rules: rules, limits: make(map[string]attempts)}
+		key := "ne_" + randomKey()
+		hash := sha256.Sum256([]byte(key))
+		if _, err := db.Exec(ctx, "INSERT INTO control.enrollments(id,expires_at,token_sha) VALUES ($1,clock_timestamp()+interval '1 minute',$2)", uuid.New(), hash[:]); err != nil {
+			t.Fatal(err)
+		}
+		const ip = "203.0.113.11"
+		post := func(handler http.HandlerFunc, token string, body any, status int) *httptest.ResponseRecorder {
+			t.Helper()
+			data, err := json.Marshal(body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req := httptest.NewRequestWithContext(ctx, "POST", "/", bytes.NewReader(data))
+			req.Header.Set("Authorization", "Bearer "+token)
+			req.Header.Set(hoststats.PublicIPHeader, ip)
+			rec := httptest.NewRecorder()
+			handler(rec, req)
+			if rec.Code != status {
+				t.Fatalf("status %d, want %d", rec.Code, status)
+			}
+			return rec
+		}
+		var node struct {
+			ID         uuid.UUID `json:"node_id"`
+			Reporter   string    `json:"reporter_token"`
+			Controller string    `json:"controller_token"`
+		}
+		if err := json.Unmarshal(post(server.enroll, key, struct{}{}, 200).Body.Bytes(), &node); err != nil {
+			t.Fatal(err)
+		}
+		check := func(want string) {
+			t.Helper()
+			var got string
+			if err := db.QueryRow(ctx, "SELECT public_host FROM control.nodes WHERE id=$1", node.ID).Scan(&got); err != nil || got != want {
+				t.Fatalf("host %q, want %q: %v", got, want, err)
+			}
+		}
+		set := func(host string) {
+			t.Helper()
+			if _, err := db.Exec(ctx, "UPDATE control.nodes SET public_host=$2 WHERE id=$1", node.ID, host); err != nil {
+				t.Fatal(err)
+			}
+		}
+		check(ip)
+		set("")
+		post(server.report, node.Reporter, Report{ID: uuid.New()}, 200)
+		check("")
+		for _, tc := range []struct {
+			handler http.HandlerFunc
+			token   string
+			body    any
+			status  int
+		}{
+			{server.report, node.Reporter, Report{ID: uuid.New(), Active: 1}, 200},
+			{server.recordSystem, node.Reporter, publicIPSample(), 204},
+			{server.control, node.Controller, supervisor.Report{State: "running"}, 200},
+			{server.receive, node.Reporter, meter.Batch{Epoch: b.Epoch, Seq: 1, At: time.Now().UnixMilli(), Flows: []meter.Sample{flow}}, 200},
+		} {
+			for _, host := range []string{"", "manual.test", ""} {
+				set(host)
+				post(tc.handler, tc.token, tc.body, tc.status)
+				if host == "" {
+					check(ip)
+				} else {
+					check(host)
+				}
+			}
+		}
+	})
 }

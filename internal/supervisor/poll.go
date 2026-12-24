@@ -18,6 +18,7 @@ import (
 	"time"
 	"unicode"
 
+	"xraynexus/internal/hoststats"
 	"xraynexus/internal/xconfig"
 )
 
@@ -127,6 +128,9 @@ func (m *Manager) exchange(ctx context.Context, c *http.Client, endpoint, token 
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if ip := m.publicIP.Get(""); ip != "" {
+		req.Header.Set(hoststats.PublicIPHeader, ip)
+	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	if cached {
 		req.Header.Set("X-Nexus-Directory", "cached")

@@ -18,6 +18,7 @@ package central
 
 import (
 	"context"
+	"database/sql"
 	"time"
 
 	_ "modernc.org/sqlite" // pure-Go driver; registered for the standalone build
@@ -157,7 +158,18 @@ func (s *localServer) initTraffic() error {
 		VALUES(1,'本机','entry',?)`, time.Now().UTC().UnixMilli()); err != nil {
 		return err
 	}
+	if err := fillLocalPublicHost(ctx, tx, detectLocalPublicIP("")); err != nil {
+		return err
+	}
 	return tx.Commit()
+}
+
+func fillLocalPublicHost(ctx context.Context, tx *sql.Tx, ip string) error {
+	if ip == "" {
+		return nil
+	}
+	_, err := tx.ExecContext(ctx, "UPDATE traffic_meta SET public_host=? WHERE singleton=1 AND public_host=''", ip)
+	return err
 }
 
 func localBool(v bool) int {

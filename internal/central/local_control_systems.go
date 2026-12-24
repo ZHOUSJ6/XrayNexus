@@ -34,6 +34,10 @@ func (s *localServer) localRecordSystem(w http.ResponseWriter, r *http.Request) 
 		fail(w, 400, "系统指标无效")
 		return
 	}
+	ip := hoststats.ParsePublicIP(r.Header.Get(hoststats.PublicIPHeader))
+	if ip == "" {
+		ip = detectLocalPublicIP(sample.Device)
+	}
 	node := s.node.String()
 	ctx := r.Context()
 	err := func() error {
@@ -42,6 +46,9 @@ func (s *localServer) localRecordSystem(w http.ResponseWriter, r *http.Request) 
 			return err
 		}
 		defer tx.Rollback()
+		if err := fillLocalPublicHost(ctx, tx, ip); err != nil {
+			return err
+		}
 		var raw sql.NullString
 		var old hoststats.Sample
 		err = tx.QueryRowContext(ctx, `SELECT sample FROM systems WHERE node_id=?`, node).Scan(&raw)
@@ -54,7 +61,7 @@ func (s *localServer) localRecordSystem(w http.ResponseWriter, r *http.Request) 
 				return errors.New("系统采样数据损坏")
 			}
 			if old == sample {
-				return nil
+				return tx.Commit()
 			}
 			if old.At >= sample.At {
 				return errSequence

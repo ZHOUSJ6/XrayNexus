@@ -58,6 +58,9 @@ func (a *Agent) sendSystem(ctx context.Context, s hoststats.Sample) error {
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if ip := hoststats.PublicIP(s.Device); ip != "" {
+		req.Header.Set(hoststats.PublicIPHeader, ip)
+	}
 	req.Header.Set("Authorization", "Bearer "+a.token)
 	res, err := a.client.Do(req)
 	if err != nil {

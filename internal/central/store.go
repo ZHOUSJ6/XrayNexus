@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"time"
 
 	"github.com/google/uuid"
@@ -159,6 +160,10 @@ func (r Report) valid() bool {
 }
 
 func (s *Server) ingest(ctx context.Context, token string, report Report) (bool, error) {
+	return s.ingestWithHost(ctx, token, report, nil)
+}
+
+func (s *Server) ingestWithHost(ctx context.Context, token string, report Report, r *http.Request) (bool, error) {
 	hash := sha256.Sum256([]byte(token))
 	encoded, _ := json.Marshal(report)
 	digest := sha256.Sum256(encoded)
@@ -171,6 +176,12 @@ func (s *Server) ingest(ctx context.Context, token string, report Report) (bool,
 				return errToken
 			}
 			return err
+		}
+		// Console verification submits an empty heartbeat from the administrator's browser.
+		if r != nil && (report.Up > 0 || report.Down > 0 || report.Active > 0) {
+			if err := fillPublicHost(ctx, tx, node, requestPublicIP(r)); err != nil {
+				return err
+			}
 		}
 		// A node migrated to v2 batches keeps v1 only as an idempotent retry
 		// channel. New v1 intervals would double-count bytes the batches

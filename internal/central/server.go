@@ -379,7 +379,7 @@ func (s *Server) report(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, "请检查报告 ID、字节数和连接数")
 		return
 	}
-	duplicate, err := s.ingest(r.Context(), token, report)
+	duplicate, err := s.ingestWithHost(r.Context(), token, report, r)
 	switch {
 	case errors.Is(err, errToken):
 		fail(w, 401, "节点令牌无效")

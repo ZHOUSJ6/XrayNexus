@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"xraynexus/internal/hoststats"
 	"xraynexus/internal/xconfig"
 )
 
@@ -34,6 +35,7 @@ type drainingProc struct {
 	killAt   time.Time
 }
 type Manager struct {
+	publicIP hoststats.PublicIPCache
 	settings Settings
 	db       *stateStore
 	saved    checkpoint

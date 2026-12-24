@@ -37,6 +37,9 @@ func (s *Server) recordSystem(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return err
 		}
+		if err := fillPublicHost(ctx, tx, id, requestPublicIP(r)); err != nil {
+			return err
+		}
 		var old hoststats.Sample
 		if prior != nil {
 			old = *prior

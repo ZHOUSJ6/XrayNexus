@@ -17,10 +17,12 @@ import (
 	"sync/atomic"
 	"time"
 
+	"xraynexus/internal/hoststats"
 	"xraynexus/internal/meter"
 )
 
 type Agent struct {
+	publicIP        hoststats.PublicIPCache
 	sender          batchSender
 	commands        atomic.Pointer[[]meter.Disconnect]
 	queue           *Queue
@@ -112,6 +114,13 @@ func (a *Agent) post(ctx context.Context, b meter.Batch, f frame) error {
 	req, err := http.NewRequestWithContext(ctx, "POST", a.endpoint, bytes.NewReader(f.body))
 	if err != nil {
 		return errors.New("invalid central request")
+	}
+	iface := os.Getenv("NEXUS_INTERFACE")
+	if iface == "off" {
+		iface = ""
+	}
+	if ip := a.publicIP.Get(iface); ip != "" {
+		req.Header.Set(hoststats.PublicIPHeader, ip)
 	}
 	req.Header.Set("Authorization", "Bearer "+a.token)
 	req.Header.Set("Content-Type", "application/json")

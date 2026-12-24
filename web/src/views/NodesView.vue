@@ -680,7 +680,7 @@ onBeforeUnmount(() => clearInterval(fleetPoll))
     @close="hostTarget = undefined"
   >
     <div class="field">
-      <label class="field-label" for="node-public-host">域名或公网 IP（留空清除）</label>
+      <label class="field-label" for="node-public-host">域名或公网 IP（留空将自动使用节点公网 IP）</label>
       <input
         id="node-public-host"
         v-model="hostInput"
@@ -688,7 +688,7 @@ onBeforeUnmount(() => clearInterval(fleetPoll))
         placeholder="例如 hk.example.com 或 203.0.113.10"
         @keydown.enter="saveHost"
       />
-      <span class="field-hint">配置后，跨节点动态订阅将自动填入该节点的对外主机名，无需每次手动填写。</span>
+      <span class="field-hint">默认自动填写节点公网 IP；手动修改为域名或中转入口后不会被自动覆盖。</span>
     </div>
     <div v-if="hostErr" class="banner danger">{{ hostErr }}</div>
 

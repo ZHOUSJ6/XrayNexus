@@ -21,6 +21,7 @@ import (
 
 	"github.com/google/uuid"
 	"xraynexus/internal/classify"
+	"xraynexus/internal/hoststats"
 	"xraynexus/internal/meter"
 	"xraynexus/internal/share"
 	"xraynexus/internal/supervisor"
@@ -76,7 +77,7 @@ func (f *localFixture) call(path string, body any, want int, headers ...string) 
 	switch path {
 	case "/api/v2/control":
 		r.Header.Set("Authorization", "Bearer "+f.opts.ControlToken)
-	case "/api/v2/batches":
+	case "/api/v2/batches", "/api/v2/system":
 		r.Header.Set("Authorization", "Bearer "+f.opts.NodeToken)
 	default:
 		if strings.HasPrefix(path, "/api/v1/") {
@@ -134,7 +135,64 @@ func localBatch(user, policy string) meter.Batch {
 	}}
 }
 
+func stubLocalIP(t *testing.T, detect func(string) string) {
+	old := detectLocalPublicIP
+	detectLocalPublicIP = detect
+	t.Cleanup(func() { detectLocalPublicIP = old })
+}
+
+func TestStandalonePublicIP(t *testing.T) {
+	stubLocalIP(t, func(device string) string {
+		if device == "eth0" {
+			return "192.0.2.4"
+		}
+		return "192.0.2.1"
+	})
+	f := newLocalFixture(t)
+	check := func(want string) {
+		t.Helper()
+		var got string
+		if err := f.db.QueryRow("SELECT public_host FROM traffic_meta WHERE singleton=1").Scan(&got); err != nil || got != want {
+			t.Fatalf("host %q, want %q: %v", got, want, err)
+		}
+	}
+	set := func(host string) {
+		t.Helper()
+		f.call(f.prefix+"fleet", localPayload{"public_host": host, "confirm": true}, 204)
+	}
+	check("192.0.2.1")
+	sample := publicIPSample()
+	for _, tc := range []struct {
+		path   string
+		body   any
+		status int
+	}{
+		{"/api/v2/system", sample, 204},
+		{"/api/v2/control", supervisor.Report{State: "running"}, 200},
+		{"/api/v2/batches", localBatch(localSubject, ""), 200},
+	} {
+		for _, host := range []string{"", "manual.test", ""} {
+			set(host)
+			f.call(tc.path, tc.body, tc.status, hoststats.PublicIPHeader, "::ffff:203.0.113.8")
+			if host == "" {
+				check("203.0.113.8")
+			} else {
+				check(host)
+			}
+		}
+	}
+	set("")
+	f.call("/api/v2/system", sample, 204, hoststats.PublicIPHeader, "10.0.0.1")
+	check("192.0.2.4")
+	set("manual.test")
+	if err := f.initTraffic(); err != nil {
+		t.Fatal(err)
+	}
+	check("manual.test")
+}
+
 func TestStandaloneManagementUpgrade(t *testing.T) {
+	stubLocalIP(t, func(string) string { return "" })
 	f := newLocalFixture(t)
 	f.call("/api/v2/batches", localBatch(localSubject, ""), 200)
 	f.exec("DROP TABLE traffic_subjects")

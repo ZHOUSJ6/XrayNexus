@@ -173,6 +173,9 @@ func (s *Server) control(w http.ResponseWriter, r *http.Request) {
 		if res.RowsAffected() != 1 {
 			return errToken
 		}
+		if err := fillPublicHost(ctx, tx, id, requestPublicIP(r)); err != nil {
+			return err
+		}
 		if cached && (report.Fingerprint == "" || report.Fingerprint != fingerprint || len(report.Clients) != 0) {
 			return errConflict
 		}

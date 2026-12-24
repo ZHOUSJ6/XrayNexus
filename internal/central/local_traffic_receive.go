@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"time"
 
+	"xraynexus/internal/hoststats"
 	"xraynexus/internal/meter"
 )
 
@@ -26,7 +27,7 @@ func (s *localServer) localReceive(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, "批次格式无效")
 		return
 	}
-	duplicate, err := s.storeLocalBatchFrame(r.Context(), batch, delta)
+	duplicate, err := s.storeLocalBatchFrame(r.Context(), batch, delta, hoststats.ParsePublicIP(r.Header.Get(hoststats.PublicIPHeader)))
 	switch {
 	case errors.Is(err, errConflict):
 		fail(w, 409, "已接收同号不同内容的批次")
@@ -43,10 +44,10 @@ func (s *localServer) localReceive(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *localServer) storeLocalBatch(ctx context.Context, b meter.Batch) (bool, error) {
-	return s.storeLocalBatchFrame(ctx, b, nil)
+	return s.storeLocalBatchFrame(ctx, b, nil, "")
 }
 
-func (s *localServer) storeLocalBatchFrame(ctx context.Context, b meter.Batch, delta *meter.Delta) (bool, error) {
+func (s *localServer) storeLocalBatchFrame(ctx context.Context, b meter.Batch, delta *meter.Delta, detectedHost string) (bool, error) {
 	var digest [32]byte
 	if delta == nil {
 		digest = b.Digest()
@@ -58,6 +59,9 @@ func (s *localServer) storeLocalBatchFrame(ctx context.Context, b meter.Batch, d
 		return false, err
 	}
 	defer tx.Rollback()
+	if err := fillLocalPublicHost(ctx, tx, detectedHost); err != nil {
+		return false, err
+	}
 	node := s.node.String()
 	var old []byte
 	err = tx.QueryRowContext(ctx, `SELECT digest FROM traffic_batch_receipts WHERE node_id=? AND epoch=? AND seq=?`, node, b.Epoch, b.Seq).Scan(&old)

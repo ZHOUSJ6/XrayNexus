@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"xraynexus/internal/hoststats"
 	"xraynexus/internal/supervisor"
 	"xraynexus/internal/xconfig"
 )
@@ -229,6 +230,9 @@ func (s *localServer) localControl(w http.ResponseWriter, r *http.Request) {
 	var job supervisor.Job
 	err := s.localTx(ctx, func(tx *sql.Tx) error {
 		now := time.Now().Unix()
+		if err := fillLocalPublicHost(ctx, tx, hoststats.ParsePublicIP(r.Header.Get(hoststats.PublicIPHeader))); err != nil {
+			return err
+		}
 		var prevFingerprint string
 		if err := tx.QueryRowContext(ctx, "SELECT fingerprint FROM managed WHERE node_id=?", node).Scan(&prevFingerprint); err != nil {
 			return err

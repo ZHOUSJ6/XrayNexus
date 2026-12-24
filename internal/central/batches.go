@@ -37,7 +37,7 @@ func (s *Server) receive(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, "批次格式无效")
 		return
 	}
-	duplicate, err := s.storeBatchFrame(r.Context(), key, batch, delta)
+	duplicate, err := s.storeBatchFrame(r.Context(), key, batch, delta, requestPublicIP(r))
 	switch {
 	case errors.Is(err, errToken):
 		fail(w, 401, "节点令牌无效")
@@ -54,10 +54,10 @@ func (s *Server) receive(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) storeBatch(ctx context.Context, key [32]byte, b meter.Batch) (bool, error) {
-	return s.storeBatchFrame(ctx, key, b, nil)
+	return s.storeBatchFrame(ctx, key, b, nil, "")
 }
 
-func (s *Server) storeBatchFrame(ctx context.Context, key [32]byte, b meter.Batch, delta *meter.Delta) (bool, error) {
+func (s *Server) storeBatchFrame(ctx context.Context, key [32]byte, b meter.Batch, delta *meter.Delta, detectedHost string) (bool, error) {
 	var digest [32]byte
 	if delta == nil {
 		digest = b.Digest()
@@ -70,6 +70,9 @@ func (s *Server) storeBatchFrame(ctx context.Context, key [32]byte, b meter.Batc
 			if errors.Is(err, pgx.ErrNoRows) {
 				return errToken
 			}
+			return err
+		}
+		if err := fillPublicHost(ctx, tx, node, detectedHost); err != nil {
 			return err
 		}
 		var old []byte

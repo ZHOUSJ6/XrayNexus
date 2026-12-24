@@ -325,6 +325,7 @@ func (s *Server) enroll(w http.ResponseWriter, r *http.Request) {
 		if expired || used >= maxUses {
 			return errToken
 		}
+		detectedHost := requestPublicIP(r)
 		nodeID = uuid.New()
 		reporter = "nx_" + randomKey()
 		controller = "nc_" + randomKey()
@@ -352,7 +353,7 @@ func (s *Server) enroll(w http.ResponseWriter, r *http.Request) {
 		// collision degrades to a shortened name plus an id fragment, then to
 		// the id-derived fallback, and never fails the enrollment.
 		name = base
-		res, err := tx.Exec(ctx, "INSERT INTO control.nodes(id,name,token_sha) VALUES($1,$2,$3) ON CONFLICT(name) DO NOTHING", nodeID, name, reporterSum[:])
+		res, err := tx.Exec(ctx, "INSERT INTO control.nodes(id,name,token_sha,public_host) VALUES($1,$2,$3,$4) ON CONFLICT(name) DO NOTHING", nodeID, name, reporterSum[:], detectedHost)
 		if err != nil {
 			return err
 		}
@@ -362,13 +363,13 @@ func (s *Server) enroll(w http.ResponseWriter, r *http.Request) {
 				name = "node-" + nodeID.String()[:8]
 			}
 			name += "-" + nodeID.String()[:4]
-			res, err = tx.Exec(ctx, "INSERT INTO control.nodes(id,name,token_sha) VALUES($1,$2,$3) ON CONFLICT(name) DO NOTHING", nodeID, name, reporterSum[:])
+			res, err = tx.Exec(ctx, "INSERT INTO control.nodes(id,name,token_sha,public_host) VALUES($1,$2,$3,$4) ON CONFLICT(name) DO NOTHING", nodeID, name, reporterSum[:], detectedHost)
 			if err != nil {
 				return err
 			}
 			if res.RowsAffected() == 0 {
 				name = "node-" + nodeID.String()[:8]
-				res, err = tx.Exec(ctx, "INSERT INTO control.nodes(id,name,token_sha) VALUES($1,$2,$3) ON CONFLICT(name) DO NOTHING", nodeID, name, reporterSum[:])
+				res, err = tx.Exec(ctx, "INSERT INTO control.nodes(id,name,token_sha,public_host) VALUES($1,$2,$3,$4) ON CONFLICT(name) DO NOTHING", nodeID, name, reporterSum[:], detectedHost)
 				if err != nil {
 					return err
 				}
