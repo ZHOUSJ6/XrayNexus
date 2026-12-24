@@ -146,17 +146,17 @@ const fDays = ref(0)
 const fDefaultTarget = ref<SubOptions['default_target']>('auto')
 const fInclude = ref('')
 const fExclude = ref('')
-const fEmoji = ref(true)
-const fUdp = ref(true)
-const fFingerprint = ref('chrome')
-const fSort = ref<'default' | 'name'>('default')
-const fUpdateInterval = ref(24)
-const fAllowPortal = ref(true)
+const filterUser = ref<UnifiedUser>()
+const boundUser = ref<UnifiedUser>()
+const visibleSubs = computed(() => filterUser.value ? subs.value.filter(s => s.user_id === filterUser.value?.id) : subs.value)
+const existingOptions = ref<SubOptions>()
+const resetDays = ref(false)
+const previewErr = ref('')
 const saveBusy = ref(false)
 const saveErr = ref('')
 
 // Preview state inside drawer
-const previewFormat = ref<'base64' | 'clash' | 'singbox' | 'xray' | 'links'>('clash')
+const previewFormat = computed(() => fDefaultTarget.value === 'auto' ? 'clash' : fDefaultTarget.value)
 const previewBusy = ref(false)
 const previewData = ref<{ target: string; count: number; names: string[]; warnings: SkipWarning[] }>()
 
@@ -167,7 +167,8 @@ function clientKey(c: { client_ref?: string }) {
 function openCreate(forUser?: UnifiedUser) {
   editId.value = ''
   boundTargets.value = []
-  fName.value = forUser ? `${forUser.name} 订阅` : ''
+  boundUser.value = forUser
+  fName.value = forUser?.name || ''
   fSourceMode.value = forUser || users.value.length ? 'user' : 'custom'
   fUserId.value = forUser?.id || users.value[0]?.id || ''
   fPickedKeys.value = availableClients.value.map((c) => clientKey(c))
@@ -176,12 +177,8 @@ function openCreate(forUser?: UnifiedUser) {
   fDefaultTarget.value = 'auto'
   fInclude.value = ''
   fExclude.value = ''
-  fEmoji.value = true
-  fUdp.value = true
-  fFingerprint.value = 'chrome'
-  fSort.value = 'default'
-  fUpdateInterval.value = 24
-  fAllowPortal.value = true
+  existingOptions.value = undefined
+  resetDays.value = false
   saveErr.value = ''
   previewData.value = undefined
   drawerOpen.value = true
@@ -199,16 +196,13 @@ function openEdit(s: DynamicSubItem) {
     if (t.host_override) hosts[t.node_id] = t.host_override
   }
   fHostOverrides.value = hosts
-  fDays.value = 0
   fDefaultTarget.value = s.options?.default_target || 'auto'
   fInclude.value = s.options?.include || ''
   fExclude.value = s.options?.exclude || ''
-  fEmoji.value = s.options?.emoji ?? true
-  fUdp.value = s.options?.udp ?? true
-  fFingerprint.value = s.options?.fingerprint || 'chrome'
-  fSort.value = s.options?.sort || 'default'
-  fUpdateInterval.value = s.options?.update_interval || 24
-  fAllowPortal.value = s.options?.allow_portal ?? true
+  boundUser.value = filterUser.value
+  existingOptions.value = s.options
+  resetDays.value = false
+  fDays.value = 30
   saveErr.value = !s.user_id && fPickedKeys.value.length !== s.targets.length
     ? '部分客户端身份已失效。请重新勾选并保存，旧订阅地址可继续使用。' : ''
   previewData.value = undefined
@@ -219,7 +213,10 @@ watch(
   [() => props.nodes.length, () => props.presetUser],
   async ([, user], [, previous]) => {
     await loadAll()
-    if (user && user !== previous) openCreate(user)
+    if (user && user !== previous && user === props.presetUser) {
+      filterUser.value = user
+      if (!user.subscription_count) openCreate(user)
+    }
   },
   { immediate: true },
 )
@@ -241,15 +238,11 @@ function buildPayload(action: 'create' | 'update' | 'preview') {
     }
   }
   const options: SubOptions = {
+    fingerprint: 'chrome', sort: 'default', update_interval: 24, emoji: true, udp: true, allow_portal: false,
+    ...existingOptions.value,
     default_target: fDefaultTarget.value,
     include: fInclude.value.trim(),
     exclude: fExclude.value.trim(),
-    emoji: fEmoji.value,
-    udp: fUdp.value,
-    fingerprint: fFingerprint.value,
-    sort: fSort.value,
-    update_interval: Math.max(1, Math.min(168, Math.floor(fUpdateInterval.value || 24))),
-    allow_portal: fAllowPortal.value,
   }
   return {
     action,
@@ -258,19 +251,33 @@ function buildPayload(action: 'create' | 'update' | 'preview') {
     user_id: fSourceMode.value === 'user' ? fUserId.value : '',
     targets: fSourceMode.value === 'user' ? boundTargets.value : targets,
     options,
-    days: Math.max(0, Math.min(3650, Math.floor(fDays.value || 0))),
+    days: action === 'preview' || (editId.value && !resetDays.value) ? 0 : fDays.value,
     target: action === 'preview' ? previewFormat.value : undefined,
   }
 }
 
-async function runPreview() {
+let previewSeq = 0
+watch(() => drawerOpen.value ? buildPayload('preview') : undefined, (payload, _, onCleanup) => {
+  const seq = ++previewSeq
+  previewData.value = undefined
+  previewErr.value = ''
+  previewBusy.value = false
+  if (!payload || (!payload.user_id && !payload.targets.length)) return
   previewBusy.value = true
-  saveErr.value = ''
+  const timer = window.setTimeout(() => runPreview(payload, seq), 300)
+  onCleanup(() => {
+    clearTimeout(timer)
+    previewSeq++
+  })
+})
+
+async function runPreview(payload: ReturnType<typeof buildPayload>, seq: number) {
   try {
     const res = await api<{ target: string; count: number; names: string[]; warnings?: SkipWarning[] }>(
       'subscriptions',
-      buildPayload('preview'),
+      payload,
     )
+    if (seq !== previewSeq) return
     previewData.value = {
       target: res.target,
       count: res.count,
@@ -279,9 +286,9 @@ async function runPreview() {
     }
   } catch (e) {
     if (e instanceof ApiError && e.status === 401) emit('expired')
-    else saveErr.value = (e as Error).message
+    else if (seq === previewSeq) previewErr.value = (e as Error).message
   } finally {
-    previewBusy.value = false
+    if (seq === previewSeq) previewBusy.value = false
   }
 }
 
@@ -290,6 +297,8 @@ async function saveSub() {
   if (!fName.value.trim()) return (saveErr.value = '请填写订阅名称')
   if (fSourceMode.value === 'user' && !fUserId.value) return (saveErr.value = '请选择绑定的统一用户')
   if (fSourceMode.value === 'custom' && !fPickedKeys.value.length) return (saveErr.value = '请至少勾选一个节点客户端')
+  if ((!editId.value || resetDays.value) && (!Number.isInteger(fDays.value) || fDays.value < (editId.value ? 1 : 0) || fDays.value > 3650))
+    return (saveErr.value = editId.value ? '有效天数须为 1–3650 的整数' : '有效天数须为 0–3650 的整数')
   saveBusy.value = true
   try {
     const isEdit = !!editId.value
@@ -299,7 +308,7 @@ async function saveSub() {
       issuedSub.value = {
         name: fName.value.trim(),
         url: `${window.location.origin}/sub/${res.token}`,
-        allowPortal: fAllowPortal.value,
+        allowPortal: false,
       }
       qrTarget.value = 'auto'
       notice.value = ''
@@ -316,6 +325,15 @@ async function saveSub() {
   }
 }
 
+const pendingSub = ref<{ item: DynamicSubItem; action: 'rotate' | 'revoke' }>()
+function confirmSub() {
+  const req = pendingSub.value
+  if (!req || subActionBusy.value) return
+  pendingSub.value = undefined
+  if (req.action === 'rotate') rotateSub(req.item)
+  else revokeSub(req.item)
+}
+
 const subActionBusy = ref('')
 async function rotateSub(s: DynamicSubItem) {
   subActionBusy.value = s.id
@@ -325,7 +343,7 @@ async function rotateSub(s: DynamicSubItem) {
     issuedSub.value = {
       name: s.name,
       url: `${window.location.origin}/sub/${res.token}`,
-      allowPortal: s.options?.allow_portal ?? true,
+      allowPortal: s.options?.allow_portal ?? false,
     }
     qrTarget.value = 'auto'
     notice.value = `已轮换「${s.name}」的订阅链接，旧地址已立即失效`
@@ -475,7 +493,13 @@ async function generateLinks() {
         <h2 class="card-title"><Link2 :size="16" />动态订阅</h2>
         <div class="toolbar">
           <button class="btn-icon" @click="loadAll" aria-label="刷新订阅列表"><RefreshCw :size="14" :class="{ spin: loading }" /></button>
-          <button class="btn-primary btn-sm" :disabled="loading" @click="openCreate()"><Plus :size="14" />新建动态订阅</button>
+          <template v-if="filterUser">
+            <span class="tag accent">用户：{{ filterUser.name }}</span>
+            <button class="btn btn-sm" @click="filterUser = undefined">清除筛选</button>
+          </template>
+          <button class="btn-primary btn-sm" :disabled="loading" @click="openCreate(filterUser)">
+            <Plus :size="14" />{{ filterUser ? `为 ${filterUser.name} 新建订阅` : '新建动态订阅' }}
+          </button>
         </div>
       </div>
 
@@ -485,13 +509,13 @@ async function generateLinks() {
       </div>
       <div v-if="err" class="banner danger" role="alert">{{ err }}</div>
 
-      <div v-if="!subs.length" class="empty">
+      <div v-if="!visibleSubs.length" class="empty">
         <Link2 :size="24" />
         <h3>{{ loading ? '加载中…' : '暂无动态订阅' }}</h3>
       </div>
 
       <div v-else class="list">
-        <div v-for="s in subs" :key="s.id" class="list-row sub-row">
+        <div v-for="s in visibleSubs" :key="s.id" class="list-row sub-row">
           <div class="row-main">
             <div class="row-title" style="flex-wrap: wrap">
               <span>{{ s.name }}</span>
@@ -506,8 +530,8 @@ async function generateLinks() {
           </div>
           <div class="row-right" style="flex-wrap: wrap">
             <button class="btn btn-sm" :disabled="subActionBusy === s.id" @click="openEdit(s)"><Pencil :size="12" />编辑</button>
-            <button class="btn btn-sm" :disabled="subActionBusy === s.id" @click="rotateSub(s)"><RotateCw :size="12" />轮换/扫码</button>
-            <button class="btn-danger btn-sm" :disabled="subActionBusy === s.id" @click="revokeSub(s)">撤销</button>
+            <button class="btn btn-sm" :disabled="subActionBusy === s.id" @click="pendingSub = { item: s, action: 'rotate' }"><RotateCw :size="12" />重置地址</button>
+            <button class="btn-danger btn-sm" :disabled="subActionBusy === s.id" @click="pendingSub = { item: s, action: 'revoke' }">撤销</button>
           </div>
         </div>
       </div>
@@ -579,11 +603,23 @@ async function generateLinks() {
     </details>
   </div>
 
+  <ModalDrawer v-if="pendingSub" :title="pendingSub.action === 'rotate' ? '重置订阅地址' : '撤销订阅'" @close="pendingSub = undefined">
+    <div class="banner warn">
+      「{{ pendingSub.item.name }}」{{ pendingSub.action === 'rotate'
+        ? '重置后所有客户端的旧订阅地址将立即失效，请重新导入新地址。'
+        : '撤销后所有客户端将无法再更新此订阅，操作不可恢复。' }}
+    </div>
+    <template #footer>
+      <button class="btn" @click="pendingSub = undefined">取消</button>
+      <button class="btn-danger" @click="confirmSub">{{ pendingSub.action === 'rotate' ? '确认重置地址' : '确认撤销' }}</button>
+    </template>
+  </ModalDrawer>
+
   <!-- ==================== ISSUED SUBSCRIPTION QR & ONE-CLICK IMPORT MODAL ==================== -->
   <ModalDrawer
     v-if="issuedSub"
     :title="`订阅已就绪 · ${issuedSub.name}`"
-    subtitle="订阅地址包含一次性凭据，关闭后不再回显，如需再次获取请使用「轮换」"
+    subtitle="订阅地址包含一次性凭据，关闭后不再回显，如需再次获取请使用「重置地址」"
     @close="issuedSub = undefined"
   >
     <div class="qr-dialog-body">
@@ -671,7 +707,8 @@ async function generateLinks() {
         <input id="ds-name" v-model="fName" class="input" placeholder="例如 个人全节点主力订阅" />
       </div>
 
-      <div class="field span-2">
+      <div v-if="boundUser" class="span-2"><span class="tag accent">绑定用户：{{ boundUser.name }}</span></div>
+      <div v-else class="field span-2">
         <span class="field-label">节点来源方式</span>
         <div class="segmented" style="width: fit-content">
           <button :class="{ active: fSourceMode === 'user' }" @click="fSourceMode = 'user'">绑定统一用户（自动跟随）</button>
@@ -679,7 +716,7 @@ async function generateLinks() {
         </div>
       </div>
 
-      <div v-if="fSourceMode === 'user'" class="field span-2">
+      <div v-if="!boundUser && fSourceMode === 'user'" class="field span-2">
         <label class="field-label" for="ds-user">选择统一用户</label>
         <select id="ds-user" v-model="fUserId" class="select" style="width: 100%">
           <option value="">请选择统一用户…</option>
@@ -689,7 +726,7 @@ async function generateLinks() {
         </select>
       </div>
 
-      <div v-else class="field span-2">
+      <div v-else-if="fSourceMode === 'custom'" class="field span-2">
         <span class="field-label">勾选跨节点入站客户端</span>
         <div v-if="!groupedClients.length" class="field-hint">当前没有已应用且可导出的节点配置。</div>
         <div v-else class="target-groups">
@@ -727,24 +764,14 @@ async function generateLinks() {
       </div>
 
       <div class="field">
-        <label class="field-label" for="ds-fp">REALITY / uTLS 指纹</label>
-        <select id="ds-fp" v-model="fFingerprint" class="select" style="width: 100%">
-          <option value="chrome">chrome</option>
-          <option value="safari">safari</option>
-          <option value="firefox">firefox</option>
-          <option value="edge">edge</option>
-          <option value="ios">ios</option>
-          <option value="android">android</option>
-          <option value="randomized">randomized</option>
+        <select v-if="editId" v-model="resetDays" class="select" aria-label="到期方式">
+          <option :value="false">保持原到期日</option>
+          <option :value="true">重新设置有效天数</option>
         </select>
-      </div>
-
-      <div class="field">
-        <label class="field-label" for="ds-sort">节点排序</label>
-        <select id="ds-sort" v-model="fSort" class="select" style="width: 100%">
-          <option value="default">按节点默认顺序</option>
-          <option value="name">按名称字母排序</option>
-        </select>
+        <template v-if="!editId || resetDays">
+          <label class="field-label" for="ds-days">{{ editId ? '有效天数（1–3650）' : '有效天数（0 = 永久/跟随用户）' }}</label>
+          <input id="ds-days" v-model.number="fDays" type="number" :min="editId ? 1 : 0" max="3650" class="input num" />
+        </template>
       </div>
 
       <div class="field">
@@ -756,37 +783,14 @@ async function generateLinks() {
         <input id="ds-exc" v-model="fExclude" class="input mono" placeholder="如 relay|测试" />
       </div>
 
-      <div class="field">
-        <label class="field-label" for="ds-days">有效天数（0 = 永久/跟随用户）</label>
-        <input id="ds-days" v-model.number="fDays" type="number" min="0" max="3650" class="input num" />
-      </div>
-      <div class="field">
-        <label class="field-label" for="ds-interval">建议刷新间隔 (小时)</label>
-        <input id="ds-interval" v-model.number="fUpdateInterval" type="number" min="1" max="168" class="input num" />
-      </div>
-
-      <label class="check-row"><input v-model="fEmoji" type="checkbox" /><span>按公网 IP 的 GeoIP 归属地添加旗帜（无法确定时不添加）</span></label>
-      <label class="check-row"><input v-model="fUdp" type="checkbox" /><span>启用 UDP 转发</span></label>
-      <label class="span-2 check-row">
-        <input v-model="fAllowPortal" type="checkbox" />
-        <span>允许浏览器访问订阅链接时展示轻量个人状态页（无后台品牌特征）</span>
-      </label>
-
       <!-- Live Preview Box -->
       <div class="span-2 preview-box">
         <div class="toolbar">
           <span class="field-label">格式兼容性预览</span>
           <div class="spacer"></div>
-          <select v-model="previewFormat" class="select" style="height: 29px; font-size: 12px" aria-label="预览目标格式">
-            <option value="clash">Clash / Mihomo</option>
-            <option value="singbox">sing-box</option>
-            <option value="xray">Xray JSON</option>
-            <option value="base64">Base64 URI</option>
-          </select>
-          <button type="button" class="btn btn-sm" :disabled="previewBusy" @click="runPreview">
-            <Eye :size="12" />{{ previewBusy ? '预览中…' : '预览节点' }}
-          </button>
+          <span class="field-hint">{{ previewBusy ? '预览中…' : targetFormatLabel[previewFormat] }}</span>
         </div>
+        <div v-if="previewErr" class="banner warn">{{ previewErr }}</div>
         <div v-if="previewData" style="display: flex; flex-direction: column; gap: 6px; margin-top: 8px">
           <div class="field-hint">
             目标 <strong>{{ previewData.target }}</strong> 将下发 <strong>{{ previewData.count }}</strong> 个节点：

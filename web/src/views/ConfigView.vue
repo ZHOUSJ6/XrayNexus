@@ -48,6 +48,7 @@ const props = defineProps<{
   nodes: NodeInfo[]
   standalone?: boolean
   initialTab?: 'core' | 'users' | 'access' | 'subs'
+  initialNode?: string
   initialPolicy?: SubjectLink
 }>()
 
@@ -68,7 +69,7 @@ function openSubForUser(u: UnifiedUser) {
   tab.value = 'subs'
 }
 const activeNodes = computed(() => props.nodes.filter((n) => !n.revoked))
-const selectedNode = ref(props.initialPolicy?.node || activeNodes.value[0]?.id || props.nodes[0]?.id || '')
+const selectedNode = ref(props.initialNode || props.initialPolicy?.node || activeNodes.value[0]?.id || props.nodes[0]?.id || '')
 
 watch(
   () => props.nodes,
@@ -88,11 +89,19 @@ watch(
 )
 
 // ==================== TAB 1: XRAY CORE CONFIG ====================
+watch(() => props.initialNode, node => {
+  if (node) {
+    selectedNode.value = node
+    tab.value = 'core'
+  }
+})
+
 const managed = ref<ManagedState>()
 const versions = ref<{ revision: number; created_at: string }[]>([])
 const chosenRev = ref<number>(0)
 const lastRev = ref<number>(0)
 const rawText = ref('')
+const loadedText = ref('')
 const doc = ref<ConfigDoc>()
 const origin = ref<{ label: string; document: Record<string, unknown> }>()
 const runningDoc = ref<{ revision: number; document: Record<string, unknown> }>()
@@ -104,7 +113,7 @@ const coreErr = ref('')
 const controlToken = ref('')
 const tokenCopied = ref(false)
 
-const pendingCoreAction = ref<{ action: 'apply' | 'start' | 'stop' | 'restart' | 'control_key'; title: string; detail: string }>()
+const pendingCoreAction = ref<{ action: 'apply' | 'start' | 'stop' | 'restart' | 'control_key'; title: string; detail: string; save?: boolean }>()
 let mgrPoll = 0
 
 const changes = computed(() => {
@@ -112,97 +121,124 @@ const changes = computed(() => {
   return diffEntries(origin.value.document, doc.value.document)
 })
 
+const dirty = computed(() => !chosenRev.value || rawText.value !== loadedText.value || changes.value.length > 0)
+const online = computed(() => managed.value?.enrolled && managed.value.state !== 'offline')
 const hasRiskChanges = computed(() => changes.value.some((c) => c.risk))
 const hasUnsafeChanges = computed(() => changes.value.some((c) => c.unsafe))
 
 const applyDiffEntries = computed(() => {
-  if (!runningDoc.value || !doc.value) return []
-  return diffEntries(runningDoc.value.document, doc.value.document)
+  if (!doc.value) return []
+  if (runningDoc.value && runningDoc.value.revision === managed.value?.applied)
+    return diffEntries(runningDoc.value.document, doc.value.document)
+  return chosenRev.value || changes.value.length ? changes.value : diffEntries({}, doc.value.document)
 })
 
+let nodeEpoch = 0
+watch(selectedNode, () => {
+  nodeEpoch++
+  clearInterval(mgrPoll)
+  managed.value = undefined
+  runningDoc.value = undefined
+  doc.value = undefined
+  origin.value = undefined
+  pendingCoreAction.value = undefined
+  versions.value = []
+  chosenRev.value = lastRev.value = 0
+  loadedText.value = rawText.value = coreNotice.value = coreErr.value = controlToken.value = ''
+  coreBusy.value = false
+}, { flush: 'sync' })
+
 async function runCore(work: () => Promise<unknown>) {
+  if (coreBusy.value || pendingCoreAction.value) return
+  const epoch = nodeEpoch
   coreBusy.value = true
   coreErr.value = ''
   try {
     await work()
   } catch (e) {
+    if (epoch !== nodeEpoch) return
     if (e instanceof ApiError && e.status === 401) emit('expired')
     else coreErr.value = (e as Error).message
   } finally {
-    coreBusy.value = false
+    if (epoch === nodeEpoch) coreBusy.value = false
   }
 }
 
+function setRevision(loaded: ConfigDoc) {
+  doc.value = loaded
+  loadedText.value = rawText.value = loaded.text
+  chosenRev.value = loaded.revision
+  origin.value = { label: `v${loaded.revision}`, document: loaded.document }
+}
+
 async function loadCoreNode() {
-  if (!selectedNode.value) return
-  coreErr.value = ''
-  try {
-    const [m, cfg] = await Promise.all([
-      api<ManagedState>(`nodes/${selectedNode.value}/manager`),
-      api<{ versions: { revision: number; created_at: string }[] }>(`nodes/${selectedNode.value}/configs`).catch(() => ({
-        versions: [],
-      })),
+  const node = selectedNode.value
+  const epoch = nodeEpoch
+  if (!node) return
+  await runCore(async () => {
+    const [manager, configs] = await Promise.allSettled([
+      api<ManagedState>(`nodes/${node}/manager`),
+      api<{ versions: typeof versions.value }>(`nodes/${node}/configs`),
     ])
+    if (epoch !== nodeEpoch) return
+    if (manager.status === 'rejected') throw manager.reason
+    const m = manager.value
     managed.value = m
-    versions.value = cfg.versions || []
-    lastRev.value = versions.value[0]?.revision || 0
-    if (versions.value.length && (!chosenRev.value || !versions.value.some((v) => v.revision === chosenRev.value))) {
-      chosenRev.value = m.applied && versions.value.some((v) => v.revision === m.applied) ? m.applied : versions.value[0].revision
-      await loadRevision(chosenRev.value)
-    } else if (!versions.value.length) {
-      chosenRev.value = 0
-      doc.value = undefined
-      rawText.value = ''
-      origin.value = undefined
-    }
-    if (m.applied && runningDoc.value?.revision !== m.applied) {
-      api<ConfigDoc>(`nodes/${selectedNode.value}/configs?revision=${m.applied}`)
-        .then((d) => {
-          runningDoc.value = { revision: d.revision, document: d.document }
-        })
-        .catch(() => {})
-    }
     syncMgrPoll()
-  } catch (e) {
-    if (e instanceof ApiError && e.status === 401) emit('expired')
-    else coreErr.value = (e as Error).message
-  }
+    // Lifecycle controls remain available even without a configuration vault.
+    if (configs.status === 'rejected') throw configs.reason
+    versions.value = configs.value.versions || []
+    // Refreshing status must not silently rebase an edited draft's If-Match.
+    if (!rawText.value && !doc.value) {
+      lastRev.value = versions.value[0]?.revision || 0
+      const rev = m.applied && versions.value.some(v => v.revision === m.applied) ? m.applied : lastRev.value
+      if (rev) await loadRevision(rev)
+    }
+  })
 }
 
 function syncMgrPoll() {
   clearInterval(mgrPoll)
-  if (tab.value === 'core' && managed.value?.pending) {
-    mgrPoll = window.setInterval(async () => {
-      if (!selectedNode.value || tab.value !== 'core' || document.visibilityState !== 'visible') return
-      try {
-        managed.value = await api<ManagedState>(`nodes/${selectedNode.value}/manager`)
-        if (!managed.value.pending) clearInterval(mgrPoll)
-      } catch {
-        /* ignore */
-      }
-    }, 2500)
-  }
+  if (tab.value !== 'core' || !managed.value?.pending) return
+  const epoch = nodeEpoch
+  mgrPoll = window.setInterval(async () => {
+    if (document.visibilityState !== 'visible' || coreBusy.value || pendingCoreAction.value) return
+    try {
+      const state = await api<ManagedState>(`nodes/${selectedNode.value}/manager`)
+      if (epoch !== nodeEpoch || coreBusy.value || pendingCoreAction.value) return
+      managed.value = state
+      if (!state.pending) clearInterval(mgrPoll)
+    } catch {
+      /* retry next tick */
+    }
+  }, 2500)
 }
 
 async function loadRevision(rev: number) {
-  if (!selectedNode.value || !rev) return
-  await runCore(async () => {
-    const loaded = await api<ConfigDoc>(`nodes/${selectedNode.value}/configs?revision=${rev}`)
-    doc.value = loaded
-    rawText.value = loaded.text
-    chosenRev.value = loaded.revision
-    origin.value = { label: `v${loaded.revision}`, document: loaded.document }
-    coreNotice.value = `已载入配置版本 v${loaded.revision}`
-  })
+  const epoch = nodeEpoch
+  const loaded = await api<ConfigDoc>(`nodes/${selectedNode.value}/configs?revision=${rev}`)
+  if (epoch !== nodeEpoch) return
+  setRevision(loaded)
+  lastRev.value = versions.value[0]?.revision || 0
+  coreNotice.value = `已载入配置版本 v${loaded.revision}`
+}
+
+async function selectRevision(event: Event) {
+  const select = event.target as HTMLSelectElement
+  const revision = Number(select.value)
+  await runCore(() => loadRevision(revision))
+  select.value = String(chosenRev.value)
 }
 
 async function previewDoc(edit?: Edit, save = false): Promise<ConfigDoc> {
+  const epoch = nodeEpoch
   const next = await api<ConfigDoc>(
     `nodes/${selectedNode.value}/configs`,
     { text: rawText.value, edit, save },
     undefined,
     save ? lastRev.value : undefined,
   )
+  if (epoch !== nodeEpoch) throw new Error('目标节点已切换')
   doc.value = next
   rawText.value = next.text
   if (!edit && !save && !origin.value) {
@@ -232,6 +268,7 @@ async function applyStructuredEdit(edit: Edit) {
 
 async function applyEditBatch(edits: Edit[], notice: string) {
   if (!selectedNode.value || !edits.length) return
+  const epoch = nodeEpoch
   const prevText = rawText.value
   const prevDoc = doc.value
   await runCore(async () => {
@@ -241,6 +278,7 @@ async function applyEditBatch(edits: Edit[], notice: string) {
       }
       coreNotice.value = notice || '已更新配置草稿（尚未保存版本）'
     } catch (err) {
+      if (epoch !== nodeEpoch) return
       rawText.value = prevText
       doc.value = prevDoc
       throw err
@@ -249,7 +287,7 @@ async function applyEditBatch(edits: Edit[], notice: string) {
 }
 
 async function initBlankConfig() {
-  if (!selectedNode.value) return
+  if (!selectedNode.value || coreBusy.value || pendingCoreAction.value) return
   const starter = JSON.stringify(
     {
       log: { loglevel: 'warning' },
@@ -275,21 +313,33 @@ async function initBlankConfig() {
   })
 }
 
-async function saveNewVersion() {
-  if (!selectedNode.value) return
-  if (hasUnsafeChanges.value) {
-    coreErr.value = '变更包含超出安全数值范围的整数，请改用 JSON 原文编辑后再保存'
-    return
-  }
+async function saveRevision() {
+  const saved = await previewDoc(undefined, true)
+  setRevision(saved)
+  lastRev.value = saved.revision
+  versions.value.unshift({ revision: saved.revision, created_at: new Date().toISOString() })
+  coreNotice.value = `已加密保存为新版本 v${saved.revision}`
+  emit('changed')
+  return saved.revision
+}
+
+async function prepareSave(apply: boolean) {
+  const epoch = nodeEpoch
   await runCore(async () => {
-    const saved = await previewDoc(undefined, true)
-    lastRev.value = saved.revision
-    chosenRev.value = saved.revision
-    origin.value = { label: `v${saved.revision}`, document: saved.document }
-    coreNotice.value = `已加密保存为新版本 v${saved.revision}`
-    const cfg = await api<{ versions: { revision: number; created_at: string }[] }>(`nodes/${selectedNode.value}/configs`)
-    versions.value = cfg.versions || []
-    emit('changed')
+    if (dirty.value) {
+      if (!rawText.value.trim()) throw new Error('请先粘贴或导入 Xray JSON 配置')
+      // Structured edits can temporarily contain unresolved references.
+      await previewDoc()
+      if (hasUnsafeChanges.value) throw new Error('变更包含超出安全数值范围的整数，请检查 JSON 原文')
+    }
+    if (!apply) return saveRevision()
+    const applied = managed.value?.applied
+    if (applied && runningDoc.value?.revision !== applied) {
+      const running = await api<ConfigDoc>(`nodes/${selectedNode.value}/configs?revision=${applied}`)
+      if (epoch !== nodeEpoch) return
+      runningDoc.value = { revision: applied, document: running.document }
+    }
+    if (tab.value === 'core') askCoreAction('apply')
   })
 }
 
@@ -299,11 +349,13 @@ async function onImportFile(ev: Event) {
   const file = input.files?.[0]
   input.value = ''
   if (!file) return
-  rawText.value = await file.text()
-  origin.value = undefined
+  const epoch = nodeEpoch
   await runCore(async () => {
+    const text = await file.text()
+    if (epoch !== nodeEpoch) return
+    rawText.value = text
     const parsed = await previewDoc()
-    origin.value = { label: `导入文件 (${file.name})`, document: parsed.document }
+    if (!chosenRev.value) origin.value = { label: `导入文件 (${file.name})`, document: parsed.document }
     coreNotice.value = `已导入并校验 ${file.name}`
   })
 }
@@ -312,11 +364,10 @@ function askCoreAction(action: 'apply' | 'start' | 'stop' | 'restart' | 'control
   coreErr.value = ''
   const nodeName = props.nodes.find((n) => n.id === selectedNode.value)?.name || selectedNode.value
   if (action === 'apply') {
-    if (!chosenRev.value) return (coreErr.value = '请先保存或选择一个配置版本')
-    if (changes.value.length > 0) return (coreErr.value = '当前草稿有未保存修改，请先「保存为新版本」再应用')
     pendingCoreAction.value = {
       action,
-      title: `向「${nodeName}」应用配置 v${chosenRev.value}`,
+      save: dirty.value,
+      title: dirty.value ? `保存并应用至「${nodeName}」` : `向「${nodeName}」应用配置 v${chosenRev.value}`,
       detail: '应用会校验并热重启 Xray 核心，可能短暂中断现有连接。若启动失败将自动回滚至原配置。',
     }
   } else if (action === 'control_key') {
@@ -338,26 +389,31 @@ function askCoreAction(action: 'apply' | 'start' | 'stop' | 'restart' | 'control
 async function execCoreAction() {
   const req = pendingCoreAction.value
   if (!req || !selectedNode.value) return
+  const epoch = nodeEpoch
+  const node = selectedNode.value
+  pendingCoreAction.value = undefined
   await runCore(async () => {
+    const revision = req.save ? await saveRevision() : chosenRev.value
+    if (epoch !== nodeEpoch) return
     const res = await api<{ operation_id?: number; outcome?: string; token?: string }>(
-      `nodes/${selectedNode.value}/manager`,
-      {
-        action: req.action,
-        revision: req.action === 'apply' ? chosenRev.value : undefined,
-        confirm: true,
-      },
-    )
-    pendingCoreAction.value = undefined
+      `nodes/${node}/manager`,
+      { action: req.action, revision: req.action === 'apply' ? revision : undefined, confirm: true },
+    ).catch(e => {
+      if (req.save && !(e instanceof ApiError && e.status === 401))
+        throw new Error(`v${revision} 已保存，应用下发失败：${(e as Error).message}`)
+      throw e
+    })
+    if (epoch !== nodeEpoch) return
     if (res.token) {
       controlToken.value = res.token
       tokenCopied.value = false
       coreNotice.value = '已生成新的托管令牌，请立即复制保存'
     } else {
-      coreNotice.value = `已下发操作 #${res.operation_id}（${outcomeLabel[res.outcome || ''] || res.outcome}）`
+      coreNotice.value = (req.save ? `v${revision} 已保存，` : '') + `已下发操作 #${res.operation_id}（${outcomeLabel[res.outcome || ''] || res.outcome}）`
     }
-    await loadCoreNode()
     emit('changed')
   })
+  if (epoch === nodeEpoch && !coreErr.value) await loadCoreNode()
 }
 
 async function copyText(text: string, flag?: { value: boolean }) {
@@ -404,15 +460,14 @@ const policyNode = computed({
   set: (node: string) => { policyNodeId.value = node },
 })
 const userTab = computed(() => tab.value === 'users' || (tab.value === 'access' && accessKind.value === 'user'))
-const userScope = computed({
-  get: () => tab.value === 'users' ? '' : policyNode.value,
-  set: (node: string) => {
-    if (node) policyNode.value = node
-    accessKind.value = 'user'
-    tab.value = node ? 'access' : 'users'
-    accessSearch.value = ''
-  },
-})
+const policyLink = ref<SubjectLink>()
+function openNative(node?: string, subject?: string) {
+  accessKind.value = 'user'
+  accessSearch.value = ''
+  if (node) policyNode.value = node
+  policyLink.value = node && subject ? { node, kind: 'user', subject } : undefined
+  tab.value = 'access'
+}
 
 function openIPPolicies() {
   accessKind.value = 'ip'
@@ -590,6 +645,7 @@ watch(
   (link) => {
     if (!link) return
     tab.value = 'access'
+    policyLink.value = link
     policyNode.value = link.node
     accessKind.value = link.kind
     accessSearch.value = ''
@@ -599,10 +655,14 @@ watch(
 
 watch([tab, selectedNode], () => {
   if (tab.value === 'core') loadCoreNode()
-  else clearInterval(mgrPoll)
+  else {
+    clearInterval(mgrPoll)
+    pendingCoreAction.value = undefined
+    controlToken.value = ''
+  }
 }, { immediate: true })
 
-watch([tab, policyNode, accessKind, accessSearch, () => props.initialPolicy], ([t, , , , link], prev) => {
+watch([tab, policyNode, accessKind, accessSearch, policyLink], ([t, , , , link], prev) => {
   accessItems.value = []
   accessNotice.value = ''
   if (t === 'access') loadAccess(link !== prev[4] ? link : undefined)
@@ -613,7 +673,7 @@ watch(editingSubject, (item) => {
   if (!item) loadAccess()
 })
 
-onBeforeUnmount(() => clearInterval(mgrPoll))
+onBeforeUnmount(() => { nodeEpoch++; clearInterval(mgrPoll) })
 </script>
 
 <template>
@@ -634,14 +694,14 @@ onBeforeUnmount(() => clearInterval(mgrPoll))
       </button>
     </div>
 
-    <select v-if="nodes.length && userTab" v-model="userScope" class="select" aria-label="用户管理范围">
-      <option value="">统一用户</option>
-      <option v-for="n in activeNodes" :key="n.id" :value="n.id">节点限制 · {{ n.name }}</option>
-    </select>
-    <select v-else-if="nodes.length && !standalone && tab === 'access'" v-model="policyNode" class="select" aria-label="策略节点">
+    <div v-if="nodes.length && userTab" class="segmented" role="group" aria-label="用户视图">
+      <button :class="{ active: tab === 'users' }" @click="tab = 'users'">统一用户</button>
+      <button :class="{ active: tab === 'access' }" @click="openNative()">节点原生策略</button>
+    </div>
+    <select v-if="nodes.length && !standalone && tab === 'access'" v-model="policyNode" class="select" aria-label="策略节点">
       <option v-for="n in activeNodes" :key="n.id" :value="n.id">{{ n.name }}</option>
     </select>
-    <select v-else-if="nodes.length && !standalone && tab === 'core'" v-model="selectedNode" class="select" aria-label="目标节点">
+    <select v-else-if="nodes.length && !standalone && tab === 'core'" v-model="selectedNode" :disabled="coreBusy || !!pendingCoreAction" class="select" aria-label="目标节点">
       <option v-for="n in activeNodes.length ? activeNodes : nodes" :key="n.id" :value="n.id">{{ n.name }}</option>
     </select>
   </div>
@@ -687,13 +747,6 @@ onBeforeUnmount(() => clearInterval(mgrPoll))
 
         <template v-if="managed?.enrolled">
           <button
-            class="btn-primary btn-sm"
-            :disabled="coreBusy || !chosenRev || !managed?.enrolled || managed?.state === 'offline'"
-            @click="askCoreAction('apply')"
-          >
-            应用 v{{ chosenRev || '—' }}
-          </button>
-          <button
             class="btn btn-sm"
             :disabled="coreBusy || !managed?.enrolled || managed?.state === 'offline'"
             @click="askCoreAction('restart')"
@@ -718,7 +771,7 @@ onBeforeUnmount(() => clearInterval(mgrPoll))
         <button v-if="!standalone" class="btn-ghost btn-sm" :disabled="coreBusy" @click="askCoreAction('control_key')">
           <KeyRound :size="13" />托管令牌
         </button>
-        <button class="btn-icon" @click="loadCoreNode" aria-label="刷新托管状态">
+        <button class="btn-icon" :disabled="coreBusy" @click="loadCoreNode" aria-label="刷新托管状态">
           <RefreshCw :size="14" />
         </button>
       </div>
@@ -779,17 +832,21 @@ onBeforeUnmount(() => clearInterval(mgrPoll))
 
         <div class="spacer"></div>
 
-        <select v-if="versions.length" v-model.number="chosenRev" class="select" aria-label="配置版本" @change="loadRevision(chosenRev)">
+        <select v-if="versions.length" :value="chosenRev" :disabled="coreBusy" class="select" aria-label="配置版本" @change="selectRevision">
           <option v-for="v in versions" :key="v.revision" :value="v.revision">
             v{{ v.revision }} · {{ new Date(v.created_at).toLocaleDateString('zh-CN') }}
           </option>
         </select>
 
         <input ref="fileInput" type="file" accept=".json,.jsonc,application/json,text/plain" style="display: none" @change="onImportFile" />
-        <button class="btn btn-sm" @click="fileInput?.click()"><Upload :size="13" />导入</button>
+        <button class="btn btn-sm" :disabled="coreBusy" @click="fileInput?.click()"><Upload :size="13" />导入</button>
         <button class="btn btn-sm" :disabled="coreBusy" @click="validateRaw">校验</button>
-        <button class="btn-primary btn-sm" :disabled="coreBusy || hasUnsafeChanges" @click="saveNewVersion">
-          <Save :size="13" />保存新版本
+        <button v-if="dirty" class="btn btn-sm" :disabled="coreBusy" @click="prepareSave(false)">
+          <Save :size="13" />仅保存
+        </button>
+        <button v-if="online" class="btn-primary btn-sm"
+          :disabled="coreBusy || !!managed?.pending || (!dirty && chosenRev === managed?.applied)" @click="prepareSave(true)">
+          {{ dirty ? '保存并应用' : `应用 v${chosenRev}` }}
         </button>
       </div>
 
@@ -825,6 +882,7 @@ onBeforeUnmount(() => clearInterval(mgrPoll))
       <div v-else class="field">
         <textarea
           v-model="rawText"
+          :disabled="coreBusy || !!pendingCoreAction"
           class="textarea"
           style="min-height: 360px"
           aria-label="Xray 配置原文"
@@ -847,7 +905,7 @@ onBeforeUnmount(() => clearInterval(mgrPoll))
         </span>
       </div>
       <div v-if="pendingCoreAction.action === 'apply' && applyDiffEntries.length" class="field">
-        <div class="field-label">对比运行中 v{{ runningDoc?.revision }} 的脱敏变更：{{ diffSummary(applyDiffEntries) }}</div>
+        <div class="field-label">{{ managed?.applied ? `对比运行中 v${managed.applied}` : '草稿' }} 的脱敏变更：{{ diffSummary(applyDiffEntries) }}</div>
         <div class="diff-list">
           <div v-for="(c, i) in applyDiffEntries.slice(0, 10)" :key="i" class="diff-item">
             <span class="tag" :class="c.kind === 'add' ? 'ok' : c.kind === 'remove' ? 'danger' : 'accent'">
@@ -857,6 +915,9 @@ onBeforeUnmount(() => clearInterval(mgrPoll))
           </div>
         </div>
       </div>
+      <p v-else-if="pendingCoreAction.action === 'apply'" class="field-hint">
+        {{ managed?.applied ? '与运行配置无结构差异' : '暂无运行版本可供对比' }}
+      </p>
       <template #footer>
         <button class="btn" @click="pendingCoreAction = undefined">取消</button>
         <button class="btn-primary" :disabled="coreBusy" @click="execCoreAction">
@@ -873,6 +934,7 @@ onBeforeUnmount(() => clearInterval(mgrPoll))
       :standalone="standalone"
       @expired="emit('expired')"
       @changed="emit('changed')"
+      @open-binding="openNative"
       @open-sub-for-user="openSubForUser"
       @open-traffic="emit('openTraffic', $event)"
     />

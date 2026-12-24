@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
-import { Check, Copy, Activity } from '@lucide/vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { Check, Copy } from '@lucide/vue'
 import ModalDrawer from './ModalDrawer.vue'
 import {
   api,
@@ -23,7 +23,8 @@ const name = ref('')
 const token = ref('')
 const busy = ref(false)
 const copied = ref(false)
-const heartbeat = ref('')
+const issuedNode = ref('')
+const reported = ref(false)
 const error = ref('')
 
 const titleMap = {
@@ -38,13 +39,16 @@ async function submit() {
   try {
     if (props.action === 'create') {
       const res = await api<{ id: string; token: string }>('nodes', { name: name.value.trim() })
+      issuedNode.value = res.id
       token.value = res.token
       emit('done')
     } else if (props.node) {
       const res = await api<{ token: string }>(`nodes/${props.node.id}/${props.action}`, {})
       emit('done')
-      if (props.action === 'rotate') token.value = res.token
-      else emit('close')
+      if (props.action === 'rotate') {
+        issuedNode.value = props.node.id
+        token.value = res.token
+      } else emit('close')
     }
   } catch (e) {
     if ((e as { status?: number }).status === 401) emit('expired')
@@ -64,21 +68,31 @@ async function copyToken() {
   }
 }
 
-async function verifyHeartbeat() {
-  heartbeat.value = ''
-  error.value = ''
-  try {
-    await api(
-      'reports',
-      { report_id: crypto.randomUUID(), uplink_bytes: 0, downlink_bytes: 0, active_connections: 0 },
-      token.value,
-    )
-    heartbeat.value = '心跳验证成功，令牌可正常上报'
-    emit('done')
-  } catch (e) {
-    error.value = (e as Error).message
+watch(issuedNode, (id, _, onCleanup) => {
+  const baseline = props.node?.last_seen
+  let active = true
+  let timer = 0
+  async function poll() {
+    try {
+      const { nodes } = await api<{ nodes: NodeInfo[] }>('overview')
+      if (!active) return
+      const current = nodes.find(n => n.id === id)
+      if (current?.online && (!baseline || (current.last_seen && Date.parse(current.last_seen) > Date.parse(baseline)))) {
+        reported.value = true
+        emit('done')
+        return
+      }
+    } catch (e) {
+      if (active && (e as { status?: number }).status === 401) return emit('expired')
+    }
+    if (active) timer = window.setTimeout(poll, 3000)
   }
-}
+  timer = window.setTimeout(poll, 3000)
+  onCleanup(() => {
+    active = false
+    clearTimeout(timer)
+  })
+})
 
 /* ---------- 一键脚本接入 ---------- */
 
@@ -325,14 +339,13 @@ onBeforeUnmount(stopWatching)
 
 <template>
   <ModalDrawer :title="titleMap[action]" :subtitle="node?.name" @close="emit('close')">
-    <!-- 令牌结果：rotate / revoke / create-手动模式，保持原实现 -->
+    <!-- 令牌结果：rotate / revoke / create-手动模式 -->
     <template v-if="token && (action !== 'create' || createMode === 'manual')">
       <div class="banner warn">此令牌仅展示一次，请妥善保存到节点的私密凭据文件；复制后请及时清空剪贴板。</div>
       <div class="token-box mono">{{ token }}</div>
-      <div v-if="heartbeat" class="banner ok">{{ heartbeat }}</div>
+      <div role="status" :class="['banner', { ok: reported }]">{{ reported ? '节点已上报上线' : '等待真实节点上报…' }}</div>
       <div v-if="error" class="banner danger">{{ error }}</div>
       <div class="dialog-foot">
-        <button class="btn" @click="verifyHeartbeat"><Activity :size="14" />验证心跳</button>
         <button class="btn" @click="copyToken">
           <Check v-if="copied" :size="14" /><Copy v-else :size="14" />
           {{ copied ? '已复制' : '复制令牌' }}

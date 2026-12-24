@@ -1,7 +1,7 @@
 // Run only against an ephemeral stack created by scripts/docker-smoke.sh.
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
-import { randomBytes } from 'node:crypto'
+import { randomBytes, randomUUID } from 'node:crypto'
 import { chromium } from 'playwright-core'
 
 const address = process.argv[2]
@@ -32,7 +32,7 @@ try {
       if (process.env.NEXUS_TEST_SHOTS)
         await page.screenshot({
           path: process.env.NEXUS_TEST_SHOTS + '/' + stage + '-' + width + '.png',
-          mask: [page.locator('.cmd-box, input[type="password"], code, textarea')],
+          mask: [page.locator('.cmd-box, .qr-svg, .token-box, input[type="password"], code, textarea')],
           fullPage: true,
         })
     }
@@ -192,7 +192,10 @@ try {
     await page.getByLabel('更新周期').waitFor()
     await sourceSettings.click()
     await page.getByRole('button', { name: '保存并加载' }).click()
-    await page.getByText(/规则已生效/).waitFor()
+    await page.getByText(/规则已生效/).waitFor({ timeout: 15000 }).catch(async error => {
+      console.warn('分类规则保存失败', await page.locator('.banner.danger').allTextContents())
+      throw error
+    })
     await fits('rules')
     await page.getByRole('tab', { name: '多维分析' }).click()
     await splitChip.click()
@@ -362,23 +365,34 @@ try {
     const card = page.locator('article.node-card').filter({ hasText: name })
     await card.waitFor()
     const nodeDetails = card.locator('summary').filter({ hasText: '详情与管理' })
-    assert.ok(!await card.getByRole('button', { name: '角色', exact: true }).isVisible())
-    await nodeDetails.click()
-    await card.getByRole('button', { name: '角色', exact: true }).click()
-    await page.locator('.role-opt').filter({ hasText: '纯入口' }).click()
-    await page.getByRole('button', { name: '确认保存角色' }).click()
-    await card.locator('.tag').filter({ hasText: '入口' }).waitFor()
-
+    const settings = card.getByRole('button', { name: '节点设置' })
+    const saveSettings = page.getByRole('button', { name: '保存节点设置' })
+    const planToggle = page.getByLabel('启用 VPS 流量套餐')
     const pubHost = `edge-${width}.example.com`
-    await card.getByRole('button', { name: '对外地址', exact: true }).click()
+    const settingsWrites = []
+    page.on('request', req => {
+      if (req.method() === 'POST' && req.url().includes('/nodes/' + id + '/') && /\/(fleet|plan)$/.test(req.url()))
+        settingsWrites.push(req.postDataJSON())
+    })
+    await settings.click()
+    assert.ok(await saveSettings.isDisabled())
+    await page.locator('.role-opt').filter({ hasText: '纯入口' }).click()
     await page.getByLabel(/域名或公网 IP/).fill(pubHost)
-    await page.getByRole('button', { name: '保存对外地址' }).click()
-    await card.locator('.tag').filter({ hasText: pubHost }).waitFor()
-
-    await card.getByRole('button', { name: '套餐' }).click()
+    await planToggle.check()
     await page.getByLabel('流量额度 (GB)').fill('2000')
     await page.getByLabel('每月重置日 (1–31)').fill('31')
-    await page.getByRole('button', { name: '保存套餐' }).click()
+    // Simulate a lost plan request after role and host succeeded. Retry only the failed section.
+    await page.route(origin + `/api/v1/nodes/${id}/plan`, route => route.abort(), { times: 1 })
+    await saveSettings.click()
+    await page.getByRole('dialog').getByText(/流量套餐：无法连接/).waitFor()
+    await page.getByRole('dialog').getByText('节点角色已保存').waitFor()
+    await saveSettings.click()
+    await page.getByRole('dialog').waitFor({ state: 'detached' })
+    assert.equal(settingsWrites.length, 4)
+    assert.deepEqual(settingsWrites[2], settingsWrites[3])
+    await card.locator('.tag').filter({ hasText: '入口' }).waitFor()
+    await nodeDetails.click()
+    await card.locator('.tag').filter({ hasText: pubHost }).waitFor()
     await card.getByText('账期预测').waitFor()
     await card.locator('.plan-brief').getByText(/3.04 MB/).waitFor()
     assert.equal(await card.getByText(/3.04 MB/).count(), 1)
@@ -387,11 +401,39 @@ try {
     await card.getByText('采样不完整', { exact: true }).waitFor()
     await fits('nodes')
 
-    await page.getByRole('button', { name: '批量托管控制' }).click()
-    const verSel = page.getByLabel(`${name} 配置版本`)
-    await verSel.waitFor()
-    assert.equal(await verSel.inputValue(), '0')
-    await page.getByRole('button', { name: '关闭' }).click()
+    await settings.click()
+    assert.equal(await page.locator('#plan-reset-day').inputValue(), '31')
+    await planToggle.uncheck()
+    assert.ok(await saveSettings.isDisabled())
+    await page.getByLabel(/确认清除现有套餐/).check()
+    await saveSettings.click()
+    await page.getByRole('dialog').waitFor({ state: 'detached' })
+    assert.deepEqual(settingsWrites.slice(4), [null])
+    assert.equal(await page.getByText('批量托管控制').count(), 0)
+    await card.getByRole('button', { name: 'Xray 配置' }).click()
+    assert.equal(await page.getByLabel('目标节点').inputValue(), id)
+    assert.equal(await page.getByRole('tab', { name: 'Xray 配置' }).getAttribute('aria-selected'), 'true')
+    await nav('节点')
+
+    // A real reporter updates the manual token dialog. The page never sends reports.
+    let browserReports = 0
+    page.on('request', req => { if (req.url().endsWith('/reports')) browserReports++ })
+    await page.getByRole('button', { name: '添加节点' }).click()
+    await page.getByRole('button', { name: '手动创建节点' }).click()
+    await page.getByRole('dialog').getByLabel('节点名称').fill('manual-' + width)
+    const manualCreated = page.waitForResponse(r => r.url().endsWith('/api/v1/nodes') && r.request().method() === 'POST')
+    await page.getByRole('button', { name: '创建并生成令牌' }).click()
+    const manual = await (await manualCreated).json()
+    await page.getByText('等待真实节点上报…').waitFor()
+    assert.equal(await page.getByText('验证心跳').count(), 0)
+    const report = await page.request.post(origin + '/api/v1/reports', {
+      headers: { Authorization: 'Bearer ' + manual.token },
+      data: { report_id: randomUUID(), uplink_bytes: 10, downlink_bytes: 12, active_connections: 1 },
+    })
+    assert.equal(report.status(), 200)
+    await page.getByText('节点已上报上线').waitFor()
+    assert.equal(browserReports, 0)
+    await page.getByRole('button', { name: '完成' }).click()
 
     // 3b. One-click GitHub installer modal, one-click command copy & live auto-discovery
     const autoName = '自动发现-' + width + '-' + randomBytes(2).toString('hex')
@@ -453,7 +495,8 @@ try {
     await nav('配置')
     await page.getByLabel('目标节点').selectOption(id)
     await page.getByRole('tab', { name: '用户管理' }).click()
-    await page.getByLabel('用户管理范围').selectOption(id)
+    await page.getByRole('button', { name: '节点原生策略' }).click()
+    await page.getByLabel('策略节点').selectOption(id)
     const policyRow = page.locator('.subject-row').filter({ hasText: '小林' })
     await policyRow.waitFor()
     await page.locator('.subject-row').filter({ hasText: 'bbbb…bbbb' }).waitFor()
@@ -503,10 +546,22 @@ try {
     assert.ok(!diffText.includes('31235'))
 
     // Save v1 & confirm big-int preserved in raw JSON
-    await page.getByRole('button', { name: '保存新版本' }).click()
+    await page.getByRole('button', { name: '仅保存' }).click()
     await page.getByText(/已加密保存为新版本 v1/).waitFor()
     await fits('config')
     await page.getByRole('button', { name: 'JSON 原文', exact: true }).click()
+    assert.equal(await page.getByLabel('Xray 配置原文').inputValue(), source.replace('31234', '31235'))
+
+    const otherConfig = await page.request.post(origin + `/api/v1/nodes/${manual.id}/configs`, {
+      headers: { 'X-Nexus-Request': 'console', 'If-Match': '"0"' },
+      data: { text: '{"inbounds":[],"outbounds":[{"protocol":"freedom","tag":"other-node"}]}', save: true },
+    })
+    assert.ok(otherConfig.ok())
+    await page.getByLabel('目标节点').selectOption(manual.id)
+    await page.getByText(/已载入配置版本 v1/).waitFor()
+    assert.ok((await page.getByLabel('Xray 配置原文').inputValue()).includes('other-node'))
+    await page.getByLabel('目标节点').selectOption(id)
+    await page.getByText(/已载入配置版本 v1/).waitFor()
     assert.equal(await page.getByLabel('Xray 配置原文').inputValue(), source.replace('31234', '31235'))
 
     // All additions now use the canvas. DNS and client inserts still use the structured editor.
@@ -567,13 +622,6 @@ try {
     const canvasDiff = await page.locator('details.fold').innerText()
     assert.ok(canvasDiff.includes('出站') && canvasDiff.includes('路由'), 'redacted diff missing canvas edits')
     assert.ok(!canvasDiff.includes('sample-user-1'))
-    await page.getByRole('button', { name: '保存新版本' }).click()
-    await page.getByText(/已加密保存为新版本 v2/).waitFor()
-    await page.locator('.io-right').filter({ hasText: 'relay-jp' }).locator('button[title="解除链式转发"]').click()
-    const unlinkDiff = await page.locator('details.fold').innerText()
-    assert.ok(unlinkDiff.includes('链式前置出站'), 'redacted diff missing dialerProxy label on existing outbound')
-    await fits('canvas')
-
     // Simulate managed node confirming v2 + reporting client pseudonym binding
     const ctrlRes = await page.request.post(origin + `/api/v1/nodes/${id}/manager`, {
       headers: { 'X-Nexus-Request': 'console' },
@@ -586,12 +634,31 @@ try {
       data: { id: 0, result: '', state: 'running', version: '26.6.27', fingerprint: 'b'.repeat(64), uptime: 12 },
     })
     assert.equal(beat1.status(), 200)
-    const applyRes = await page.request.post(origin + `/api/v1/nodes/${id}/manager`, {
-      headers: { 'X-Nexus-Request': 'console' },
-      data: { action: 'apply', revision: 2, confirm: true },
-    })
+    await page.getByLabel('刷新托管状态').click()
+    await page.getByRole('button', { name: '保存并应用' }).waitFor()
+    await page.getByRole('button', { name: 'JSON 原文', exact: true }).click()
+    const raw = page.getByLabel('Xray 配置原文')
+    await raw.fill((await raw.inputValue()).replace('31235', '31236'))
+    await page.getByRole('button', { name: '保存并应用' }).click()
+    const confirmation = page.getByRole('dialog')
+    await confirmation.getByText(/自动回滚/).waitFor()
+    await confirmation.getByText(/端口/).first().waitFor()
+    assert.ok(!/fixture-only|sample-user-1|31236/.test(await confirmation.innerText()))
+    const saving = page.waitForRequest(r => r.url().endsWith('/configs') && r.method() === 'POST' && r.postDataJSON().save)
+    const applying = page.waitForResponse(r => r.url().endsWith('/manager') && r.request().method() === 'POST')
+    await confirmation.getByRole('button', { name: '确认执行' }).click()
+    assert.equal((await saving).headers()['if-match'], '"1"')
+    const applyRes = await applying
     assert.equal(applyRes.status(), 202)
+    assert.equal(applyRes.request().postDataJSON().revision, 2)
     const { operation_id: applyOpId } = await applyRes.json()
+    await page.getByText(/v2 已保存，已下发操作/).waitFor()
+    await page.getByRole('button', { name: '可视化连线' }).click()
+    await page.locator('.io-right').filter({ hasText: 'relay-jp' }).locator('button[title="解除链式转发"]').click()
+    const unlinkDiff = await page.locator('details.fold').innerText()
+    assert.ok(unlinkDiff.includes('链式前置出站'), 'redacted diff missing dialerProxy label on existing outbound')
+    await fits('canvas')
+
     const beat2 = await page.request.post(origin + '/api/v2/control', {
       headers: { Authorization: 'Bearer ' + ctrlToken },
       data: {
@@ -614,13 +681,19 @@ try {
     })
     assert.equal(beat2.status(), 200)
 
+    await page.getByLabel('配置版本').selectOption('1')
+    await page.getByRole('button', { name: '应用 v1', exact: true }).waitFor()
+    await page.getByLabel('配置版本').selectOption('2')
+    await page.getByRole('button', { name: '应用 v2', exact: true }).waitFor()
+
     // Pre-traffic supervisor client binding immediately visible in Access tab
     await page.getByRole('tab', { name: '用户管理' }).click()
-    await page.getByLabel('用户管理范围').selectOption(id)
+    await page.getByRole('button', { name: '节点原生策略' }).click()
+    await page.getByLabel('策略节点').selectOption(id)
     await page.locator('.subject-row').filter({ hasText: 'pre-traffic@example.com' }).waitFor()
 
     // Unified Users tab: create user, sync to node inbound, toggle & verify no credential leak
-    await page.getByLabel('用户管理范围').selectOption('')
+    await page.getByRole('button', { name: '统一用户', exact: true }).click()
     const uname = 'user-' + width + '-' + randomBytes(2).toString('hex')
     await page.getByRole('button', { name: '新建用户' }).click()
     await page.locator('.pick-row').filter({ hasText: 'fixture-sub' }).first().waitFor()
@@ -672,18 +745,25 @@ try {
     }
 
     // Subscriptions tab: unified routing, dynamic cross-node subscription, QR, multi-format fetch & legacy share links
-    await page.getByRole('tab', { name: '订阅分发' }).click()
+    await userCard.getByRole('button', { name: '订阅', exact: true }).click()
+    await page.getByText('绑定用户：' + uname).waitFor()
+    assert.equal(await page.locator('#ds-user, #ds-fp, #ds-sort, #ds-interval, #ds-tpl').count(), 0)
     assert.equal(await page.getByRole('button', { name: /分流模板/ }).count(), 0)
     assert.equal(await page.getByText('分流与更新说明').count(), 0)
-    // Issue dynamic subscription bound to unified user
-    await page.getByRole('button', { name: '新建动态订阅' }).click()
-    assert.equal(await page.locator('#ds-tpl').count(), 0)
+    assert.equal(await page.getByText('预览节点').count(), 0)
+    assert.equal(await page.locator('#ds-name').inputValue(), uname)
     const subTitle = '动态订阅-' + width
     await page.getByLabel('订阅名称 *').fill(subTitle)
-    const userOpt = await page.locator('#ds-user option').filter({ hasText: uname }).getAttribute('value')
-    assert.ok(userOpt, 'missing created unified user option')
-    await page.locator('#ds-user').selectOption(userOpt)
-    await page.getByRole('button', { name: '预览节点' }).click()
+    await page.locator('#ds-days').fill('90')
+    await page.getByText(/将下发/).waitFor()
+    const updatedPreview = page.waitForRequest(r => r.url().endsWith('/subscriptions') && r.method() === 'POST'
+      && r.postDataJSON().action === 'preview' && r.postDataJSON().target === 'singbox' && r.postDataJSON().options.exclude === 'unused')
+    await page.locator('#ds-target').selectOption('singbox')
+    await page.locator('#ds-exc').fill('unused')
+    await updatedPreview
+    await page.locator('.preview-box strong').filter({ hasText: 'singbox' }).waitFor()
+    await page.locator('#ds-exc').fill('')
+    await page.locator('#ds-target').selectOption('auto')
     await page.getByText(/将下发/).waitFor()
     await page.getByRole('button', { name: '签发动态订阅' }).click()
     const qrDialog = page.locator('.qr-dialog-body')
@@ -722,6 +802,44 @@ try {
     const xrayJson = await xrayRes.json()
     assert.ok(Array.isArray(xrayJson.outbounds) && xrayJson.outbounds.length >= 2, 'invalid Xray JSON')
 
+    const getSubscription = async () => (await (await page.request.get(origin + '/api/v1/subscriptions')).json())
+      .subscriptions.find(s => s.name === subTitle)
+    const createdSub = await getSubscription()
+    assert.equal(createdSub.options.allow_portal, false)
+    const legacyOptions = { ...createdSub.options, allow_portal: true, udp: false, emoji: false, fingerprint: 'ios', sort: 'name', update_interval: 12 }
+    const legacy = await page.request.post(origin + '/api/v1/subscriptions', {
+      headers: { 'X-Nexus-Request': 'console' },
+      data: { action: 'update', id: createdSub.id, user_id: createdSub.user_id, name: subTitle, options: legacyOptions, days: 0 },
+    })
+    assert.ok(legacy.ok())
+    await page.getByRole('tab', { name: '用户管理' }).click()
+    await userMore.click()
+    await userCard.getByTitle('编辑节点原生策略').filter({ hasText: name }).click()
+    await page.getByRole('dialog').getByText(/节点限制/).waitFor()
+    assert.equal(await page.getByLabel('策略节点').inputValue(), id)
+    await page.getByRole('dialog').getByRole('button', { name: '取消' }).click()
+    await page.getByRole('button', { name: '统一用户', exact: true }).click()
+    await userCard.getByRole('button', { name: /订阅.*1/ }).click()
+    await page.getByText('用户：' + uname, { exact: true }).waitFor()
+    await page.getByRole('button', { name: '为 ' + uname + ' 新建订阅' }).waitFor()
+    const subRow = page.locator('.sub-row').filter({ hasText: subTitle })
+    await subRow.waitFor()
+    assert.equal(await page.getByRole('dialog').count(), 0)
+    await subRow.getByRole('button', { name: '编辑' }).click()
+    const expiry = page.getByLabel('到期方式')
+    assert.equal(await expiry.locator('option:checked').innerText(), '保持原到期日')
+    await expiry.selectOption({ label: '重新设置有效天数' })
+    assert.equal(await page.locator('#ds-days').getAttribute('min'), '1')
+    await page.locator('#ds-days').fill('0')
+    await page.getByRole('button', { name: '保存修改' }).click()
+    await page.getByText('有效天数须为 1–3650 的整数').waitFor()
+    await expiry.selectOption({ label: '保持原到期日' })
+    await page.getByRole('button', { name: '保存修改' }).click()
+    await page.getByText(/原订阅链接保持不变/).waitFor()
+    const edited = await getSubscription()
+    assert.deepEqual(edited.options, legacyOptions)
+    assert.equal(edited.expires_at, createdSub.expires_at)
+    await page.getByRole('button', { name: '清除筛选' }).click()
     const portalRes = await page.request.get(origin + subPath, {
       headers: { Accept: 'text/html', 'User-Agent': 'Mozilla/5.0' },
     })
@@ -762,15 +880,44 @@ try {
     await fits('subs')
 
     // Rotate & revoke dynamic subscription and confirm old/revoked tokens return 404
-    const subRow = page.locator('.sub-row').filter({ hasText: subTitle })
-    await subRow.getByRole('button', { name: '轮换/扫码' }).click()
+    await subRow.getByRole('button', { name: '重置地址' }).click()
+    await page.getByText(/所有客户端的旧订阅地址将立即失效/).waitFor()
+    await page.getByRole('dialog').getByRole('button', { name: '取消' }).click()
+    assert.equal((await page.request.get(origin + subPath)).status(), 200)
+    await subRow.getByRole('button', { name: '重置地址' }).click()
+    await page.getByRole('button', { name: '确认重置地址' }).click()
     const rotatedUrl = (await page.locator('.qr-dialog-body code').innerText()).trim()
     await page.getByRole('button', { name: '我已妥善保存' }).click()
     assert.equal((await page.request.get(origin + subPath)).status(), 404)
     assert.equal((await page.request.get(origin + new URL(rotatedUrl).pathname)).status(), 200)
     await subRow.getByRole('button', { name: '撤销' }).click()
+    await page.getByRole('dialog').getByText(/操作不可恢复/).waitFor()
+    assert.equal((await page.request.get(origin + new URL(rotatedUrl).pathname)).status(), 200)
+    await page.getByRole('button', { name: '确认撤销' }).click()
     await subRow.waitFor({ state: 'detached' })
     assert.equal((await page.request.get(origin + new URL(rotatedUrl).pathname)).status(), 404)
+
+    // A failed dispatch must leave the newly encrypted revision ready for retry.
+    const active = await page.request.post(origin + '/api/v2/control', {
+      headers: { Authorization: 'Bearer ' + ctrlToken },
+      data: { id: 0, result: '', state: 'running', version: '26.6.27', fingerprint: 'd'.repeat(64), uptime: 40 },
+    })
+    assert.equal(active.status(), 200)
+    await page.getByRole('tab', { name: 'Xray 配置' }).click()
+    await page.getByText('运行 v3', { exact: true }).waitFor()
+    await page.getByLabel('配置版本').selectOption('3')
+    await page.getByRole('button', { name: 'JSON 原文', exact: true }).click()
+    await page.getByRole('button', { name: '应用 v3', exact: true }).waitFor()
+    await raw.fill((await raw.inputValue()).replace('31236', '31237'))
+    await page.getByRole('button', { name: '保存并应用' }).click()
+    await confirmation.getByText(/对比运行中 v3/).waitFor()
+    await page.route(origin + `/api/v1/nodes/${id}/manager`, route => route.abort(), { times: 1 })
+    await confirmation.getByRole('button', { name: '确认执行' }).click()
+    await page.getByText(/v4 已保存，应用下发失败/).waitFor()
+    await page.getByRole('button', { name: '应用 v4', exact: true }).waitFor()
+    await raw.fill((await raw.inputValue()).replace('31237', '31238'))
+    await page.getByRole('button', { name: '仅保存' }).click()
+    await page.getByText(/已加密保存为新版本 v5/).waitFor()
 
     // A user's usage row opens analysis filtered by that user.
     await page.getByRole('tab', { name: '用户管理' }).click()
@@ -787,6 +934,13 @@ try {
     await fits('alerts')
 
     await page.getByRole('tab', { name: '安全与证书' }).click()
+    await page.getByRole('button', { name: '开启两步验证' }).click()
+    const totp = page.getByRole('dialog')
+    await totp.locator('input[type=password]').fill(password)
+    await totp.getByRole('button', { name: '验证密码并生成密钥' }).click()
+    await totp.getByRole('img', { name: '两步验证二维码' }).waitFor()
+    assert.ok(/^[A-Z2-7]+$/.test(await totp.locator('code').innerText()))
+    await totp.getByRole('button', { name: '关闭', exact: true }).click()
     await page.getByRole('button', { name: '新建令牌' }).click()
     await page.getByLabel('令牌名称').fill('test-' + name)
     await page.getByLabel('管理员密码确认').fill(password)

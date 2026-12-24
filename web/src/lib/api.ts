@@ -477,16 +477,16 @@ export class ApiError extends Error {
   }
 }
 
-export async function api<T>(path: string, body?: object, token?: string, version?: number): Promise<T> {
+export async function api<T>(path: string, body?: object | null, token?: string, version?: number): Promise<T> {
   const headers: Record<string, string> = { 'X-Nexus-Request': 'console' }
   if (version !== undefined) headers['If-Match'] = '"' + version + '"'
-  if (body) headers['Content-Type'] = 'application/json'
+  if (body !== undefined) headers['Content-Type'] = 'application/json'
   if (token) headers.Authorization = 'Bearer ' + token
   const res = await fetch('/api/v1/' + path, {
-    method: body ? 'POST' : 'GET',
+    method: body !== undefined ? 'POST' : 'GET',
     headers,
     credentials: token ? 'omit' : 'same-origin',
-    body: body ? JSON.stringify(body) : undefined,
+    body: JSON.stringify(body),
     signal: AbortSignal.timeout(12000),
   }).catch(() => {
     throw new ApiError(0, '无法连接管理服务，请稍后重试')

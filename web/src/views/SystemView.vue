@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import QrCode from '../components/QrCode.vue'
 import { computed, ref, watch } from 'vue'
 import {
   Bell,
@@ -235,12 +236,14 @@ async function loadSecurity() {
   }
 }
 
+let totpRequest = 0
 async function beginTotp() {
+  const request = ++totpRequest
   secBusy.value = true
   secErr.value = ''
   try {
     const res = await api<{ secret: string }>('security', { action: 'begin', password: secPassword.value })
-    totpSecret.value = res.secret
+    if (request === totpRequest) totpSecret.value = res.secret
   } catch (e) {
     secErr.value = (e as Error).message
   } finally {
@@ -249,6 +252,7 @@ async function beginTotp() {
 }
 
 function closeTotp() {
+  totpRequest++
   totpModal.value = null
   secPassword.value = ''
   totpSecret.value = ''
@@ -697,8 +701,10 @@ watch(
           </button>
         </div>
         <template v-else>
-          <div class="banner ok" style="flex-direction: column; align-items: flex-start">
-            <span class="field-label">请在验证器 App 添加以下 Base32 密钥：</span>
+          <div class="banner ok" style="flex-direction: column; align-items: center">
+            <span>请用验证器 App 扫码</span>
+            <QrCode :value="`otpauth://totp/Xray%20Nexus:admin?secret=${encodeURIComponent(totpSecret)}&issuer=Xray%20Nexus`" label="两步验证二维码" />
+            <span class="field-label">或手动输入 Base32 密钥</span>
             <code class="mono" style="font-size: 14px; word-break: break-all">{{ totpSecret }}</code>
           </div>
           <div class="field">

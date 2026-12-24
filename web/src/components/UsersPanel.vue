@@ -36,6 +36,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   expired: []
   changed: []
+  openBinding: [node: string, subject: string]
   openSubForUser: [user: UnifiedUser]
   openTraffic: [handoff: RangeHandoff]
 }>()
@@ -377,7 +378,7 @@ async function confirmDelete() {
             <span v-if="u.tags" class="tag">{{ u.tags }}</span>
           </div>
           <div class="toolbar">
-            <button class="btn btn-sm" :disabled="actionBusy === u.id" @click="emit('openSubForUser', u)" title="为该用户创建订阅">
+            <button class="btn btn-sm" :disabled="actionBusy === u.id" @click="emit('openSubForUser', u)" :title="u.subscription_count ? '管理该用户的订阅' : '为该用户创建订阅'">
               <Link2 :size="13" />订阅{{ u.subscription_count ? ` (${u.subscription_count})` : '' }}
             </button>
             <button class="btn btn-sm" :disabled="actionBusy === u.id" @click="openEdit(u)" title="编辑用户">
@@ -419,10 +420,12 @@ async function confirmDelete() {
           <div class="disclosure-body">
             <!-- Bound Inbounds -->
             <div v-if="u.bindings?.length" class="pills">
-              <span v-for="b in u.bindings" :key="`${b.node_id}-${b.inbound_tag}`" class="tag mono">
+              <button v-for="b in u.bindings" :key="`${b.node_id}-${b.inbound_tag}`" class="tag mono"
+                :disabled="!b.pseudonym" :title="b.pseudonym ? '编辑节点原生策略' : '等待节点上报'"
+                @click="b.pseudonym && emit('openBinding', b.node_id, b.pseudonym)">
                 <CheckCircle2 v-if="b.pseudonym" :size="11" style="color: var(--ok)" />
                 {{ b.node_name }} · {{ b.inbound_tag }}<template v-if="b.protocol"> ({{ b.protocol }})</template>
-              </span>
+              </button>
             </div>
 
             <!-- Quick Footer Actions -->

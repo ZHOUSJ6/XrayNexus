@@ -53,6 +53,7 @@ const alertBadge = ref(0)
 const trafficInitTab = ref<'analysis' | 'live' | 'rules'>('analysis')
 const trafficHandoff = ref<RangeHandoff>()
 const configInitTab = ref<'core' | 'users' | 'access' | 'subs'>('core')
+const configNode = ref<string>()
 const configPolicyLink = ref<SubjectLink>()
 
 // Node token modal state
@@ -118,6 +119,7 @@ function selectTab(t: NavTab) {
     trafficInitTab.value = 'analysis'
   }
   if (t !== 'config') {
+    configNode.value = undefined
     configPolicyLink.value = undefined
     configInitTab.value = 'core'
   }
@@ -134,6 +136,13 @@ function openLive() {
   trafficInitTab.value = 'live'
   trafficHandoff.value = { node: selectedNode.value || undefined }
   selectTab('traffic')
+}
+
+function openConfig(node: string) {
+  configNode.value = node
+  configPolicyLink.value = undefined
+  configInitTab.value = 'core'
+  selectTab('config')
 }
 
 function openPolicy(link: SubjectLink) {
@@ -280,6 +289,7 @@ onBeforeUnmount(() => {
           :standalone="standalone"
           @changed="loadOverview(true)"
           @expired="emit('signedOut')"
+          @open-config="openConfig"
           @create-node="openNodeModal('create')"
           @rotate-node="openNodeModal('rotate', $event)"
           @revoke-node="openNodeModal('revoke', $event)"
@@ -291,6 +301,7 @@ onBeforeUnmount(() => {
           :nodes="data.nodes"
           :standalone="standalone"
           :initial-tab="configInitTab"
+          :initial-node="configNode"
           :initial-policy="configPolicyLink"
           @changed="loadOverview(true)"
           @open-traffic="openTraffic"
