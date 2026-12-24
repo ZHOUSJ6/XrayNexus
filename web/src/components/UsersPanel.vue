@@ -63,6 +63,13 @@ function usagePct(u: UnifiedUser): number {
   return Math.min(100, (u.used / u.quota) * 100)
 }
 
+const appliedByNode = computed(() => new Map(nodeInbounds.value.map((n) => [n.node_id, n.applied || 0])))
+
+function needsSync(u: UnifiedUser): boolean {
+  if (!u.bindings?.length) return false
+  return u.bindings.some((b) => !b.pseudonym || !b.synced_revision || (appliedByNode.value.get(b.node_id) ?? 0) < b.synced_revision)
+}
+
 const filteredUsers = computed(() => {
   const q = search.value.trim().toLowerCase()
   return users.value.filter((u) => {
@@ -99,55 +106,62 @@ watch(
 // ==================== CREATE / EDIT DRAWER ====================
 const drawerOpen = ref(false)
 const editId = ref('')
+const origName = ref('')
+const origEmail = ref('')
+const origTags = ref('')
+const origEnabled = ref(true)
+const origFlow = ref('')
+const origTargetsKey = ref('')
 const fName = ref('')
-const fEmail = ref('')
 const fNote = ref('')
-const fTags = ref('')
-const fEnabled = ref(true)
 const fUuid = ref('')
 const fPassword = ref('')
 const fFlow = ref('xtls-rprx-vision')
 const limits = ref(userLimitDraft())
 const fTargets = ref<string[]>([])
-const fSyncConfig = ref(true)
-const fApply = ref(true)
 const saveBusy = ref(false)
 const saveErr = ref('')
 const keygenBusy = ref(false)
 
+function targetsKey(list: string[]): string {
+  return [...list].sort().join('\n')
+}
+
 async function openCreate() {
   if (!nodeInbounds.value.length) await loadUsers()
   editId.value = ''
+  origName.value = ''
+  origEmail.value = ''
+  origTags.value = ''
+  origEnabled.value = true
+  origFlow.value = ''
+  origTargetsKey.value = ''
   fName.value = ''
-  fEmail.value = ''
   fNote.value = ''
-  fTags.value = ''
-  fEnabled.value = true
   fUuid.value = ''
   fPassword.value = ''
   fFlow.value = 'xtls-rprx-vision'
   limits.value = userLimitDraft()
   fTargets.value = nodeInbounds.value.flatMap((n) => n.inbounds.map((ib) => `${n.node_id}::${ib.tag}`))
-  fSyncConfig.value = true
-  fApply.value = true
   saveErr.value = ''
   drawerOpen.value = true
 }
 
 function openEdit(u: UnifiedUser) {
   editId.value = u.id
+  origName.value = u.name
+  origEmail.value = u.email
+  origTags.value = u.tags
+  origEnabled.value = u.enabled
+  origFlow.value = u.flow || ''
   fName.value = u.name
-  fEmail.value = u.email
   fNote.value = u.note
-  fTags.value = u.tags
-  fEnabled.value = u.enabled
   fUuid.value = ''
   fPassword.value = ''
   fFlow.value = u.flow || ''
   limits.value = userLimitDraft(u)
   fTargets.value = (u.bindings || []).map((b) => `${b.node_id}::${b.inbound_tag}`)
-  fSyncConfig.value = false
-  fApply.value = false
+  origTargetsKey.value = targetsKey(fTargets.value)
   saveErr.value = ''
   drawerOpen.value = true
 }
@@ -187,6 +201,16 @@ async function saveUser() {
   saveErr.value = ''
   const name = fName.value.trim()
   if (!name) return (saveErr.value = '请填写用户名称')
+  const uuid = fUuid.value.trim()
+  const password = fPassword.value.trim()
+  const flow = fFlow.value.trim()
+  const syncAndApply =
+    !editId.value ||
+    targetsKey(fTargets.value) !== origTargetsKey.value ||
+    uuid !== '' ||
+    password !== '' ||
+    flow !== origFlow.value ||
+    (!origEmail.value && name !== origName.value)
   saveBusy.value = true
   try {
     const res = await api<{ id: string; sync_results?: { node_name: string; revision?: number; applied?: boolean; error?: string }[] }>(
@@ -195,17 +219,17 @@ async function saveUser() {
         action: editId.value ? 'update' : 'create',
         id: editId.value || undefined,
         name,
-        email: fEmail.value.trim(),
+        email: editId.value ? origEmail.value : '',
         note: fNote.value.trim(),
-        tags: fTags.value.trim(),
-        enabled: fEnabled.value,
-        uuid: fUuid.value.trim(),
-        password: fPassword.value.trim(),
-        flow: fFlow.value.trim(),
+        tags: editId.value ? origTags.value : '',
+        enabled: editId.value ? origEnabled.value : true,
+        uuid,
+        password,
+        flow,
         ...userLimitPayload(limits.value),
         targets: parseTargets(),
-        sync_config: fSyncConfig.value,
-        apply: fSyncConfig.value && fApply.value,
+        sync_config: syncAndApply,
+        apply: syncAndApply,
       },
     )
     drawerOpen.value = false
@@ -224,8 +248,6 @@ async function saveUser() {
 // ==================== QUICK ACTIONS ====================
 const actionBusy = ref<string>('')
 const deleteTarget = ref<UnifiedUser>()
-const deleteSync = ref(true)
-const deleteApply = ref(true)
 
 async function toggleUser(u: UnifiedUser) {
   actionBusy.value = u.id
@@ -290,8 +312,8 @@ async function confirmDelete() {
       {
         action: 'delete',
         id: u.id,
-        sync_config: deleteSync.value,
-        apply: deleteSync.value && deleteApply.value,
+        sync_config: true,
+        apply: true,
       },
     )
     deleteTarget.value = undefined
@@ -313,7 +335,7 @@ async function confirmDelete() {
     <div class="toolbar users-tools">
       <div class="search-box">
         <Search :size="14" />
-        <input v-model="search" class="input" aria-label="搜索用户" placeholder="搜索用户名、邮箱、标签、节点…" />
+        <input v-model="search" class="input" aria-label="搜索用户" placeholder="搜索用户名、备注、节点…" />
       </div>
 
       <select v-model="statusFilter" class="select" aria-label="用户状态">
@@ -412,7 +434,7 @@ async function confirmDelete() {
                 <RotateCcw :size="13" />重置用量
               </button>
               <button
-                v-if="u.bindings?.length"
+                v-if="needsSync(u)"
                 class="btn-ghost btn-sm"
                 :disabled="actionBusy === u.id"
                 @click="syncUserNow(u)"
@@ -444,16 +466,8 @@ async function confirmDelete() {
         <input id="u-name" v-model="fName" class="input" placeholder="例如 alice" />
       </div>
       <div class="field">
-        <label class="field-label" for="u-email">邮箱标识（用于入站 client.email）</label>
-        <input id="u-email" v-model="fEmail" class="input" placeholder="留空默认使用用户名" />
-      </div>
-      <div class="field">
         <label class="field-label" for="u-note">备注</label>
         <input id="u-note" v-model="fNote" class="input" placeholder="便于辨识的说明" />
-      </div>
-      <div class="field">
-        <label class="field-label" for="u-tags">标签</label>
-        <input id="u-tags" v-model="fTags" class="input" placeholder="如 family, team" />
       </div>
 
       <div class="field span-2">
@@ -490,16 +504,9 @@ async function confirmDelete() {
         />
       </div>
 
-      <div class="field">
+      <div class="field span-2">
         <label class="field-label" for="u-flow">VLESS Flow（可选）</label>
         <input id="u-flow" v-model="fFlow" class="input mono" placeholder="xtls-rprx-vision" />
-      </div>
-      <div class="field">
-        <label class="field-label">账号状态</label>
-        <select v-model="fEnabled" class="select" style="width: 100%">
-          <option :value="true">启用（按限额放行）</option>
-          <option :value="false">禁用（拦截新连接）</option>
-        </select>
       </div>
 
       <UserLimits v-model="limits" />
@@ -508,7 +515,7 @@ async function confirmDelete() {
       <div class="field span-2">
         <span class="field-label">绑定节点与入站（支持跨节点多选）</span>
         <div v-if="!nodeInbounds.some((n) => n.inbounds.length)" class="field-hint">
-          当前节点尚未保存包含 VLESS / VMess / Trojan / Shadowsocks 的入站配置；你仍可先创建用户，稍后再绑定同步。
+          当前节点尚未保存包含 VLESS / VMess / Trojan / Shadowsocks 的入站配置；你仍可先创建用户，稍后再绑定。
         </div>
         <div v-else class="target-groups">
           <div v-for="n in nodeInbounds" :key="n.node_id" class="target-group">
@@ -526,16 +533,8 @@ async function confirmDelete() {
             </label>
           </div>
         </div>
+        <span class="field-hint">新增用户或修改凭据、绑定入站时将自动同步并应用到在线节点；离线节点会在保存新版本后待上线补推。</span>
       </div>
-
-      <label class="span-2 check-row">
-        <input v-model="fSyncConfig" type="checkbox" />
-        <span>保存时同步到所选节点</span>
-      </label>
-      <label v-if="fSyncConfig" class="span-2 check-row">
-        <input v-model="fApply" type="checkbox" />
-        <span>同步后立即应用到在线节点</span>
-      </label>
     </div>
 
     <div v-if="saveErr" class="banner danger">{{ saveErr }}</div>
@@ -552,19 +551,12 @@ async function confirmDelete() {
   <ModalDrawer
     v-if="deleteTarget"
     :title="`删除用户 · ${deleteTarget.name}`"
-    subtitle="历史流量分析数据会保留，仅删除账号记录与可选配置条目"
+    subtitle="历史流量分析数据会保留"
     @close="deleteTarget = undefined"
   >
-    <div class="field" style="gap: 10px">
-      <label class="check-row">
-        <input v-model="deleteSync" type="checkbox" />
-        <span>同时从已绑定节点的 Xray 配置中移除该用户客户端</span>
-      </label>
-      <label v-if="deleteSync" class="check-row">
-        <input v-model="deleteApply" type="checkbox" />
-        <span>移除后自动向在线节点应用新配置</span>
-      </label>
-    </div>
+    <p class="field-hint" style="margin: 0; font-size: 13px; color: var(--fg)">
+      将删除该用户账号、吊销关联订阅，并自动从已绑定节点的 Xray 配置中移除后应用到在线节点。
+    </p>
     <template #footer>
       <button class="btn" @click="deleteTarget = undefined">取消</button>
       <button class="btn-danger" :disabled="actionBusy === deleteTarget.id" @click="confirmDelete">确认删除</button>
@@ -686,14 +678,6 @@ async function confirmDelete() {
   flex-wrap: wrap;
   font-size: 12.5px;
   padding: 3px 4px;
-  cursor: pointer;
-}
-
-.check-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 13px;
   cursor: pointer;
 }
 </style>
