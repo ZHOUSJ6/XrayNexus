@@ -158,7 +158,7 @@ func (s *Server) conditions(ctx context.Context, t thresholds) (map[condition]bo
 		if dimension.threshold == 0 {
 			continue
 		}
-		sql := `SELECT DISTINCT node_id::text FROM traffic.minute WHERE bucket>=date_trunc('minute',now())-interval '59 minutes' AND bucket<=now() AND ` + dimension.field + `<>'' GROUP BY node_id,` + dimension.field + ` HAVING sum(uplink+downlink)>$1`
+		sql := `SELECT DISTINCT node_id::text FROM traffic.minute WHERE bucket>=date_trunc('minute',now())-interval '59 minutes' AND bucket<=now() AND ` + dimension.field + `<>'' GROUP BY node_id,` + dimension.field + ` HAVING sum(uplink+downlink)>$1/2`
 		rows, err := s.db.Query(ctx, sql, dimension.threshold)
 		if err != nil {
 			return nil, err

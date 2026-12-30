@@ -59,15 +59,15 @@ def check_batches(token):
     for wrong in [dict(frame, flows=[]), dict(frame, seq=3, flows=[])]:
         request("/api/v2/batches", wrong, token, 409)
     summary = request(base + "analysis?group=source_ip&limit=1")
-    assert summary["uplink_bytes"] == 6 and summary["downlink_bytes"] == 600
+    assert summary["uplink_bytes"] == 12 and summary["downlink_bytes"] == 1200
     assert summary["starts"] == 3 and len(summary["rows"]) == 2
     assert summary["rows"][0]["keys"] == ["2001:db8::3"]
     assert summary["rows"][1]["kind"] == "other"
     analysis = "analysis?group=domain,source_ip&f.source_ip=2001%3Adb8%3A%3A2"
-    assert request(base + analysis)["downlink_bytes"] == 200
+    assert request(base + analysis)["downlink_bytes"] == 400
     exported = request(base + analysis + "&format=csv")
     row = list(csv.DictReader(io.StringIO(exported)))
-    assert len(row) == 1 and int(row[0]["downlink_B"]) == 200
+    assert len(row) == 1 and int(row[0]["downlink_B"]) == 400
     masked = request(base + analysis + "&format=masked")
     assert "api.openai.com" not in masked and "2001:db8" not in masked
     print("PASS SQLite: concurrent retry, conflict, sequence, dimensions, Top N, CSV")
@@ -220,9 +220,9 @@ def test():
         def current():
             return request(base + "overview")["nodes"][0]
 
-        wait(lambda: current()["downlink_bytes"] == 10600)
+        wait(lambda: current()["downlink_bytes"] == 21200)
         assert current()["active_connections"] == 1
-        assert request(base + "live")["nodes"][0]["flows"][0]["uplink"] == 417
+        assert request(base + "live")["nodes"][0]["flows"][0]["uplink"] == 834
         # Crash the panel mid-transfer, keep the active connection and its queue.
         server.kill()
         server.wait(timeout=5)
@@ -234,15 +234,15 @@ def test():
         server = panel()
         wait(
             lambda: (
-                current()["downlink_bytes"] == 19917
+                current()["downlink_bytes"] == 39834
                 and current()["active_connections"] == 0
             ),
             25,
         )
-        assert current()["uplink_bytes"] == 440
+        assert current()["uplink_bytes"] == 880
         assert request(prefix + "configs?revision=1")["text"] == first
         assert replay(None)["duplicate"]
-        assert current()["uplink_bytes"] == 440
+        assert current()["uplink_bytes"] == 880
         wait(lambda: request(base + "systems")["nodes"][0].get("sample"))
         assert request(base + "systems")["nodes"][0]["sample"]["device"] == "lo"
         assert request(base + "analysis?group=source_ip")["starts"] == 4

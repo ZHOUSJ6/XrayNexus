@@ -3,8 +3,10 @@
 package hoststats
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
+	"io"
 	"math"
 	"strings"
 	"time"
@@ -24,12 +26,90 @@ type Probe struct {
 // comparable, so central replay with old == sample stays idempotent.
 const ProbeLimit = 8
 
+// HistoryDayLimit caps daily entries from an external host counter such as
+// vnstat (covers two full calendar months while keeping Sample comparable).
+const HistoryDayLimit = 62
+
 // Empty reports an unused slot; such entries are ignored everywhere.
 func (p Probe) Empty() bool { return p.Tag == "" && !p.OK && p.At == 0 && p.LatencyMs == 0 }
 
 // ValidTag accepts short ASCII tags safe for display and JSON keys.
 func ValidTag(tag string) bool {
 	return 0 < len(tag) && len(tag) <= 24 && strings.Trim(tag, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_") == ""
+}
+
+// HistoryDay holds one local-calendar day of host NIC bytes reported by an
+// external collector such as vnstat.
+type HistoryDay struct {
+	Date string `json:"date"`
+	RX   int64  `json:"rx"`
+	TX   int64  `json:"tx"`
+}
+
+func (d HistoryDay) Empty() bool { return d.Date == "" && d.RX == 0 && d.TX == 0 }
+
+// ExternalHistory carries optional historical NIC usage read from a host-local
+// collector (currently vnstat) to help seed billing baselines after mid-cycle
+// installation. Fixed-size Days keeps Sample comparable with ==.
+type ExternalHistory struct {
+	Source     string                      `json:"source,omitempty"`
+	UpdatedAt  int64                       `json:"updated_at_ms,omitempty"`
+	MonthBytes int64                       `json:"month_bytes,omitempty"`
+	Days       [HistoryDayLimit]HistoryDay `json:"days,omitempty"`
+}
+
+func (h ExternalHistory) Empty() bool { return h.Source == "" }
+
+type wireHistory struct {
+	Source     string       `json:"source"`
+	UpdatedAt  int64        `json:"updated_at_ms,omitempty"`
+	MonthBytes int64        `json:"month_bytes,omitempty"`
+	Days       []HistoryDay `json:"days,omitempty"`
+}
+
+func (h ExternalHistory) MarshalJSON() ([]byte, error) {
+	if h.Empty() {
+		return []byte("null"), nil
+	}
+	var days []HistoryDay
+	for _, d := range h.Days {
+		if !d.Empty() {
+			days = append(days, d)
+		}
+	}
+	return json.Marshal(wireHistory{
+		Source:     h.Source,
+		UpdatedAt:  h.UpdatedAt,
+		MonthBytes: h.MonthBytes,
+		Days:       days,
+	})
+}
+
+func (h *ExternalHistory) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		*h = ExternalHistory{}
+		return nil
+	}
+	var raw wireHistory
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&raw); err != nil {
+		return err
+	}
+	if err := dec.Decode(new(any)); err != io.EOF {
+		return errors.New("invalid history payload")
+	}
+	if len(raw.Days) > HistoryDayLimit {
+		return errors.New("too many history days")
+	}
+	*h = ExternalHistory{
+		Source:     raw.Source,
+		UpdatedAt:  raw.UpdatedAt,
+		MonthBytes: raw.MonthBytes,
+	}
+	copy(h.Days[:], raw.Days)
+	return nil
 }
 
 type Sample struct {
@@ -48,20 +128,27 @@ type Sample struct {
 	Load1           float64           `json:"load1"`
 	Uptime          int64             `json:"uptime"`
 	Probes          [ProbeLimit]Probe `json:"probes"`
+	History         ExternalHistory   `json:"history"`
 }
 
-// MarshalJSON keeps the historic shape and emits only configured probes, so
-// nodes without NEXUS_PROBES_FILE produce the exact old protocol payload.
+// MarshalJSON keeps the historic shape and emits only configured probes and
+// optional external history, so nodes without them produce the exact old wire
+// payload.
 func (s Sample) MarshalJSON() ([]byte, error) {
 	type base Sample
 	out := struct {
 		base
-		Probes []Probe `json:"probes,omitempty"`
+		Probes  []Probe          `json:"probes,omitempty"`
+		History *ExternalHistory `json:"history,omitempty"`
 	}{base: base(s)}
 	for _, p := range s.Probes {
 		if !p.Empty() {
 			out.Probes = append(out.Probes, p)
 		}
+	}
+	if !s.History.Empty() {
+		h := s.History
+		out.History = &h
 	}
 	return json.Marshal(out)
 }
@@ -99,6 +186,24 @@ func (s Sample) Validate(now time.Time) error {
 			if !s.Probes[j].Empty() && s.Probes[j].Tag == p.Tag {
 				return errors.New("invalid host sample")
 			}
+		}
+	}
+	if !s.History.Empty() {
+		if s.History.Source != "vnstat" || s.History.UpdatedAt < 0 || s.History.UpdatedAt > now.Add(24*time.Hour).UnixMilli() || s.History.MonthBytes < 0 {
+			return errors.New("invalid host sample")
+		}
+		seen := make(map[string]struct{}, HistoryDayLimit)
+		for _, d := range s.History.Days {
+			if d.Empty() {
+				continue
+			}
+			if _, err := time.Parse(time.DateOnly, d.Date); err != nil || d.RX < 0 || d.TX < 0 {
+				return errors.New("invalid host sample")
+			}
+			if _, dup := seen[d.Date]; dup {
+				return errors.New("invalid host sample")
+			}
+			seen[d.Date] = struct{}{}
 		}
 	}
 	return nil

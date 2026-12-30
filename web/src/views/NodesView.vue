@@ -16,17 +16,22 @@ import {
   XCircle,
 } from '@lucide/vue'
 import ModalDrawer from '../components/ModalDrawer.vue'
+import { computeHistoryHints } from '../lib/billingHints'
 import {
   ago,
   api,
   ApiError,
   browserTimeZone,
   bytes,
+  dateTime,
+  fromLocalInputToISO,
   roleLabel,
   speed,
   toLocalDateInput,
+  toLocalInput,
   total,
   type BillingPlan,
+  type HistoryHint,
   type HostResource,
   type NodeInfo,
   type NodeRole,
@@ -139,11 +144,13 @@ const planMode = ref<'monthly' | 'fixed'>('monthly')
 const planQuotaGB = ref(1000)
 const planCost = ref(0)
 const planCurrency = ref('USD')
-const planDir = ref<'both' | 'tx' | 'rx'>('both')
 const planTz = ref(browserTimeZone())
 const planResetDay = ref(1)
 const planCycleDays = ref(30)
 const planAnchor = ref(toLocalDateInput(Date.now()))
+const planBaselineGB = ref<number | string>('')
+const planBaselineAt = ref('')
+const planBaselineExactISO = ref('')
 
 function openSettings(n: NodeInfo) {
   settingsNode.value = n
@@ -157,11 +164,13 @@ function openSettings(n: NodeInfo) {
   planCycleDays.value = 30
   planAnchor.value = toLocalDateInput(Date.now())
   planResetDay.value = 1
+  planBaselineGB.value = ''
+  planBaselineAt.value = ''
+  planBaselineExactISO.value = ''
   if (existing) {
     planQuotaGB.value = existing.quota / 1e9
     planCost.value = existing.cost || 0
     planCurrency.value = existing.currency || 'USD'
-    planDir.value = existing.direction || 'both'
     planTz.value = existing.timezone || browserTimeZone()
     if (existing.cycle_days > 0) {
       planMode.value = 'fixed'
@@ -171,27 +180,91 @@ function openSettings(n: NodeInfo) {
       planMode.value = 'monthly'
       planResetDay.value = existing.reset_day || 1
     }
+    if (existing.baseline_bytes && existing.baseline_bytes > 0) {
+      planBaselineGB.value = Number((existing.baseline_bytes / 1e9).toFixed(6))
+    }
+    if (existing.baseline_at) {
+      planBaselineAt.value = toLocalInput(existing.baseline_at)
+      planBaselineExactISO.value = existing.baseline_at
+    }
   } else {
     planMode.value = 'monthly'
     planQuotaGB.value = 1000
     planCost.value = 0
     planCurrency.value = 'USD'
-    planDir.value = 'both'
     planTz.value = browserTimeZone()
   }
   original.value = { role: roleChoice.value, host: hostInput.value, plan: plan.value }
 }
 
-const plan = computed<BillingPlan | null>(() => !planEnabled.value ? null : ({
-  quota: Math.round(planQuotaGB.value * 1e9),
-  cost: Number(planCost.value) || 0,
-  currency: planCurrency.value.trim() || 'USD',
-  direction: planDir.value,
-  timezone: planTz.value.trim() || browserTimeZone(),
-  reset_day: planMode.value === 'monthly' ? Number(planResetDay.value) : 0,
-  cycle_days: planMode.value === 'fixed' ? Number(planCycleDays.value) : 0,
-  anchor: planMode.value === 'fixed' ? planAnchor.value : '',
-}))
+const baselineBytes = computed(() => {
+  const raw = Number(planBaselineGB.value)
+  if (!Number.isFinite(raw) || raw <= 0) return 0
+  return Math.round(raw * 1e9)
+})
+
+const resolvedBaselineAt = computed(() => {
+  if (!planBaselineAt.value.trim()) return ''
+  if (planBaselineExactISO.value && toLocalInput(planBaselineExactISO.value) === planBaselineAt.value) {
+    return planBaselineExactISO.value
+  }
+  return fromLocalInputToISO(planBaselineAt.value)
+})
+
+const baselineError = computed(() => {
+  if (!planEnabled.value) return ''
+  if (baselineBytes.value > 0 && !resolvedBaselineAt.value) {
+    return '填写期初已用流量时需同时选择记录时间'
+  }
+  return ''
+})
+
+const drawerHints = computed<HistoryHint[]>(() => {
+  if (!settingsNode.value || !planEnabled.value) return []
+  const host = hostMap.value.get(settingsNode.value.id)
+  return computeHistoryHints(
+    host,
+    {
+      mode: planMode.value,
+      resetDay: Number(planResetDay.value),
+      cycleDays: Number(planCycleDays.value),
+      anchor: planAnchor.value,
+      timezone: planTz.value.trim() || browserTimeZone(),
+    },
+    Date.parse(props.now) || Date.now(),
+  )
+})
+
+function applyHint(hint: HistoryHint) {
+  planBaselineGB.value = Number((hint.bytes / 1e9).toFixed(6))
+  planBaselineAt.value = toLocalInput(hint.at)
+  planBaselineExactISO.value = hint.at
+}
+
+function clearBaseline() {
+  planBaselineGB.value = ''
+  planBaselineAt.value = ''
+  planBaselineExactISO.value = ''
+}
+
+const plan = computed<BillingPlan | null>(() => {
+  if (!planEnabled.value) return null
+  const out: BillingPlan = {
+    quota: Math.round(planQuotaGB.value * 1e9),
+    cost: Number(planCost.value) || 0,
+    currency: planCurrency.value.trim() || 'USD',
+    direction: 'both',
+    timezone: planTz.value.trim() || browserTimeZone(),
+    reset_day: planMode.value === 'monthly' ? Number(planResetDay.value) : 1,
+    cycle_days: planMode.value === 'fixed' ? Number(planCycleDays.value) : 0,
+    anchor: planMode.value === 'fixed' ? planAnchor.value : '',
+  }
+  if (baselineBytes.value > 0 || resolvedBaselineAt.value) {
+    out.baseline_bytes = baselineBytes.value
+    if (resolvedBaselineAt.value) out.baseline_at = resolvedBaselineAt.value
+  }
+  return out
+})
 
 const clearing = computed(() => !!original.value?.plan && !planEnabled.value)
 const updates = computed(() => {
@@ -205,14 +278,14 @@ const updates = computed(() => {
     tasks.push({ label: '节点角色', path: 'fleet', body: { role, confirm: true }, commit: () => { base.role = role } })
   if (host !== base.host)
     tasks.push({ label: '对外地址', path: 'fleet', body: { public_host: host, confirm: true }, commit: () => { base.host = host } })
-  if (!props.standalone && JSON.stringify(billing) !== JSON.stringify(base.plan))
+  if (JSON.stringify(billing) !== JSON.stringify(base.plan))
     tasks.push({ label: '流量套餐', path: 'plan', body: billing, commit: () => { base.plan = billing } })
   return tasks
 })
 
 async function saveSettings() {
   const node = settingsNode.value
-  if (!node || settingsBusy.value || (clearing.value && !confirmClear.value)) return
+  if (!node || settingsBusy.value || baselineError.value || (clearing.value && !confirmClear.value)) return
   settingsBusy.value = true
   failures.value = []
   results.value = []
@@ -325,9 +398,14 @@ async function saveSettings() {
       </div>
 
       <div v-if="hostMap.get(n.id)?.plan && hostMap.get(n.id)?.forecast" class="plan-brief num">
-        <span>账期 {{ bytes(hostMap.get(n.id)!.forecast!.used) }} / {{ bytes(hostMap.get(n.id)!.plan!.quota) }}</span>
+        <span>账期双向 {{ bytes(hostMap.get(n.id)!.forecast!.used) }} / {{ bytes(hostMap.get(n.id)!.plan!.quota) }}</span>
         <span class="tag" :class="barTone(hostMap.get(n.id)!.forecast!.percent)">{{ hostMap.get(n.id)!.forecast!.percent.toFixed(1) }}%</span>
+        <span v-if="hostMap.get(n.id)!.forecast!.baseline_bytes" class="tag accent">含期初</span>
         <span v-if="hostMap.get(n.id)!.forecast!.partial" class="tag warn" title="本期采样不完整，预测仅供参考">采样不完整</span>
+      </div>
+      <div v-else-if="hostMap.get(n.id)?.sample" class="plan-brief num">
+        <span>本月网卡双向 {{ bytes(hostMap.get(n.id)!.rx + hostMap.get(n.id)!.tx) }}</span>
+        <span class="field-hint">↓ {{ bytes(hostMap.get(n.id)!.rx) }} · ↑ {{ bytes(hostMap.get(n.id)!.tx) }}</span>
       </div>
       <div v-if="hostMap.get(n.id)?.sample && (hostMap.get(n.id)?.stale || hostMap.get(n.id)?.sample?.probes?.some((p) => !p.ok))" class="pills">
         <span v-if="hostMap.get(n.id)?.stale" class="tag warn">主机采样过期</span>
@@ -342,7 +420,7 @@ async function saveSettings() {
             <Activity :size="13" />流量
           </button>
           <button v-if="!n.revoked" class="btn btn-sm" @click="emit('openConfig', n.id)">Xray 配置</button>
-          <button v-if="!n.revoked" class="btn btn-sm" :disabled="!standalone && !hostMap.has(n.id)" @click="openSettings(n)">
+          <button v-if="!n.revoked" class="btn btn-sm" :disabled="!hostMap.has(n.id)" @click="openSettings(n)">
             <Sliders :size="13" />节点设置
           </button>
         </div>
@@ -366,7 +444,7 @@ async function saveSettings() {
                 </template>
                 <template v-else>等待下次采样</template>
               </span>
-              <span>代理今日 {{ bytes(hostMap.get(n.id)!.today) }} · 本月 {{ bytes(hostMap.get(n.id)!.month) }}</span>
+              <span>代理双向今日 {{ bytes(hostMap.get(n.id)!.today) }} · 本月 {{ bytes(hostMap.get(n.id)!.month) }}</span>
               <span>负载 {{ hostMap.get(n.id)!.sample!.load1.toFixed(2) }} · 运行 {{ fmtUptime(hostMap.get(n.id)!.sample!.uptime) }}</span>
             </div>
             <!-- VPS Billing & Forecast Block -->
@@ -392,6 +470,9 @@ async function saveSettings() {
               </div>
 
               <div class="plan-notes num">
+                <div v-if="hostMap.get(n.id)!.forecast!.baseline_bytes && hostMap.get(n.id)!.forecast!.baseline_at">
+                  含期初基线 <strong>{{ bytes(hostMap.get(n.id)!.forecast!.baseline_bytes) }}</strong>（截至 {{ dateTime(hostMap.get(n.id)!.forecast!.baseline_at) }}）
+                </div>
                 <div v-if="hostMap.get(n.id)!.forecast!.seasonal_predicted != null">
                   工作日/周末差异化推算整期约 <strong>{{ bytes(hostMap.get(n.id)!.forecast!.seasonal_predicted) }}</strong>
                 </div>
@@ -476,24 +557,20 @@ async function saveSettings() {
       />
       <span class="field-hint">默认自动填写节点公网 IP；手动修改为域名或中转入口后不会被自动覆盖。</span>
     </div>
-    <label v-if="!standalone" class="check-row">
-      <input :disabled="settingsBusy" v-model="planEnabled" type="checkbox" @change="confirmClear = false" />启用 VPS 流量套餐
+    <label class="check-row">
+      <input :disabled="settingsBusy" v-model="planEnabled" type="checkbox" @change="confirmClear = false" />启用 VPS 流量套餐（统一双向计费 RX + TX）
     </label>
     <label v-if="clearing" class="banner warn">
       <input :disabled="settingsBusy" v-model="confirmClear" type="checkbox" />确认清除现有套餐，停止账期预测
     </label>
-    <div v-if="!standalone && planEnabled" class="form-grid" :inert="settingsBusy">
+    <div v-if="planEnabled" class="form-grid" :inert="settingsBusy">
       <div class="field">
         <label class="field-label" for="plan-quota">流量额度 (GB)</label>
         <input id="plan-quota" v-model.number="planQuotaGB" type="number" min="1" step="10" class="input" />
       </div>
       <div class="field">
-        <label class="field-label">计费方向</label>
-        <select v-model="planDir" class="select" style="width: 100%">
-          <option value="both">双向计费 (RX + TX)</option>
-          <option value="tx">仅出站 (TX)</option>
-          <option value="rx">仅入站 (RX)</option>
-        </select>
+        <span class="field-label">计费方式</span>
+        <div class="input static-field">双向计费 (RX + TX)</div>
       </div>
       <div class="field">
         <label class="field-label">账期费用</label>
@@ -528,13 +605,62 @@ async function saveSettings() {
           <input v-model="planAnchor" type="date" class="input" />
         </div>
       </template>
+
+      <div class="field">
+        <label class="field-label" for="plan-baseline-gb">期初已用流量 (GB，选填)</label>
+        <input
+          id="plan-baseline-gb"
+          v-model="planBaselineGB"
+          type="number"
+          min="0"
+          step="any"
+          class="input num"
+          placeholder="如 120.5"
+        />
+      </div>
+      <div class="field">
+        <label class="field-label" for="plan-baseline-at">期初读数时间</label>
+        <input
+          id="plan-baseline-at"
+          v-model="planBaselineAt"
+          type="datetime-local"
+          class="input num"
+          @input="planBaselineExactISO = ''"
+        />
+      </div>
+      <div class="field span-2">
+        <div class="baseline-head">
+          <span class="field-hint">仅作用于所选读数所在的当前账期；之后仅累加该时刻起的网卡双向增量，避免重复计数。</span>
+          <button v-if="planBaselineGB !== '' || planBaselineAt" type="button" class="btn-ghost btn-sm" @click="clearBaseline">清空期初</button>
+        </div>
+        <div v-if="baselineError" class="banner warn">{{ baselineError }}</div>
+        <div v-if="drawerHints.length" class="hint-list">
+          <div v-for="hint in drawerHints" :key="hint.source" class="hint-row num">
+            <div class="hint-info">
+              <div class="hint-title">
+                <strong>{{ hint.source === 'vnstat' ? '本机 vnstat 历史' : '本次开机网卡累计' }}</strong>
+                <span class="tag" :class="hint.in_window ? 'ok' : 'warn'">
+                  {{ hint.source === 'vnstat'
+                    ? (hint.from_month ? '当月汇总' : `覆盖 ${hint.covered_days || 0} 天`)
+                    : (hint.in_window ? '本账期内开机' : '早于本账期·仅供参考') }}
+                </span>
+              </div>
+              <div class="field-hint">
+                双向 {{ bytes(hint.bytes) }} · 截至 {{ dateTime(hint.at) }}
+                <template v-if="hint.boot_at"> · 开机 {{ dateTime(hint.boot_at) }}</template>
+              </div>
+            </div>
+            <button type="button" class="btn btn-sm" @click="applyHint(hint)">填入</button>
+          </div>
+        </div>
+      </div>
     </div>
 
     <div v-for="message in results" :key="message" class="banner ok">{{ message }}</div>
     <div v-for="message in failures" :key="message" class="banner danger" role="alert">{{ message }}</div>
     <template #footer>
       <button class="btn" :disabled="settingsBusy" @click="settingsNode = undefined">取消</button>
-      <button class="btn-primary" :disabled="settingsBusy || !updates.length || (clearing && !confirmClear)" @click="saveSettings">
+      <button class="btn-primary" :disabled="settingsBusy || !!baselineError || !updates.length || (clearing && !confirmClear)" @click="saveSettings">
         {{ settingsBusy ? '保存中…' : '保存节点设置' }}
       </button>
     </template>
@@ -740,6 +866,57 @@ async function saveSettings() {
 .role-opt span {
   font-size: 12px;
   color: var(--muted);
+}
+
+.static-field {
+  display: flex;
+  align-items: center;
+  color: var(--ink-2);
+  background: var(--surface-2);
+}
+
+.baseline-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.hint-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.hint-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 11px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+}
+
+.hint-info {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.hint-title {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 12.5px;
+}
+
+.hint-row > .btn {
+  flex: none;
 }
 
 </style>

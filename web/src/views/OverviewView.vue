@@ -178,6 +178,7 @@ function onPickBucket(at: string) {
     <div class="kpi kpi-accent">
       <div class="kpi-label">
         <span>周期流量</span>
+        <span class="tag">双向</span>
       </div>
       <div class="kpi-val">{{ bytes(sums.all) }}</div>
       <div class="kpi-foot num">
@@ -300,6 +301,9 @@ function onPickBucket(at: string) {
               </template>
               <template v-if="hostMap.get(n.id)?.forecast && hostMap.get(n.id)?.plan">
                 · 套餐 {{ hostMap.get(n.id)!.forecast!.percent.toFixed(0) }}% ({{ bytes(hostMap.get(n.id)!.forecast!.used) }})
+              </template>
+              <template v-else-if="hostMap.get(n.id)?.sample">
+                · 本月网卡 {{ bytes(hostMap.get(n.id)!.rx + hostMap.get(n.id)!.tx) }}
               </template>
               <template v-else-if="!hostMap.get(n.id)?.sample">活跃连接 {{ n.active_connections }}</template>
             </div>

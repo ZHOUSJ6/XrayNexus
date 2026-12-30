@@ -141,7 +141,7 @@ try {
     const splitBy = page.getByLabel('再按什么拆分')
     assert.equal(await splitBy.count(), 0)
     assert.equal(await page.locator('.breakdown-row .row-meta').count(), 0)
-    assert.equal(await page.locator('.breakdown-row .bd-value').first().innerText(), '2.11 MB')
+    assert.equal(await page.locator('.breakdown-row .bd-value').first().innerText(), '4.21 MB')
     assert.equal(await page.locator('.trend-canvas, .donut-wrap').count(), 0)
     await fits('analysis-default')
     await charts.click()
@@ -156,8 +156,8 @@ try {
     assert.equal(await userRows.count(), 2)
     await page.getByRole('button', { name: /^上传/ }).click()
     await page.locator('.breakdown-row .bd-share').filter({ hasText: '100%' }).first().waitFor()
-    assert.equal(await page.locator('.breakdown-row .bd-value').first().innerText(), '5 KB')
-    await page.locator('.breakdown-row .row-meta').getByText('下载 2.1 MB').first().waitFor()
+    assert.equal(await page.locator('.breakdown-row .bd-value').first().innerText(), '10 KB')
+    await page.locator('.breakdown-row .row-meta').getByText('下载 4.2 MB').first().waitFor()
     await page.getByLabel('排行条数').selectOption('10')
     assert.equal(await splitBy.locator('option:checked').innerText(), '不再拆分')
     await splitBy.selectOption('source_ip')
@@ -209,13 +209,13 @@ try {
     const downloaded = page.waitForEvent('download')
     await page.getByRole('button', { name: '导出 CSV' }).click()
     const csv = await readFile(await (await downloaded).path(), 'utf8')
-    assert.ok(csv.includes('OpenAI') && csv.includes('2100000'))
+    assert.ok(csv.includes('OpenAI') && csv.includes('4200000'))
     assert.ok(csv.includes('service,user_id,kind') && csv.includes(sample.user_id) && csv.includes(otherUser.user_id))
     await exportMenu.click()
     const maskedDownload = page.waitForEvent('download')
     await page.getByRole('button', { name: '脱敏导出' }).click()
     const maskedCsv = await readFile(await (await maskedDownload).path(), 'utf8')
-    assert.ok(maskedCsv.includes('redacted') && !maskedCsv.includes('OpenAI') && maskedCsv.includes('2100000'))
+    assert.ok(maskedCsv.includes('redacted') && !maskedCsv.includes('OpenAI') && maskedCsv.includes('4200000'))
     assert.ok(maskedCsv.includes('hidden-') && !maskedCsv.includes(sample.user_id) && !maskedCsv.includes(otherUser.user_id))
     await details.click()
     await page.locator('.breakdown-row').filter({ hasText: 'OpenAI' }).first().click()
@@ -227,8 +227,8 @@ try {
       await named.locator('.bd-user').waitFor()
       await unnamed.locator('.bd-user').waitFor()
       assert.equal(await rows.count(), 2)
-      assert.equal(await named.locator('.bd-value').innerText(), '2.11 MB')
-      assert.equal(await unnamed.locator('.bd-value').innerText(), '100 B')
+      assert.equal(await named.locator('.bd-value').innerText(), '4.21 MB')
+      assert.equal(await unnamed.locator('.bd-value').innerText(), '200 B')
       assert.equal(await rows.locator('.row-meta').count(), 0)
       assert.ok(!(await rows.allInnerTexts()).join('').includes(sample.user_id))
       return named
@@ -318,7 +318,7 @@ try {
     await first.waitFor()
     assert.equal(await drawer.locator('.breakdown-row').count(), 20)
     assert.equal(await drawer.locator('.bd-user').first().innerText(), '小林')
-    assert.equal(await drawer.locator('.bd-value').first().innerText(), '80 KB')
+    assert.equal(await drawer.locator('.bd-value').first().innerText(), '160 KB')
     await fits('remainder')
     const next = drawer.getByRole('button', { name: '下一页' })
     await next.click()
@@ -336,8 +336,9 @@ try {
     await page.getByLabel('选择节点').selectOption('')
     await overviewPeriod.getByText('24 小时').click()
 
-    // 3. Host stats + outbound probe + Nodes / Role / Billing / Batch Control
+    // 3. Host stats + outbound probe + vnstat history + Nodes / Role / Billing / Batch Control
     const at = Date.now() - 6000
+    const todayDate = new Date(at).toISOString().slice(0, 10)
     for (let j = 0; j < 2; j++) {
       const res = await page.request.post(origin + '/api/v2/system', {
         headers: { Authorization: 'Bearer ' + token },
@@ -357,6 +358,12 @@ try {
           load1: 0.23,
           uptime: 3500 + j * 5,
           probes: [{ tag: 'hk-exit', ok: true, at_ms: at + j * 5000, latency_ms: 42 }],
+          history: {
+            source: 'vnstat',
+            updated_at_ms: at + j * 5000,
+            month_bytes: 12000000,
+            days: [{ date: todayDate, rx: 5000000, tx: 7000000 }],
+          },
         },
       })
       assert.equal(res.status(), 204)
@@ -364,10 +371,12 @@ try {
     await nav('节点')
     const card = page.locator('article.node-card').filter({ hasText: name })
     await card.waitFor()
+    // Even without a configured plan, the node card displays current monthly bidirectional NIC bytes.
+    await card.locator('.plan-brief').getByText(/本月网卡双向 3.04 MB/).waitFor()
     const nodeDetails = card.locator('summary').filter({ hasText: '详情与管理' })
     const settings = card.getByRole('button', { name: '节点设置' })
     const saveSettings = page.getByRole('button', { name: '保存节点设置' })
-    const planToggle = page.getByLabel('启用 VPS 流量套餐')
+    const planToggle = page.getByLabel(/启用 VPS 流量套餐/)
     const pubHost = `edge-${width}.example.com`
     const settingsWrites = []
     page.on('request', req => {
@@ -379,6 +388,10 @@ try {
     await page.locator('.role-opt').filter({ hasText: '纯入口' }).click()
     await page.getByLabel(/域名或公网 IP/).fill(pubHost)
     await planToggle.check()
+    // One-way billing options are removed; bidirectional is fixed and vnstat/boot hints are offered.
+    assert.equal(await page.getByRole('dialog').locator('option', { hasText: '仅出站' }).count(), 0)
+    await page.getByRole('dialog').getByText('本机 vnstat 历史').waitFor()
+    await page.getByRole('dialog').getByText('本次开机网卡累计').waitFor()
     await page.getByLabel('流量额度 (GB)').fill('2000')
     await page.getByLabel('每月重置日 (1–31)').fill('31')
     // Simulate a lost plan request after role and host succeeded. Retry only the failed section.
@@ -401,14 +414,23 @@ try {
     await card.getByText('采样不完整', { exact: true }).waitFor()
     await fits('nodes')
 
+    // Reopen settings, import vnstat history baseline in one click, verify baseline is applied.
     await settings.click()
     assert.equal(await page.locator('#plan-reset-day').inputValue(), '31')
+    await page.locator('.hint-row').filter({ hasText: '本机 vnstat 历史' }).getByRole('button', { name: '填入' }).click()
+    assert.equal(await page.locator('#plan-baseline-gb').inputValue(), '0.012')
+    await saveSettings.click()
+    await page.getByRole('dialog').waitFor({ state: 'detached' })
+    await card.locator('.plan-brief').getByText('含期初', { exact: true }).waitFor()
+    await card.locator('.plan-brief').getByText(/12 MB/).waitFor()
+
+    await settings.click()
     await planToggle.uncheck()
     assert.ok(await saveSettings.isDisabled())
     await page.getByLabel(/确认清除现有套餐/).check()
     await saveSettings.click()
     await page.getByRole('dialog').waitFor({ state: 'detached' })
-    assert.deepEqual(settingsWrites.slice(4), [null])
+    assert.deepEqual(settingsWrites.slice(5), [null])
     assert.equal(await page.getByText('批量托管控制').count(), 0)
     await card.getByRole('button', { name: 'Xray 配置' }).click()
     assert.equal(await page.getByLabel('目标节点').inputValue(), id)

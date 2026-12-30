@@ -140,6 +140,9 @@ func (s *Server) listUsers(w http.ResponseWriter, r *http.Request) {
 		var u userView
 		var sealed []byte
 		err := row.Scan(&u.ID, &u.Name, &u.Email, &u.Note, &u.Tags, &u.Enabled, &u.Quota, &u.Expiry, &u.ResetDays, &u.LastReset, &u.MaxIPs, &u.MaxConnections, &u.Used, &u.Uplink, &u.Downlink, &sealed, &u.Created, &u.Bindings, &u.Subscriptions)
+		u.Used = bidirectional(u.Used)
+		u.Uplink = bidirectional(u.Uplink)
+		u.Downlink = bidirectional(u.Downlink)
 		if err != nil || s.vault == nil {
 			return u, err
 		}

@@ -415,6 +415,7 @@ func (s *localServer) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/nodes/{id}/access", s.localSession(s.localNode(s.localAccess)))
 	mux.HandleFunc("POST /api/v1/nodes/{id}/access", s.localSession(s.localNode(s.localAccess)))
 	mux.HandleFunc("POST /api/v1/nodes/{id}/fleet", s.localSession(s.localNode(s.localFleet)))
+	mux.HandleFunc("POST /api/v1/nodes/{id}/plan", s.localSession(s.localNode(s.localPlan)))
 	mux.HandleFunc("GET /api/v1/nodes/{id}/subscriptions", s.localSession(s.localNode(s.localNodeSubscriptions)))
 	mux.HandleFunc("POST /api/v1/nodes/{id}/subscriptions", s.localSession(s.localNode(s.localNodeSubscriptions)))
 	mux.HandleFunc("POST /api/v1/keygen", s.localSession(keygen))

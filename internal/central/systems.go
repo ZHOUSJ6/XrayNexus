@@ -21,7 +21,7 @@ func (s *Server) recordSystem(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var sample hoststats.Sample
-	if !decode(w, r, &sample) {
+	if !decodeLimit(w, r, &sample, 16384) {
 		return
 	}
 	if sample.Validate(time.Now()) != nil {
@@ -59,7 +59,7 @@ func (s *Server) recordSystem(w http.ResponseWriter, r *http.Request) {
 		}
 		_, err = tx.Exec(ctx, `INSERT INTO traffic.interface_minute AS m(node_id,bucket,device,rx,tx,partial)
  VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(node_id,bucket,device) DO UPDATE SET
- rx=m.rx+EXCLUDED.rx,tx=m.tx+EXCLUDED.tx,partial=m.partial OR EXCLUDED.partial`, id, at.Truncate(time.Minute), sample.Device, d.RX, d.TX, d.Gap != "")
+ rx=m.rx+EXCLUDED.rx,tx=m.tx+EXCLUDED.tx,partial=m.partial OR EXCLUDED.partial`, id, at.Truncate(time.Minute), sample.Device, d.RX, d.TX, d.Gap != "" && d.Gap != "baseline")
 		if err != nil {
 			return err
 		}
@@ -91,10 +91,12 @@ func (s *Server) plan(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if plan != nil {
-		if _, err := plan.Period(time.Now()); err != nil {
-			fail(w, 400, "套餐参数或时区无效")
+		normalized, err := plan.Normalize(time.Now().UTC())
+		if err != nil {
+			fail(w, 400, "套餐参数、基线时间或时区无效（统一按双向计费）")
 			return
 		}
+		plan = &normalized
 	}
 	ctx := r.Context()
 	err = pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
@@ -120,18 +122,19 @@ func (s *Server) plan(w http.ResponseWriter, r *http.Request) {
 }
 
 type resources struct {
-	ID       uuid.UUID         `json:"id"`
-	Name     string            `json:"name"`
-	Sample   *hoststats.Sample `json:"sample"`
-	Diff     *hoststats.Change `json:"diff"`
-	Plan     *billing.Plan     `json:"plan"`
-	Forecast *billing.Forecast `json:"forecast"`
-	First    *time.Time        `json:"first_at"`
-	Stale    bool              `json:"stale"`
-	Today    int64             `json:"today"`
-	Month    int64             `json:"month"`
-	RX       int64             `json:"rx"`
-	TX       int64             `json:"tx"`
+	ID           uuid.UUID         `json:"id"`
+	Name         string            `json:"name"`
+	Sample       *hoststats.Sample `json:"sample"`
+	Diff         *hoststats.Change `json:"diff"`
+	Plan         *billing.Plan     `json:"plan"`
+	Forecast     *billing.Forecast `json:"forecast"`
+	First        *time.Time        `json:"first_at"`
+	Stale        bool              `json:"stale"`
+	Today        int64             `json:"today"`
+	Month        int64             `json:"month"`
+	RX           int64             `json:"rx"`
+	TX           int64             `json:"tx"`
+	HistoryHints []historyHint     `json:"history_hints,omitempty"`
 }
 
 func (s *Server) readSystems(ctx context.Context, now time.Time) ([]resources, error) {
@@ -160,6 +163,11 @@ func (s *Server) readSystemsIn(ctx context.Context, now time.Time, loc *time.Loc
 			if err = rows.Scan(&data.ID, &data.Name, &data.Plan, &data.Sample, &data.Diff, &data.First, &data.Stale, &data.Today, &data.Month); err != nil {
 				return err
 			}
+			data.Today = bidirectional(data.Today)
+			data.Month = bidirectional(data.Month)
+			if data.Plan != nil {
+				data.Plan.Direction = "both"
+			}
 			data.Stale = data.Stale || data.Sample == nil || now.Sub(time.UnixMilli(data.Sample.At)) > 15*time.Second
 			result = append(result, data)
 		}
@@ -168,34 +176,52 @@ func (s *Server) readSystemsIn(ctx context.Context, now time.Time, loc *time.Loc
 		}
 		// All windows may have different time zones and reset dates. Batch the reads.
 		var work pgx.Batch
-		var windows []billing.Window
-		var prevs []billing.Window
-		for _, d := range result {
-			window := billing.Window{Start: month, End: now.Add(time.Minute)}
+		type planWindowMeta struct {
+			window    billing.Window
+			since     time.Time
+			base      int64
+			hasBase   bool
+			prev      billing.Window
+			prevSince time.Time
+			prevBase  int64
+			prevHas   bool
+			loc       *time.Location
+		}
+		monthEnd := time.Date(dayLocal.Year(), dayLocal.Month()+1, 1, 0, 0, 0, 0, loc).UTC()
+		metas := make([]planWindowMeta, len(result))
+		for i, d := range result {
+			m := planWindowMeta{
+				window: billing.Window{Start: month, End: monthEnd},
+				since:  month,
+				loc:    loc,
+			}
 			if d.Plan != nil {
-				window, err = d.Plan.Period(now)
+				m.window, err = d.Plan.Period(now)
 				if err != nil {
 					return err
 				}
+				m.base, m.since, m.hasBase = d.Plan.BaselineWindow(m.window)
+				if planLoc, lErr := time.LoadLocation(d.Plan.Timezone); lErr == nil {
+					m.loc = planLoc
+				}
 			}
-			windows = append(windows, window)
 			work.Queue(`SELECT COALESCE(sum(rx),0)::bigint,COALESCE(sum(tx),0)::bigint,COALESCE(bool_or(partial),false)
- FROM traffic.interface_minute WHERE node_id=$1 AND bucket>=$2 AND bucket<$3`, d.ID, window.Start, window.End)
-			if d.Plan == nil {
-				prevs = append(prevs, billing.Window{})
-				continue
+ FROM traffic.interface_minute WHERE node_id=$1 AND bucket>=$2 AND bucket<$3`, d.ID, m.since, m.window.End)
+			if d.Plan != nil {
+				prev, err := d.Plan.Previous(m.window)
+				if err != nil {
+					return err
+				}
+				m.prev = prev
+				m.prevBase, m.prevSince, m.prevHas = d.Plan.BaselineWindow(prev)
+				// Daily totals grouped by local calendar date, DST included, so an
+				// unfinished day can never masquerade as a completed zero day.
+				work.Queue(`SELECT (bucket AT TIME ZONE $2)::date,COALESCE(sum(rx),0)::bigint,COALESCE(sum(tx),0)::bigint
+ FROM traffic.interface_minute WHERE node_id=$1 AND bucket>=$3 AND bucket<$4 GROUP BY 1`, d.ID, d.Plan.Timezone, m.window.Start, m.window.End)
+				work.Queue(`SELECT COALESCE(sum(rx),0)::bigint,COALESCE(sum(tx),0)::bigint,COALESCE(bool_or(partial),false),min(bucket),max(bucket)
+ FROM traffic.interface_minute WHERE node_id=$1 AND bucket>=$2 AND bucket<$3`, d.ID, m.prevSince, prev.End)
 			}
-			prev, err := d.Plan.Previous(window)
-			if err != nil {
-				return err
-			}
-			prevs = append(prevs, prev)
-			// Daily totals grouped by local calendar date, DST included, so an
-			// unfinished day can never masquerade as a completed zero day.
-			work.Queue(`SELECT (bucket AT TIME ZONE $2)::date,COALESCE(sum(rx),0)::bigint,COALESCE(sum(tx),0)::bigint
- FROM traffic.interface_minute WHERE node_id=$1 AND bucket>=$3 AND bucket<$4 GROUP BY 1`, d.ID, d.Plan.Timezone, window.Start, window.End)
-			work.Queue(`SELECT COALESCE(sum(rx),0)::bigint,COALESCE(sum(tx),0)::bigint,COALESCE(bool_or(partial),false),min(bucket),max(bucket)
- FROM traffic.interface_minute WHERE node_id=$1 AND bucket>=$2 AND bucket<$3`, d.ID, prev.Start, prev.End)
+			metas[i] = m
 		}
 		if len(result) == 0 {
 			return nil
@@ -204,10 +230,12 @@ func (s *Server) readSystemsIn(ctx context.Context, now time.Time, loc *time.Loc
 		defer results.Close()
 		for i := range result {
 			d := &result[i]
+			m := metas[i]
 			var gap bool
 			if err := results.QueryRow().Scan(&d.RX, &d.TX, &gap); err != nil {
 				return err
 			}
+			d.HistoryHints = buildHistoryHints(d.Sample, m.window, now, m.loc)
 			if d.Plan == nil {
 				continue
 			}
@@ -218,17 +246,11 @@ func (s *Server) readSystemsIn(ctx context.Context, now time.Time, loc *time.Loc
 			}
 			for rows.Next() {
 				var day time.Time
-				var rx, tx, amount int64
+				var rx, tx int64
 				if err = rows.Scan(&day, &rx, &tx); err != nil {
 					break
 				}
-				amount = rx + tx
-				if d.Plan.Direction == "rx" {
-					amount = rx
-				} else if d.Plan.Direction == "tx" {
-					amount = tx
-				}
-				daily[day.Format(time.DateOnly)] += amount
+				daily[day.Format(time.DateOnly)] += safeSumBytes(rx, tx)
 			}
 			if err == nil {
 				err = rows.Err()
@@ -237,33 +259,40 @@ func (s *Server) readSystemsIn(ctx context.Context, now time.Time, loc *time.Loc
 			if err != nil {
 				return err
 			}
-			prev := prevs[i]
 			var prx, ptx int64
-			var pgap, covered bool
+			var pgap bool
 			var low, high *time.Time
 			if err := results.QueryRow().Scan(&prx, &ptx, &pgap, &low, &high); err != nil {
 				return err
 			}
-			used := prx + ptx
-			switch d.Plan.Direction {
-			case "rx":
-				used = prx
-			case "tx":
-				used = ptx
-			}
-			covered = !pgap && d.First != nil && !d.First.After(prev.Start) &&
-				low != nil && !low.After(prev.Start) &&
-				high != nil && !high.Before(prev.End.Add(-2*time.Minute))
-			if d.First == nil {
+			prevUsed := safeSumBytes(m.prevBase, safeSumBytes(prx, ptx))
+			prevCovered := !pgap && d.First != nil &&
+				!d.First.Truncate(time.Minute).After(m.prevSince) &&
+				(m.prevHas || (low != nil && !low.After(m.prev.Start))) &&
+				((m.prevHas && !m.prevSince.Before(m.prev.End.Add(-2*time.Minute))) || (high != nil && !high.Before(m.prev.End.Add(-2*time.Minute))))
+			if d.First == nil && !m.hasBase {
 				continue
 			}
-			incomplete := d.Stale || gap || d.First.After(windows[i].Start)
-			forecast, err := d.Plan.Calculate(now, windows[i], d.RX, d.TX, incomplete)
+			incomplete := d.Stale || gap || d.First == nil
+			if !incomplete {
+				if m.hasBase {
+					incomplete = d.First.Truncate(time.Minute).After(m.since)
+				} else {
+					incomplete = d.First.After(m.window.Start)
+				}
+			}
+			baseAt := ""
+			if m.hasBase {
+				baseAt = d.Plan.BaselineAt
+			}
+			forecast, err := d.Plan.CalculateWithBaseline(now, m.window, m.base, baseAt, d.RX, d.TX, incomplete)
 			if err != nil {
 				return err
 			}
-			forecast.Seasonal = d.Plan.Seasonal(now, windows[i], daily, incomplete)
-			forecast.Previous = &billing.Previous{Window: prev, Used: max(used, 0), Coverage: covered}
+			if !m.hasBase || !m.since.After(m.window.Start) {
+				forecast.Seasonal = d.Plan.Seasonal(now, m.window, daily, incomplete)
+			}
+			forecast.Previous = &billing.Previous{Window: m.prev, Used: max(prevUsed, 0), Coverage: prevCovered}
 			d.Forecast = &forecast
 		}
 		return results.Close()

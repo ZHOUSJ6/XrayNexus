@@ -236,7 +236,7 @@ func testUserLedger(t *testing.T, db *pgxpool.Pool) {
 		ID      uuid.UUID
 		Results []syncResult `json:"sync_results"`
 	}
-	body := `{"action":"create","name":"alice","quota":100,"reset_days":7,"max_ips":4,"sync_config":true,"apply":true,
+	body := `{"action":"create","name":"alice","quota":200,"reset_days":7,"max_ips":4,"sync_config":true,"apply":true,
  "targets":[{"node_id":"` + first.String() + `","inbound_tag":"in"},{"node_id":"` + first.String() + `","inbound_tag":"other"},{"node_id":"` + second.String() + `","inbound_tag":"in"}]}`
 	if json.Unmarshal(call(s.users, "/users", body).Body.Bytes(), &created) != nil || len(created.Results) != 2 {
 		t.Fatal("create failed")
@@ -264,12 +264,12 @@ func testUserLedger(t *testing.T, db *pgxpool.Pool) {
 	}
 	fetch := func() *httptest.ResponseRecorder { return call(s.consume, "/sub/"+sub.Token, "") }
 	w := fetch()
-	if w.Body.Len() != 0 || w.Header().Get("Subscription-Userinfo") != share.FormatUserInfo(21, 79, 100, 0) {
+	if w.Body.Len() != 0 || w.Header().Get("Subscription-Userinfo") != share.FormatUserInfo(42, 158, 200, 0) {
 		t.Fatal("exhausted user or duplicate accounting")
 	}
 	exec("UPDATE control.users SET last_reset_at=now()-interval '7 days' WHERE id=$1", created.ID)
 	w = fetch()
-	if w.Body.Len() != 0 || w.Header().Get("Subscription-Userinfo") != share.FormatUserInfo(0, 0, 100, 0) {
+	if w.Body.Len() != 0 || w.Header().Get("Subscription-Userinfo") != share.FormatUserInfo(0, 0, 200, 0) {
 		t.Fatal("lazy reset or unapplied config leak")
 	}
 	preview := call(s.dynamicSubscriptions, "/subscriptions", `{"action":"preview",`+payload+`}`).Body.String()
@@ -319,11 +319,11 @@ func testUserLedger(t *testing.T, db *pgxpool.Pool) {
 	}
 	call(s.dynamicSubscriptions, "/subscriptions", "")
 	exec("UPDATE traffic.subjects SET usage=usage+1,uplink=uplink+1 WHERE node_id=$1", second)
-	if fetch().Header().Get("Subscription-Userinfo") != share.FormatUserInfo(1, 0, 100, 0) {
+	if fetch().Header().Get("Subscription-Userinfo") != share.FormatUserInfo(2, 0, 200, 0) {
 		t.Fatal("early reset")
 	}
 	call(s.users, "/users", `{"action":"reset_usage","id":"`+created.ID.String()+`"}`)
-	if fetch().Header().Get("Subscription-Userinfo") != share.FormatUserInfo(0, 0, 100, 0) {
+	if fetch().Header().Get("Subscription-Userinfo") != share.FormatUserInfo(0, 0, 200, 0) {
 		t.Fatal("manual reset")
 	}
 	call(s.users, "/users", `{"action":"update","id":"`+created.ID.String()+`","name":"renamed","targets":[{"node_id":"`+first.String()+`","inbound_tag":"in"}],"sync_config":true}`)

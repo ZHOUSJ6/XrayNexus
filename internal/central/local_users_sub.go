@@ -89,6 +89,9 @@ func (s *localServer) listLocalUsers(w http.ResponseWriter, r *http.Request) {
 		var reset *int64
 		var sealed []byte
 		err := row.Scan(&u.ID, &u.Name, &u.Email, &u.Note, &u.Tags, &u.Enabled, &u.Quota, &u.Expiry, &u.ResetDays, &reset, &u.MaxIPs, &u.MaxConnections, &u.Used, &u.Uplink, &u.Downlink, &sealed, &created, localJSON(&u.Bindings), &u.Subscriptions)
+		u.Used = bidirectional(u.Used)
+		u.Uplink = bidirectional(u.Uplink)
+		u.Downlink = bidirectional(u.Downlink)
 		u.Created = time.Unix(created, 0).UTC()
 		u.LastReset = localSeconds(reset)
 		if err != nil || s.vault == nil {
@@ -663,6 +666,9 @@ func (s *localServer) subscriber(ctx context.Context, tx *sql.Tx, sub *dynamicSu
 	if err != nil {
 		return u, err
 	}
+	u.up = bidirectional(u.up)
+	u.down = bidirectional(u.down)
+	u.used = bidirectional(u.used)
 	u.secret, err = s.openUser(id, sealed)
 	if err != nil || len(sub.Targets) > 0 {
 		return u, err

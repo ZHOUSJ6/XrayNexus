@@ -44,6 +44,9 @@ func (s *Server) subscriber(ctx context.Context, tx pgx.Tx, sub *dynamicSub) (su
 	if err != nil {
 		return u, err
 	}
+	u.up = bidirectional(u.up)
+	u.down = bidirectional(u.down)
+	u.used = bidirectional(u.used)
 	u.secret, err = s.openUser(id, sealed)
 	if err != nil || len(sub.Targets) > 0 {
 		return u, err

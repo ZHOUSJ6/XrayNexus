@@ -294,6 +294,10 @@ func (s *Server) snapshotIn(ctx context.Context, period string, filter *uuid.UUI
 			if err = nodes.Scan(&n.ID, &n.Name, &n.Created, &n.LastSeen, &n.Revoked, &n.Active, &n.Up, &n.Down, &n.Entry, &n.Relay, &n.Role, &n.PublicHost); err != nil {
 				return err
 			}
+			n.Up = bidirectional(n.Up)
+			n.Down = bidirectional(n.Down)
+			n.Entry = bidirectional(n.Entry)
+			n.Relay = bidirectional(n.Relay)
 			n.Online = !n.Revoked && n.LastSeen != nil && result.Now.Sub(*n.LastSeen) < 90*time.Second
 			if !n.Online {
 				n.Active = 0
@@ -337,6 +341,8 @@ func (s *Server) snapshotIn(ctx context.Context, period string, filter *uuid.UUI
 			if err = series.Scan(&b.At, &b.Up, &b.Down); err != nil {
 				return err
 			}
+			b.Up = bidirectional(b.Up)
+			b.Down = bidirectional(b.Down)
 			if indexByUnix == nil {
 				i := int(b.At.Sub(start) / width)
 				if i >= 0 && i < count {

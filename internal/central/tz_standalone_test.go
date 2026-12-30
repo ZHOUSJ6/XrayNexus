@@ -65,8 +65,8 @@ func TestStandaloneTimezones(t *testing.T) {
 		t.Fatalf("series len = %d, want 7", len(snap.Series))
 	}
 	last := snap.Series[6]
-	if !last.At.Equal(todayLocal.UTC()) || !last.Reported || last.Up != 123 || last.Down != 456 {
-		t.Fatalf("7d last bucket = %+v, want at=%s up=123 down=456", last, todayLocal.UTC())
+	if !last.At.Equal(todayLocal.UTC()) || !last.Reported || last.Up != 246 || last.Down != 912 {
+		t.Fatalf("7d last bucket = %+v, want at=%s up=246 down=912", last, todayLocal.UTC())
 	}
 
 	wantHour := sampleAt.In(loc).Format("2006-01-02 15:00")
@@ -78,15 +78,15 @@ func TestStandaloneTimezones(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(res.Rows) != 1 || res.Rows[0].Keys[0] != wantHour || res.Up != 123 || res.Down != 456 {
-		t.Fatalf("local analysis = %+v, want key %q 123/456", res, wantHour)
+	if len(res.Rows) != 1 || res.Rows[0].Keys[0] != wantHour || res.Up != 246 || res.Down != 912 {
+		t.Fatalf("local analysis = %+v, want key %q 246/912", res, wantHour)
 	}
 
 	sys, err := srv.readLocalSystems(t.Context(), now, loc)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(sys) != 1 || sys[0].Today != 579 || sys[0].Month != 579 {
-		t.Fatalf("local systems = %+v, want today=579 month=579", sys)
+	if len(sys) != 1 || sys[0].Today != 1158 || sys[0].Month != 1158 {
+		t.Fatalf("local systems = %+v, want today=1158 month=1158", sys)
 	}
 }

@@ -33,7 +33,7 @@ func TestStandaloneRankingPages(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if report.Up != 30 || report.Down != 30 || report.Starts != 10 {
+		if report.Up != 60 || report.Down != 60 || report.Starts != 10 {
 			t.Fatalf("offset %d changed totals: %+v", offset, report)
 		}
 		remaining := max(0, 5-offset-2)

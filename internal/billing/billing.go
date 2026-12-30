@@ -1,22 +1,29 @@
 // Package billing computes VPS billing windows from interface deltas.
+// All server plans use bidirectional accounting (RX + TX) with optional
+// initial vendor/external baseline offsets.
 package billing
 
 import (
 	"errors"
+	"math"
 	"time"
 	_ "time/tzdata"
 )
 
+const maxBytes = 9_000_000_000_000_000
+
 // Amounts use integer bytes and hundredths of the configured currency.
 type Plan struct {
-	Quota     int64  `json:"quota"`
-	Cost      int64  `json:"cost"`
-	Currency  string `json:"currency"`
-	Direction string `json:"direction"`
-	Timezone  string `json:"timezone"`
-	Reset     int    `json:"reset_day"`
-	Days      int    `json:"cycle_days"`
-	Anchor    string `json:"anchor"`
+	Quota      int64  `json:"quota"`
+	Cost       int64  `json:"cost"`
+	Currency   string `json:"currency"`
+	Direction  string `json:"direction"`
+	Timezone   string `json:"timezone"`
+	Reset      int    `json:"reset_day"`
+	Days       int    `json:"cycle_days"`
+	Anchor     string `json:"anchor"`
+	Baseline   int64  `json:"baseline_bytes,omitempty"`
+	BaselineAt string `json:"baseline_at,omitempty"`
 }
 type Window struct {
 	Start time.Time `json:"start"`
@@ -24,17 +31,19 @@ type Window struct {
 }
 type Forecast struct {
 	Window
-	Used      int64     `json:"used"`
-	Remaining int64     `json:"remaining"`
-	Overage   int64     `json:"overage"`
-	Percent   float64   `json:"percent"`
-	Threshold int       `json:"threshold"`
-	Partial   bool      `json:"partial"`
-	Average   *float64  `json:"daily_average"`
-	Predicted *float64  `json:"predicted"`
-	Budget    *float64  `json:"daily_budget"`
-	Seasonal  *float64  `json:"seasonal_predicted"`
-	Previous  *Previous `json:"previous"`
+	Used       int64     `json:"used"`
+	Remaining  int64     `json:"remaining"`
+	Overage    int64     `json:"overage"`
+	Percent    float64   `json:"percent"`
+	Threshold  int       `json:"threshold"`
+	Partial    bool      `json:"partial"`
+	Baseline   int64     `json:"baseline_bytes,omitempty"`
+	BaselineAt string    `json:"baseline_at,omitempty"`
+	Average    *float64  `json:"daily_average"`
+	Predicted  *float64  `json:"predicted"`
+	Budget     *float64  `json:"daily_budget"`
+	Seasonal   *float64  `json:"seasonal_predicted"`
+	Previous   *Previous `json:"previous"`
 }
 
 // Previous is the finished billing period shown next to the current one.
@@ -46,9 +55,69 @@ type Previous struct {
 
 var errPlan = errors.New("invalid plan")
 
+// Normalize forces the plan onto bidirectional accounting and validates fields
+// for persistence. New or updated plans must not select one-way billing.
+func (p Plan) Normalize(now time.Time) (Plan, error) {
+	if p.Direction != "" && p.Direction != "both" {
+		return Plan{}, errPlan
+	}
+	p.Direction = "both"
+	if p.Days != 0 && p.Reset == 0 {
+		p.Reset = 1
+	}
+	if p.Baseline < 0 || p.Baseline > maxBytes {
+		return Plan{}, errPlan
+	}
+	if p.Baseline > 0 && p.BaselineAt == "" {
+		return Plan{}, errPlan
+	}
+	if p.BaselineAt != "" {
+		at, err := time.Parse(time.RFC3339, p.BaselineAt)
+		if err != nil || at.Year() < 2000 || at.Year() > 2200 || at.After(now.Add(5*time.Minute)) {
+			return Plan{}, errPlan
+		}
+		p.BaselineAt = at.UTC().Format(time.RFC3339)
+	}
+	if _, err := p.Period(now); err != nil {
+		return Plan{}, err
+	}
+	return p, nil
+}
+
+// BaselineWindow reports whether the plan's baseline reading falls inside w.
+// When active, callers must sum interface deltas only from since (inclusive)
+// so bytes already captured in the baseline are never double-counted.
+func (p Plan) BaselineWindow(w Window) (base int64, since time.Time, active bool) {
+	if p.Baseline < 0 || p.Baseline > maxBytes || p.BaselineAt == "" {
+		return 0, w.Start, false
+	}
+	at, err := time.Parse(time.RFC3339, p.BaselineAt)
+	if err != nil {
+		return 0, w.Start, false
+	}
+	at = at.UTC()
+	if at.Before(w.Start) || !at.Before(w.End) {
+		return 0, w.Start, false
+	}
+	since = at.Truncate(time.Minute)
+	if !since.Equal(at) {
+		since = since.Add(time.Minute)
+	}
+	if since.After(w.End) {
+		since = w.End
+	}
+	return p.Baseline, since, true
+}
+
 func (p Plan) Period(now time.Time) (Window, error) {
-	if p.Quota < 1 || p.Quota > 9_000_000_000_000_000 || p.Cost < 0 || p.Cost > 1_000_000_000 || len(p.Currency) != 3 ||
-		p.Direction != "rx" && p.Direction != "tx" && p.Direction != "both" || p.Reset < 1 || p.Reset > 31 || p.Timezone == "" || p.Timezone == "Local" || len(p.Timezone) > 64 || p.Days < 0 || p.Days > 366 {
+	resetOK := p.Reset >= 1 && p.Reset <= 31
+	if p.Days != 0 {
+		resetOK = p.Reset >= 0 && p.Reset <= 31
+	}
+	dirOK := p.Direction == "" || p.Direction == "both" || p.Direction == "rx" || p.Direction == "tx"
+	if p.Quota < 1 || p.Quota > maxBytes || p.Cost < 0 || p.Cost > 1_000_000_000 || len(p.Currency) != 3 ||
+		!dirOK || !resetOK || p.Timezone == "" || p.Timezone == "Local" || len(p.Timezone) > 64 || p.Days < 0 || p.Days > 366 ||
+		p.Baseline < 0 || p.Baseline > maxBytes {
 		return Window{}, errPlan
 	}
 	for _, c := range p.Currency {
@@ -91,25 +160,35 @@ func calendarDays(a, b time.Time) int {
 	}
 	return int(day(b) - day(a))
 }
+
 func (p Plan) Calculate(at time.Time, w Window, rx, tx int64, partial bool) (Forecast, error) {
-	if !w.Start.Before(w.End) || rx < 0 || tx < 0 || p.Quota < 1 {
+	return p.CalculateWithBaseline(at, w, 0, "", rx, tx, partial)
+}
+
+// CalculateWithBaseline computes bidirectional (RX + TX) usage plus an
+// optional period-scoped baseline reading taken at baselineAt.
+func (p Plan) CalculateWithBaseline(at time.Time, w Window, base int64, baselineAt string, rx, tx int64, partial bool) (Forecast, error) {
+	if !w.Start.Before(w.End) || rx < 0 || tx < 0 || base < 0 || p.Quota < 1 {
 		return Forecast{}, errPlan
 	}
-	var used int64
-	switch p.Direction {
-	case "rx":
-		used = rx
-	case "tx":
-		used = tx
-	case "both":
-		used = rx + tx
-	default:
+	if rx > math.MaxInt64-tx {
 		return Forecast{}, errPlan
 	}
-	if used < 0 {
+	delta := rx + tx
+	if base > math.MaxInt64-delta {
 		return Forecast{}, errPlan
 	}
-	f := Forecast{Window: w, Used: used, Remaining: max(p.Quota-used, 0), Overage: max(used-p.Quota, 0), Percent: float64(used) * 100 / float64(p.Quota), Partial: partial}
+	used := base + delta
+	f := Forecast{
+		Window:     w,
+		Used:       used,
+		Remaining:  max(p.Quota-used, 0),
+		Overage:    max(used-p.Quota, 0),
+		Percent:    float64(used) * 100 / float64(p.Quota),
+		Partial:    partial,
+		Baseline:   base,
+		BaselineAt: baselineAt,
+	}
 	for _, level := range []int{70, 90, 100} {
 		if f.Percent >= float64(level) {
 			f.Threshold = level
@@ -155,8 +234,8 @@ func (p Plan) Previous(window Window) (Window, error) {
 
 // Seasonal predicts whole-period usage from the completed local days of the
 // current window, sizing working days and weekend days separately. daily maps
-// each billing-timezone YYYY-MM-DD to direction-filtered bytes; days that have
-// not ended are ignored. It returns nil when sampling is incomplete, when any
+// each billing-timezone YYYY-MM-DD to bidirectional bytes; days that have not
+// ended are ignored. It returns nil when sampling is incomplete, when any
 // completed day is missing, when both kinds are not covered by at least one
 // sample, when the map holds days beyond today, or on negative data.
 func (p Plan) Seasonal(now time.Time, window Window, daily map[string]int64, partial bool) *float64 {

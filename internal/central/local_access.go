@@ -67,11 +67,11 @@ func (s *localServer) localCompiledPolicy(ctx context.Context) (meter.Policy, er
 		return p, err
 	}
 	rows, err := tx.QueryContext(ctx, localUserTotals+`SELECT a.kind,a.subject,a.mode,a.expiry,a.max_ips,a.max_connections,
- a.quota>0 AND coalesce(t.usage,0)-a.baseline>=a.quota FROM access a LEFT JOIN traffic_subjects t USING(node_id,kind,subject)
+ a.quota>0 AND coalesce(t.usage,0)-a.baseline>=(a.quota+1)/2 FROM access a LEFT JOIN traffic_subjects t USING(node_id,kind,subject)
  WHERE a.node_id=?1 AND (a.mode<>'normal' OR a.quota>0 OR a.expiry>0 OR a.max_ips>0 OR a.max_connections>0)
  UNION ALL
  SELECT DISTINCT 'user',b.pseudonym,CASE WHEN u.enabled THEN 'normal' ELSE 'block' END,
- u.expiry,u.max_ips,u.max_connections,u.quota>0 AND coalesce(totals.used,0)-u.baseline>=u.quota
+ u.expiry,u.max_ips,u.max_connections,u.quota>0 AND coalesce(totals.used,0)-u.baseline>=(u.quota+1)/2
  FROM user_bindings b JOIN users u ON u.id=b.user_id
  LEFT JOIN totals ON totals.user_id=u.id
  WHERE b.node_id=?1 AND b.pseudonym<>''`, s.node)
@@ -217,6 +217,9 @@ func (s *localServer) listLocalSubjects(w http.ResponseWriter, r *http.Request) 
 			fail(w, 503, "对象读取失败")
 			return
 		}
+		v.Used = bidirectional(v.Used)
+		v.Uplink = bidirectional(v.Uplink)
+		v.Downlink = bidirectional(v.Downlink)
 		v.First, v.Last, v.LastReset = localMillis(first), localMillis(last), localSeconds(reset)
 		items = append(items, v)
 	}

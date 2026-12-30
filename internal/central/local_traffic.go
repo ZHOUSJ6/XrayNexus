@@ -30,6 +30,7 @@ var localTrafficSchema = []string{
 		name TEXT NOT NULL,
 		role TEXT NOT NULL,
 		public_host TEXT NOT NULL DEFAULT '',
+		plan TEXT NOT NULL DEFAULT '',
 		created_ms INTEGER NOT NULL,
 		last_seen_ms INTEGER,
 		connections INTEGER NOT NULL DEFAULT 0
@@ -140,6 +141,15 @@ func (s *localServer) initTraffic() error {
 	}
 	if !hasHost {
 		if _, err := tx.ExecContext(ctx, `ALTER TABLE traffic_meta ADD COLUMN public_host TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
+	}
+	var hasPlan bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pragma_table_info('traffic_meta') WHERE name='plan')`).Scan(&hasPlan); err != nil {
+		return err
+	}
+	if !hasPlan {
+		if _, err := tx.ExecContext(ctx, `ALTER TABLE traffic_meta ADD COLUMN plan TEXT NOT NULL DEFAULT ''`); err != nil {
 			return err
 		}
 	}

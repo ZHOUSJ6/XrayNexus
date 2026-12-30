@@ -283,7 +283,7 @@ func TestStandalonePolicyAndAnalysis(t *testing.T) {
 	b := localBatch(localSubject, p.Hash())
 	f.call("/api/v2/batches", b, 200)
 	f.call("/api/v2/batches", b, 200)
-	if v := list(); !v.Applied || !v.Allowlist || len(v.Items) != 1 || v.Items[0].Used != 50 || v.Items[0].Uplink != 12 || v.Items[0].Downlink != 38 || v.Items[0].First.UnixMilli() != b.Flows[0].Started {
+	if v := list(); !v.Applied || !v.Allowlist || len(v.Items) != 1 || v.Items[0].Used != 100 || v.Items[0].Uplink != 24 || v.Items[0].Downlink != 76 || v.Items[0].First.UnixMilli() != b.Flows[0].Started {
 		t.Fatal("incorrect subject usage", v)
 	}
 	live := func() string {
@@ -306,7 +306,7 @@ func TestStandalonePolicyAndAnalysis(t *testing.T) {
 	}
 	path := "analysis?group=identity,user_id,source_ip,node&q=192.0.2.1"
 	result := localDecodeTest[analysisResult](t, f.call(path, nil, 200))
-	if len(result.Rows) != 1 || result.Rows[0].Keys[0] != "AliceAlias" || result.UserLabels[localSubject] != "AliceAlias" || result.IPNotes["192.0.2.1"] != "home-address" || result.Up != 12 || result.Down != 38 {
+	if len(result.Rows) != 1 || result.Rows[0].Keys[0] != "AliceAlias" || result.UserLabels[localSubject] != "AliceAlias" || result.IPNotes["192.0.2.1"] != "home-address" || result.Up != 24 || result.Down != 76 {
 		t.Fatal("analysis mismatch", result)
 	}
 	filtered := localDecodeTest[analysisResult](t, f.call("analysis?group=user_id&f.identity=AliceAlias", nil, 200))
@@ -321,7 +321,7 @@ func TestStandalonePolicyAndAnalysis(t *testing.T) {
 	if list().Applied {
 		t.Fatal("stale policy acknowledgement")
 	}
-	f.call(access, localPayload{"kind": "user", "mode": "normal", "subject": localSubject, "quota": 50, "reset_days": 1}, 202)
+	f.call(access, localPayload{"kind": "user", "mode": "normal", "subject": localSubject, "quota": 100, "reset_days": 1}, 202)
 	ip["mode"] = "block"
 	f.call(access, ip, 202)
 	p = f.report(supervisor.Report{Fingerprint: fp}).Policy
@@ -336,7 +336,7 @@ func TestStandalonePolicyAndAnalysis(t *testing.T) {
 	b.At = time.Now().UnixMilli()
 	b.Flows[0].Up += 5
 	f.call("/api/v2/batches", b, 200)
-	if list().Items[0].Used != 5 {
+	if list().Items[0].Used != 10 {
 		t.Fatal("incorrect incremental accounting")
 	}
 	f.call(access, localPayload{"kind": "user", "mode": "normal", "subject": localSubject, "reset": true}, 202)
@@ -410,7 +410,7 @@ func TestStandaloneUsersAndSubscriptions(t *testing.T) {
 	f.report(supervisor.Report{})
 	target := localPayload{"node_id": f.node, "inbound_tag": "in"}
 	f.call("users", localPayload{"action": "create", "name": "foreign", "targets": []localPayload{{"node_id": uuid.New(), "inbound_tag": "in"}}}, 409)
-	user := f.issue("users", localPayload{"action": "create", "name": "alice", "email": "alice@test", "uuid": clientID, "password": password, "flow": "xtls-rprx-vision", "quota": 50, "reset_days": 1, "max_ips": 3, "targets": []localPayload{target}, "sync_config": true, "apply": true})
+	user := f.issue("users", localPayload{"action": "create", "name": "alice", "email": "alice@test", "uuid": clientID, "password": password, "flow": "xtls-rprx-vision", "quota": 100, "reset_days": 1, "max_ips": 3, "targets": []localPayload{target}, "sync_config": true, "apply": true})
 	if len(user.Results) != 1 || !user.Results[0].Applied || user.Results[0].Revision != 2 || user.Results[0].Error != "" {
 		t.Fatal("auto-apply", user.Results)
 	}
@@ -468,7 +468,7 @@ func TestStandaloneUsersAndSubscriptions(t *testing.T) {
 	if err != nil || !strings.Contains(string(raw), "vless://"+clientID+"@edge.test") || strings.Contains(string(raw), otherID) || strings.Contains(string(raw), keys["private_key"]) {
 		t.Fatal("wrong base64 delivery")
 	}
-	if w.Header().Get("Subscription-Userinfo") != share.FormatUserInfo(0, 0, 50, 0) || w.Header().Get("Profile-Title") != share.FormatProfileTitle("Private") || w.Header().Get("Profile-Update-Interval") != "12" {
+	if w.Header().Get("Subscription-Userinfo") != share.FormatUserInfo(0, 0, 100, 0) || w.Header().Get("Profile-Title") != share.FormatProfileTitle("Private") || w.Header().Get("Profile-Update-Interval") != "12" {
 		t.Fatal("subscription headers")
 	}
 	for _, tc := range []struct{ query, agent, contains string }{
@@ -601,18 +601,18 @@ func TestStandaloneUsersAndSubscriptions(t *testing.T) {
 	if err != nil || p.Users[localSubject].MaxIPs != 1 || !p.Users[localSubject].Exhausted {
 		t.Fatal("merged policy", err)
 	}
-	if u := checkUsers(); u.Used != 50 || u.Subscriptions != 1 {
+	if u := checkUsers(); u.Used != 100 || u.Subscriptions != 1 {
 		t.Fatal("usage or subscription count")
 	}
-	if w := fetch("?target=links", 200); w.Body.Len() != 0 || w.Header().Get("Subscription-Userinfo") != share.FormatUserInfo(12, 38, 50, 0) || !strings.Contains(portal(), "流量已用尽") {
+	if w := fetch("?target=links", 200); w.Body.Len() != 0 || w.Header().Get("Subscription-Userinfo") != share.FormatUserInfo(24, 76, 100, 0) || !strings.Contains(portal(), "流量已用尽") {
 		t.Fatal("quota enforcement")
 	}
 	f.exec("UPDATE users SET last_reset_at=unixepoch()-86401")
-	if w := fetch("?target=links", 200); w.Body.Len() == 0 || w.Header().Get("Subscription-Userinfo") != share.FormatUserInfo(0, 0, 50, 0) {
+	if w := fetch("?target=links", 200); w.Body.Len() == 0 || w.Header().Get("Subscription-Userinfo") != share.FormatUserInfo(0, 0, 100, 0) {
 		t.Fatal("periodic user reset")
 	}
 	f.exec("UPDATE traffic_subjects SET usage=usage+1,uplink=uplink+1 WHERE kind='user'")
-	if checkUsers().Used != 1 {
+	if checkUsers().Used != 2 {
 		t.Fatal("reset repeated too early")
 	}
 	f.issue("users", localPayload{"action": "reset_usage", "id": user.ID})
@@ -664,7 +664,7 @@ func TestStandaloneUnlabelledAndSharedSubjects(t *testing.T) {
 	f.report(supervisor.Report{})
 	f.call(f.prefix+"manager", localPayload{"action": "apply", "revision": 1, "confirm": true}, 202)
 	job := f.report(supervisor.Report{})
-	user := f.issue("users", localPayload{"action": "create", "name": "shared", "uuid": id, "quota": 51, "targets": []localPayload{
+	user := f.issue("users", localPayload{"action": "create", "name": "shared", "uuid": id, "quota": 101, "targets": []localPayload{
 		{"node_id": f.node, "inbound_tag": "a"}, {"node_id": f.node, "inbound_tag": "b"},
 	}})
 	clients := []supervisor.ClientBinding{
@@ -694,7 +694,7 @@ func TestStandaloneUnlabelledAndSharedSubjects(t *testing.T) {
 		t.Fatal("shared subject counted twice", err)
 	}
 	data := localDecodeTest[struct{ Users []userView }](t, f.call("users", nil, 200))
-	if len(data.Users) != 1 || data.Users[0].Used != 50 || len(data.Users[0].Bindings) != 2 {
+	if len(data.Users) != 1 || data.Users[0].Used != 100 || len(data.Users[0].Bindings) != 2 {
 		t.Fatal("wrong deduplicated totals")
 	}
 	f.issue("users", localPayload{"action": "reset_usage", "id": user.ID})
@@ -723,7 +723,7 @@ func TestStandaloneGeoAndAccessLimit(t *testing.T) {
 		More  bool
 	}
 	ips := localDecodeTest[subjects](t, f.call(path+"?kind=ip", nil, 200))
-	if len(ips.Items) != 1 || ips.Items[0].Geo == nil || ips.Items[0].Geo.Country != "US" || ips.Items[0].Used != 50 {
+	if len(ips.Items) != 1 || ips.Items[0].Geo == nil || ips.Items[0].Geo.Country != "US" || ips.Items[0].Used != 100 {
 		t.Fatal("IP metadata")
 	}
 	f.exec(`WITH RECURSIVE seq(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM seq WHERE i<8191)

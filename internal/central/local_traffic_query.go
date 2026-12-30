@@ -112,6 +112,8 @@ func (s *localServer) localSnapshot(ctx context.Context, period string, filter *
 	if err := tx.QueryRowContext(ctx, `SELECT coalesce(sum(uplink),0),coalesce(sum(downlink),0) FROM traffic_node_hour WHERE node_id=? AND bucket_ms>=?`, node, startMs).Scan(&up, &down); err != nil {
 		return result, err
 	}
+	up = bidirectional(up)
+	down = bidirectional(down)
 	n := Node{ID: s.node, Name: name, PublicHost: host, Created: time.UnixMilli(createdMs).UTC(), Role: role, Up: up, Down: down, Entry: up + down, Active: connections}
 	if lastSeenMs.Valid {
 		seen := time.UnixMilli(lastSeenMs.Int64).UTC()
@@ -178,6 +180,8 @@ func (s *localServer) localSnapshot(ctx context.Context, period string, filter *
 		if err := rows.Scan(&atMs, &b.Up, &b.Down); err != nil {
 			return result, err
 		}
+		b.Up = bidirectional(b.Up)
+		b.Down = bidirectional(b.Down)
 		if indexByUnix == nil {
 			b.At = time.UnixMilli(atMs).UTC()
 			if i := int(b.At.Sub(start) / width); i >= 0 && i < count {
@@ -268,6 +272,10 @@ func (s *localServer) queryLocalLive(ctx context.Context, n *liveNode, found *bo
 	}
 	for i := range n.Flows {
 		f := &n.Flows[i]
+		f.Up = bidirectional(f.Up)
+		f.Down = bidirectional(f.Down)
+		f.UpRate = bidirectional(f.UpRate)
+		f.DownRate = bidirectional(f.DownRate)
 		f.UserLabel = labels[f.User]
 		if cur != nil && cur.HasLocations() {
 			if f.SourceGeo == (classify.Location{}) && f.Source != "" {
@@ -474,6 +482,8 @@ func (s *localServer) analyzeLocal(ctx context.Context, f filter) (analysisResul
 		if json.Unmarshal([]byte(labels), &r.Keys) != nil {
 			return result, errors.New("analysis labels are corrupt")
 		}
+		r.Up = bidirectional(r.Up)
+		r.Down = bidirectional(r.Down)
 		r.Partial = partial != 0
 		r.First = time.UnixMilli(firstMs).UTC()
 		r.Last = time.UnixMilli(lastMs).UTC()

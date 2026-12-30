@@ -64,8 +64,8 @@ for period, size in (("24h", 24), ("7d", 7), ("30d", 30)):
     assert len(data["nodes"]) == 1 and len(data["series"]) == size
     assert data["nodes"][0]["revoked"] and data["nodes"][0]["active_connections"] == 0
     assert sum(row["reported"] for row in data["series"]) == 1
-    assert sum(row["uplink_bytes"] for row in data["series"]) == 128
-    assert sum(row["downlink_bytes"] for row in data["series"]) == 4097
+    assert sum(row["uplink_bytes"] for row in data["series"]) == 256
+    assert sum(row["downlink_bytes"] for row in data["series"]) == 8194
     assert [x["action"] for x in data["operations"]] == ["revoke", "rotate", "create"]
 request("logout", {}, status=204)
 request("overview", status=401)

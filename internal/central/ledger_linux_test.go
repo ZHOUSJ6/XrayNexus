@@ -89,7 +89,7 @@ func TestDisposableLedger(t *testing.T) {
 		t.Fatal(err)
 	}
 	snap, err := s.snapshot(ctx, "24h", &id)
-	if err != nil || len(snap.Nodes) != 1 || snap.Nodes[0].Active != 0 || snap.Nodes[0].Up != 23 || snap.Nodes[0].Down != 912 {
+	if err != nil || len(snap.Nodes) != 1 || snap.Nodes[0].Active != 0 || snap.Nodes[0].Up != 46 || snap.Nodes[0].Down != 1824 {
 		t.Fatal("bad recovered totals", err)
 	}
 	b.Flows[0].Down++
@@ -134,7 +134,7 @@ func TestDisposableLedger(t *testing.T) {
 			t.Fatal("full replay", dup, err)
 		}
 		got, err := s.snapshot(ctx, "24h", &id)
-		if err != nil || got.Nodes[0].Active != 0 || got.Nodes[0].Up != 46 || got.Nodes[0].Down != 912+911+1234 {
+		if err != nil || got.Nodes[0].Active != 0 || got.Nodes[0].Up != 92 || got.Nodes[0].Down != (912+911+1234)*2 {
 			t.Fatal("wrong totals", err)
 		}
 	})

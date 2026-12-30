@@ -471,6 +471,8 @@ func (s *Server) analyze(ctx context.Context, f filter) (analysisResult, error) 
 			if err := rows.Scan(&r.Keys, &r.Kind, &count, &r.Up, &r.Down, &r.Starts, &r.Partial, &r.First, &r.Last); err != nil {
 				return err
 			}
+			r.Up = bidirectional(r.Up)
+			r.Down = bidirectional(r.Down)
 			result.addRow(r, count)
 		}
 		if err := rows.Err(); err != nil {

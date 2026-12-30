@@ -27,11 +27,20 @@ func (a *Agent) metrics(ctx context.Context) {
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
 	warned := false
+	var cachedHistory hoststats.ExternalHistory
+	var lastHistory time.Time
 	for ctx.Err() == nil {
 		current, err := hoststats.Read(device)
 		if err == nil {
 			// Pin the first default route, even if routing later changes.
 			device = current.Device
+			if lastHistory.IsZero() || time.Since(lastHistory) >= 5*time.Minute {
+				if h, hErr := hoststats.ReadVnstat(ctx, device); hErr == nil {
+					cachedHistory = h
+				}
+				lastHistory = time.Now()
+			}
+			current.History = cachedHistory
 			if latest := probes.snapshot(); latest != nil {
 				copy(current.Probes[:], latest)
 			}

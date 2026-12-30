@@ -48,6 +48,13 @@ func (s *Server) live(w http.ResponseWriter, r *http.Request) {
 		if !n.Fresh {
 			n.Flows = []liveFlow{}
 		}
+		for i := range n.Flows {
+			f := &n.Flows[i]
+			f.Up = bidirectional(f.Up)
+			f.Down = bidirectional(f.Down)
+			f.UpRate = bidirectional(f.UpRate)
+			f.DownRate = bidirectional(f.DownRate)
+		}
 		list = append(list, n)
 	}
 	if rows.Err() != nil {

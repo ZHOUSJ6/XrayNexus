@@ -70,14 +70,14 @@ def bench(count):
             r = request("/api/v1/analysis?" + query)
             reads.append(time.perf_counter() - before)
             assert (r["uplink_bytes"], r["downlink_bytes"], r["starts"]) == (
-                up,
-                down,
+                up * 2,
+                down * 2,
                 starts,
             )
             for field in ("uplink_bytes", "downlink_bytes", "starts"):
                 assert sum(row[field] for row in r["rows"]) == r[field]
     status = p.overview(node)
-    assert status["active_connections"] == 0 and status["downlink_bytes"] == down
+    assert status["active_connections"] == 0 and status["downlink_bytes"] == down * 2
     print(
         f"PASS {count} unique labels/batch, {starts} starts, {up + down} bytes, p95 across 20 writes {p95(writes)} ms, 80 reads {p95(reads)} ms"
     )

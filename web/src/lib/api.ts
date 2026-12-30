@@ -135,11 +135,13 @@ export interface BillingPlan {
   quota: number
   cost: number
   currency: string
-  direction: 'rx' | 'tx' | 'both'
+  direction: 'both'
   timezone: string
   reset_day: number
   cycle_days: number
   anchor: string
+  baseline_bytes?: number
+  baseline_at?: string
 }
 
 export interface BillingForecast {
@@ -151,6 +153,8 @@ export interface BillingForecast {
   percent: number
   threshold: number
   partial: boolean
+  baseline_bytes?: number
+  baseline_at?: string
   daily_average: number | null
   predicted: number | null
   daily_budget: number | null
@@ -161,6 +165,29 @@ export interface BillingForecast {
     used: number
     coverage: boolean
   }
+}
+
+export interface HostHistoryDay {
+  date: string
+  rx: number
+  tx: number
+}
+
+export interface HostExternalHistory {
+  source: string
+  updated_at_ms?: number
+  month_bytes?: number
+  days?: HostHistoryDay[]
+}
+
+export interface HistoryHint {
+  source: 'vnstat' | 'boot' | string
+  bytes: number
+  at: string
+  in_window: boolean
+  covered_days?: number
+  from_month?: boolean
+  boot_at?: string
 }
 
 export interface HostResource {
@@ -184,6 +211,7 @@ export interface HostResource {
     rx: number
     tx: number
     probes?: ProbeStatus[]
+    history?: HostExternalHistory
   }
   diff: null | {
     cpu: number | null
@@ -194,6 +222,7 @@ export interface HostResource {
   }
   plan: BillingPlan | null
   forecast: BillingForecast | null
+  history_hints?: HistoryHint[]
 }
 
 export interface AnalysisRow extends Usage {

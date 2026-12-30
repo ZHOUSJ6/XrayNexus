@@ -161,13 +161,13 @@ def replay():
     send(last)
     assert send(last)["duplicate"]
     assert (
-        overview(n)["downlink_bytes"] == 250 and overview(n)["active_connections"] == 0
+        overview(n)["downlink_bytes"] == 500 and overview(n)["active_connections"] == 0
     )
     send(batch(5, 300), 409)
     old = epoch
     epoch = uuid.uuid4().hex
     send(batch(1, 12))
-    assert overview(n)["downlink_bytes"] == 262
+    assert overview(n)["downlink_bytes"] == 524
     send(dict(batch(5, 400), epoch=old), 409)
     print(
         "PASS PostgreSQL: concurrent replay, rollback, strict sequence, closure and core restart"
@@ -196,7 +196,7 @@ def check_offline_closed():
                         core["transfer"](peer, client, 97 + index * 10 + j)
                         up += 13 + index + j
                         down += 97 + index * 10 + j
-            return (source, core["user_id"](user)), (up, down, 32)
+            return (source, core["user_id"](user)), (up * 2, down * 2, 32)
 
         with concurrent.futures.ThreadPoolExecutor(8) as pool:
             expected = dict(pool.map(series, range(8)))
@@ -267,7 +267,7 @@ def check_enospc():
         target = stack.enter_context(core["listener"]("127.0.0.7"))
         client, peer = core["connect"](stack, port, "127.0.0.2", core["USER"], target)
         core["transfer"](client, peer, 512)
-        wait(lambda: overview(n)["uplink_bytes"] == 512)
+        wait(lambda: overview(n)["uplink_bytes"] == 1024)
         space = state / "fixture.bin"
         with space.open("xb", buffering=0) as f:
             try:
@@ -287,11 +287,11 @@ def check_enospc():
         space.unlink()
         wait(
             lambda: (
-                overview(n)["downlink_bytes"] == 1048716
+                overview(n)["downlink_bytes"] == 2097432
                 and overview(n)["active_connections"] == 0
             )
         )
-        assert overview(n)["uplink_bytes"] == 531
+        assert overview(n)["uplink_bytes"] == 1062
         assert not list(state.glob(".staging-*"))
         print(
             "PASS real ENOSPC: agent withheld ACK, continued transfer, closure and 531 up / 1048716 down after recovery"
@@ -340,7 +340,7 @@ def check_fleet():
 
     for i in range(3):
         assert not push(i, 1, start, 101)["duplicate"]
-    assert totals() == (333, 111, 111)
+    assert totals() == (666, 222, 222)
     assert push(1, 1, start, 101)["duplicate"]
     request(
         "/api/v1/reports",
@@ -353,7 +353,7 @@ def check_fleet():
         entry["token"],
         409,
     )
-    assert totals() == (333, 111, 111)
+    assert totals() == (666, 222, 222)
     for i in range(2):
         request(
             paths[i] + "/fleet",
@@ -371,24 +371,24 @@ def check_fleet():
         )
 
     row = linked()
-    assert row["starts"] == 2 and row["downlink_bytes"] == 202
+    assert row["starts"] == 2 and row["downlink_bytes"] == 404
     assert row["rows"][0]["keys"] == ["同一账号", "2001:db8::abcd"]
     request(
         paths[1] + "/fleet", dict(user=users[1], alias="", confirm=True), status=204
     )
-    assert linked()["downlink_bytes"] == 101
+    assert linked()["downlink_bytes"] == 202
     # A batch buffered before the role change must retain the earlier role.
     delayed = int(time.time() * 1000)
     time.sleep(0.01)
     request(paths[0] + "/fleet", dict(role="relay", confirm=True), status=204)
     time.sleep(0.01)
     push(0, 2, delayed, 111)
-    assert totals() == (343, 121, 111)
+    assert totals() == (686, 242, 222)
     # A delta straddling a change is ambiguous and stays unassigned.
     push(0, 3, int(time.time() * 1000), 120)
-    assert totals() == (352, 121, 111)
+    assert totals() == (704, 242, 222)
     push(0, 4, int(time.time() * 1000), 140)
-    assert totals() == (372, 121, 131)
+    assert totals() == (744, 242, 262)
     assert overview(entry)["role"] == "relay"
     print(
         "PASS fleet: 333 node bytes = 111 entry + 111 relay + 111 unknown, late, boundary, v1 and identities"
@@ -412,8 +412,8 @@ def check_analysis(n):
     ):
         data = read(group=group, period="7d")
         assert (
-            data["uplink_bytes"] == 9211
-            and data["downlink_bytes"] == 1114293
+            data["uplink_bytes"] == 9211 * 2
+            and data["downlink_bytes"] == 1114293 * 2
             and data["starts"] == 2
         ), data
         assert abs(sum(row["share"] for row in data["rows"]) - 1) < 1e-10
@@ -435,11 +435,11 @@ def check_analysis(n):
     params = {"group": "target_ip", "f.source_ip": "127.0.0.2"}
     data = read(**params)
     assert len(data["rows"]) == 1 and data["rows"][0]["keys"] == ["127.0.0.4"]
-    assert data["downlink_bytes"] == 65627 and data["uplink_bytes"] == 898
+    assert data["downlink_bytes"] == 65627 * 2 and data["uplink_bytes"] == 898 * 2
     rows = list(csv.DictReader(io.StringIO(read(format="csv", **params))))
     assert (
         len(rows) == 1
-        and rows[0]["downlink_B"] == "65627"
+        and rows[0]["downlink_B"] == str(65627 * 2)
         and rows[0]["target_ip"] == "127.0.0.4"
     )
     assert read(group="domain")["rows"][0]["kind"] == "unknown"
@@ -450,13 +450,13 @@ def check_analysis(n):
     request("/api/v1/overview?period=7d&tz=Local", status=400)
     request("/api/v1/systems?tz=Local", status=400)
     tz_day = read(group="day", period="today", tz="Asia/Shanghai")
-    assert tz_day["timezone"] == "Asia/Shanghai" and tz_day["downlink_bytes"] == 1114293, tz_day
+    assert tz_day["timezone"] == "Asia/Shanghai" and tz_day["downlink_bytes"] == 1114293 * 2, tz_day
     tz_hour = read(group="hour", period="today", tz="Asia/Shanghai")
-    assert tz_hour["downlink_bytes"] == 1114293 and len(tz_hour["rows"]) >= 1, tz_hour
+    assert tz_hour["downlink_bytes"] == 1114293 * 2 and len(tz_hour["rows"]) >= 1, tz_hour
     tz_ov = request("/api/v1/overview?period=7d&tz=Asia/Shanghai&node=" + n["id"])
-    assert len(tz_ov["series"]) == 7 and tz_ov["series"][-1]["reported"] and tz_ov["series"][-1]["downlink_bytes"] == 1114293, tz_ov
+    assert len(tz_ov["series"]) == 7 and tz_ov["series"][-1]["reported"] and tz_ov["series"][-1]["downlink_bytes"] == 1114293 * 2, tz_ov
     tz_sys = next(row for row in request("/api/v1/systems?tz=Asia/Shanghai")["nodes"] if row["id"] == n["id"])
-    assert tz_sys["today"] == 9211 + 1114293 and tz_sys["month"] == 9211 + 1114293, tz_sys
+    assert tz_sys["today"] == (9211 + 1114293) * 2 and tz_sys["month"] == (9211 + 1114293) * 2, tz_sys
     print("PASS 8 cross groups, specific IP totals, Top N, unknown, search, CSV and IANA timezone queries")
 
 
@@ -554,16 +554,16 @@ def check_retention():
     for _ in range(2):
         request(url, cfg)
         assert (
-            analyze(92)["precision"] == "day" and analyze(92)["downlink_bytes"] == 308
+            analyze(92)["precision"] == "day" and analyze(92)["downlink_bytes"] == 616
         )
-        assert analyze(9)["precision"] == "hour" and analyze(9)["downlink_bytes"] == 120
+        assert analyze(9)["precision"] == "hour" and analyze(9)["downlink_bytes"] == 240
     analyze(92, "hour", status=422)
     analyze(9, "minute", status=422)
     upload(92, [17])
-    assert analyze(92)["downlink_bytes"] == 325
+    assert analyze(92)["downlink_bytes"] == 650
     request(url, cfg)
     result = analyze(92)
-    assert result["downlink_bytes"] == 325 and result["starts"] == 3
+    assert result["downlink_bytes"] == 650 and result["starts"] == 3
     masked = analyze(92, "source_ip,domain", "masked")
     assert (
         source not in masked
@@ -623,8 +623,8 @@ def check_classification():
     send(2, 121)
     result = request("/api/v1/analysis?group=category&f.node=" + n["id"])
     assert [(r["keys"][0], r["downlink_bytes"]) for r in result["rows"]] == [
-        ("AI 服务", 777),
-        ("自定义", 121),
+        ("AI 服务", 1554),
+        ("自定义", 242),
     ], result
     request(url, {"version": after, "rules": first["rules"]})
     print(
@@ -656,11 +656,12 @@ def verify_plan():
         "quota": 1000,
         "cost": 3900,
         "currency": "CNY",
-        "direction": "tx",
+        "direction": "both",
         "timezone": "Asia/Shanghai",
         "reset_day": 31,
     }
     request(uri, dict(plan, reset_day=32), status=400)
+    request(uri, dict(plan, direction="tx"), status=400)
     request(uri, plan, status=204)
     assert system(n)["forecast"] is None
     request("/api/v2/system", sample, n["token"], 204)
@@ -672,8 +673,7 @@ def verify_plan():
     request("/api/v2/system", sample, n["token"], 409)
     data = system(n)
     assert data["rx"] == 350 and data["tx"] == 700 and data["diff"]["cpu"] == 25
-    assert data["forecast"]["threshold"] == 70 and data["forecast"]["predicted"] is None
-    request(uri, dict(plan, direction="both"), status=204)
+    assert data["forecast"]["overage"] == 50 and data["forecast"]["threshold"] == 100 and data["forecast"]["predicted"] is None
     request(
         "/api/v2/system", dict(second, at_ms=at + 8000, rx=0, tx=50), n["token"], 204
     )
@@ -712,7 +712,7 @@ def verify_disconnect(stack, n, targets, port):
     links[1][0].close()
     links[1][1].close()
     wait(lambda: overview(n)["active_connections"] == 0)
-    assert overview(n)["downlink_bytes"] == 1114293 + 2048 + 73
+    assert overview(n)["downlink_bytes"] == (1114293 + 2048 + 73) * 2
     print(
         "PASS disconnect specific live TCP, sibling survives, stale and duplicate request, audit"
     )
@@ -737,9 +737,9 @@ def verify_policy(stack, n, port):
     client, peer = connect(2)
     core["transfer"](client, peer, 511)
     core["transfer"](peer, client, 513)
-    wait(lambda: overview(n)["downlink_bytes"] == 513)
+    wait(lambda: overview(n)["downlink_bytes"] == 1026)
     row = users()["items"][0]
-    assert row["used"] == 1024
+    assert row["used"] == 2048
     user = {
         "kind": "user",
         "subject": row["subject"],
@@ -758,12 +758,12 @@ def verify_policy(stack, n, port):
     client.close()
     wait(lambda: overview(n)["active_connections"] == 0)
     c3, p3 = connect(3)
-    apply(dict(user, quota=1000))
+    apply(dict(user, quota=2000))
     connect(3, denied=True)
     core["transfer"](c3, p3, 16)
-    wait(lambda: users()["items"][0]["used"] == 1040)
+    wait(lambda: users()["items"][0]["used"] == 2080)
     apply(dict(user, reset=True))
-    assert users()["items"][0]["used"] == 0 and overview(n)["uplink_bytes"] == 527
+    assert users()["items"][0]["used"] == 0 and overview(n)["uplink_bytes"] == 1054
     connect(3)[0].close()
     apply(dict(user, mode="block"))
     connect(3, denied=True)
@@ -999,7 +999,7 @@ def verify_graceful_switch(stack):
     wait(
         lambda: (
             overview(n)["active_connections"] == 1
-            and overview(n)["downlink_bytes"] == 1111
+            and overview(n)["downlink_bytes"] == 2222
         )
     )
 
@@ -1018,7 +1018,7 @@ def verify_graceful_switch(stack):
     wait(
         lambda: (
             overview(n)["active_connections"] == 2
-            and overview(n)["downlink_bytes"] == 6666
+            and overview(n)["downlink_bytes"] == 13332
         )
     )
 
@@ -1046,13 +1046,13 @@ def verify_graceful_switch(stack):
     wait(
         lambda: (
             overview(n)["active_connections"] == 0
-            and overview(n)["downlink_bytes"] == 6888
+            and overview(n)["downlink_bytes"] == 13776
         )
     )
-    assert overview(n)["uplink_bytes"] == 1443
+    assert overview(n)["uplink_bytes"] == 2886
     analysis = request("/api/v1/analysis?group=inbound&f.node=" + n["id"])
     rows = {r["keys"][0]: (r["uplink_bytes"], r["downlink_bytes"]) for r in analysis["rows"]}
-    assert rows == {"in-v1": (777, 3333), "in-v2": (666, 3555)}, rows
+    assert rows == {"in-v1": (1554, 6666), "in-v2": (1332, 7110)}, rows
     assert analysis["gaps"] == 0, analysis
     stop(proc)
     stop(reporter)
@@ -1549,7 +1549,7 @@ def test():
         for i, (client, peer) in enumerate(links):
             core["transfer"](client, peer, [777, 8192][i])
             core["transfer"](peer, client, [65537, 1048576][i])
-        wait(lambda: overview(n)["downlink_bytes"] == 1114113)
+        wait(lambda: overview(n)["downlink_bytes"] == 1114113 * 2)
         assert overview(n)["active_connections"] == 2
         live = request("/api/v1/live?node=" + n["id"])["nodes"][0]
         assert live["fresh"] and len(live["flows"]) == 2
@@ -1571,10 +1571,10 @@ def test():
         wait(
             lambda: (
                 overview(n)["active_connections"] == 0
-                and overview(n)["downlink_bytes"] == 1114293
+                and overview(n)["downlink_bytes"] == 1114293 * 2
             )
         )
-        assert overview(n)["uplink_bytes"] == 9211
+        assert overview(n)["uplink_bytes"] == 9211 * 2
         check_analysis(n)
         assert system(n)["sample"]["device"] == "lo"
         verify_disconnect(stack, n, targets, port)
