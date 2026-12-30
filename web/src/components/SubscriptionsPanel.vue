@@ -392,15 +392,21 @@ const exportableClients = computed(() => {
   const list: { key: string; inbound: number; client: number; label: string }[] = []
   arr.forEach((ib, i) => {
     const proto = String(ib.protocol || '').toLowerCase()
-    if (!['vless', 'vmess', 'trojan', 'shadowsocks'].includes(proto)) return
+    if (!['vless', 'vmess', 'trojan', 'shadowsocks', 'hysteria'].includes(proto)) return
     const tag = String(ib.tag || `${proto}-${ib.port || i + 1}`)
     const settings = (ib.settings || {}) as Record<string, unknown>
-    const clients = Array.isArray(settings.clients) ? (settings.clients as Record<string, unknown>[]) : []
+    let clients = Array.isArray(settings.clients) ? (settings.clients as Record<string, unknown>[]) : []
+    if (proto === 'hysteria' && !clients.length && Array.isArray(settings.users)) clients = settings.users
     if (clients.length) {
       clients.forEach((c, ci) => {
         const who = String(c.email || `用户 #${ci + 1}`)
         list.push({ key: `${i}:${ci}`, inbound: i, client: ci, label: `${tag} (${proto}) · ${who}` })
       })
+    } else if (proto === 'hysteria') {
+      const stream = ib.streamSettings as { hysteriaSettings?: { auth?: string } } | undefined
+      if (stream?.hysteriaSettings?.auth?.trim()) {
+        list.push({ key: `${i}:0`, inbound: i, client: 0, label: `${tag} (Hysteria2)` })
+      }
     } else if (proto === 'shadowsocks') {
       list.push({ key: `${i}:0`, inbound: i, client: 0, label: `${tag} (shadowsocks)` })
     }
@@ -562,7 +568,7 @@ async function generateLinks() {
         <div class="field">
           <span class="field-label">选择可导出的入站用户</span>
           <div v-if="!exportableClients.length" class="field-hint">
-            该版本中暂无支持导出的 VLESS / VMess / Trojan / Shadowsocks 客户端。
+            该版本中暂无支持导出的 VLESS / VMess / Trojan / Shadowsocks / Hysteria2 客户端。
           </div>
           <div v-else class="pick-list">
             <label v-for="c in exportableClients" :key="c.key" class="pick-item">

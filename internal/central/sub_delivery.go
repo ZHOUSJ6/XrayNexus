@@ -132,7 +132,11 @@ func (s *Server) resolveEntries(ctx context.Context, tx pgx.Tx, sub dynamicSub, 
 		if len(picks) == 0 {
 			continue
 		}
-		nodes, skips, err := share.ExtractNodes(doc.JSON, share.ExtractOptions{Host: host, NodeName: name, Fingerprint: sub.Options.Fingerprint}, picks)
+		meta, err := loadInboundMeta(ctx, tx, k.node)
+		if err != nil {
+			return nil, nil, err
+		}
+		nodes, skips, err := share.ExtractNodes(doc.JSON, share.ExtractOptions{Host: host, NodeName: name, Fingerprint: sub.Options.Fingerprint, InboundMeta: meta}, picks)
 		if err != nil {
 			warn("节点配置无法导出")
 			continue

@@ -37,7 +37,7 @@ func (s *localServer) initControl() error {
 	const operationsDDL = `CREATE TABLE IF NOT EXISTS operations (
 			id INTEGER PRIMARY KEY,
 			node_id TEXT NOT NULL,
-			action TEXT NOT NULL CHECK (action IN ('create','rotate','revoke','plan','disconnect','config','apply','start','stop','restart','control_key','policy','reset_usage','subscribe','rotate_subscription','revoke_subscription','role','identity','host','user','user_sync','dynamic_subscribe','rotate_dynamic_subscription','revoke_dynamic_subscription','sub_template')),
+			action TEXT NOT NULL CHECK (action IN ('create','rotate','revoke','plan','disconnect','config','apply','start','stop','restart','control_key','policy','reset_usage','subscribe','rotate_subscription','revoke_subscription','role','identity','host','user','user_sync','dynamic_subscribe','rotate_dynamic_subscription','revoke_dynamic_subscription','sub_template','inbound_meta')),
 			at INTEGER NOT NULL,
 			epoch TEXT,
 			flow_id INTEGER,
@@ -51,7 +51,7 @@ func (s *localServer) initControl() error {
 	}
 	// SQLite cannot alter CHECK constraints in place. Drop the old indexes
 	// with the renamed table before recreating them on the replacement.
-	upgrade := definition != "" && !strings.Contains(definition, "'host'")
+	upgrade := definition != "" && !strings.Contains(definition, "'inbound_meta'")
 	if upgrade {
 		if _, err := tx.ExecContext(ctx, "ALTER TABLE operations RENAME TO operations_old"); err != nil {
 			return err
@@ -73,6 +73,13 @@ func (s *localServer) initControl() error {
 		`CREATE INDEX IF NOT EXISTS operations_node ON operations(node_id)`,
 		`CREATE UNIQUE INDEX IF NOT EXISTS one_core_command ON operations(node_id)
 		 WHERE outcome='queued' AND action IN ('apply','start','stop','restart')`,
+		`CREATE TABLE IF NOT EXISTS inbound_export_meta (
+			node_id TEXT NOT NULL,
+			inbound_tag TEXT NOT NULL,
+			meta TEXT NOT NULL DEFAULT '{}',
+			updated_at INTEGER NOT NULL,
+			PRIMARY KEY (node_id, inbound_tag)
+		)`,
 		`CREATE TABLE IF NOT EXISTS configs (
 			node_id TEXT NOT NULL,
 			revision INTEGER NOT NULL CHECK (revision > 0),

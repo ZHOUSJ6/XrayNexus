@@ -47,17 +47,31 @@ func (s *Server) configNodes(ctx context.Context) ([]configNode, error) {
 }
 
 type configClient struct {
-	ID, Password, Email, Method string
-	Flow                        *string
+	ID, Password, Email, Method, Auth string
+	Flow                              *string
 }
 type configInbound struct {
 	Tag, Protocol  string
 	Port           json.RawMessage
-	StreamSettings struct{ Network, Security string }
-	Settings       *struct {
-		Method, Password string
-		Clients          []json.RawMessage
+	StreamSettings struct {
+		Network, Security, Method string
+		HysteriaSettings          struct{ Auth string }
 	}
+	Settings *struct {
+		Method, Password string
+		Version          int
+		Clients, Users   []json.RawMessage
+	}
+}
+
+func (in configInbound) clientArray() (string, []json.RawMessage) {
+	if in.Settings == nil {
+		return "clients", nil
+	}
+	if in.Protocol == "hysteria" && len(in.Settings.Clients) == 0 && len(in.Settings.Users) > 0 {
+		return "users", in.Settings.Users
+	}
+	return "clients", in.Settings.Clients
 }
 
 func configInbounds(raw json.RawMessage) []configInbound {
@@ -82,7 +96,7 @@ func listInbounds(raw json.RawMessage) []inboundOption {
 			continue
 		}
 		switch in.Protocol {
-		case "vless", "vmess", "trojan", "shadowsocks":
+		case "vless", "vmess", "trojan", "shadowsocks", "hysteria":
 		default:
 			continue
 		}
@@ -90,6 +104,9 @@ func listInbounds(raw json.RawMessage) []inboundOption {
 		opt := inboundOption{i, in.Tag, in.Protocol, port, in.StreamSettings.Network, in.StreamSettings.Security}
 		if opt.Network == "" {
 			opt.Network = "tcp"
+			if in.StreamSettings.Method == "hysteria" || in.Protocol == "hysteria" {
+				opt.Network = "hysteria"
+			}
 		}
 		if opt.Security == "" {
 			opt.Security = "none"
@@ -139,6 +156,8 @@ func (c configClient) matches(protocol string, secret userSecret) bool {
 		return c.ID != "" && strings.EqualFold(c.ID, secret.UUID)
 	case "trojan", "shadowsocks":
 		return c.Password != "" && c.Password == secret.Password
+	case "hysteria":
+		return c.Auth != "" && c.Auth == secret.Password
 	}
 	return false
 }
@@ -174,26 +193,27 @@ func editUserClient(doc *xconfig.Document, change clientChange) (*xconfig.Docume
 			}
 		case "trojan", "shadowsocks":
 			fields["password"] = change.secret.Password
+		case "hysteria":
+			fields["auth"] = change.secret.Password
 		default:
 			return nil, "", errors.New("入站协议不支持用户同步")
 		}
 		found := -1
 		var existing configClient
-		if in.Settings != nil {
-			for j, b := range in.Settings.Clients {
-				var c configClient
-				if json.Unmarshal(b, &c) != nil {
-					return nil, "", errors.New("入站客户端格式无效")
+		key, clients := in.clientArray()
+		for j, b := range clients {
+			var c configClient
+			if json.Unmarshal(b, &c) != nil {
+				return nil, "", errors.New("入站客户端格式无效")
+			}
+			if c.matches(in.Protocol, change.secret) || c.matches(in.Protocol, change.previous) || c.Email != "" && (c.Email == change.label || c.Email == change.oldLabel) {
+				if found >= 0 {
+					return nil, "", errors.New("凭据或邮箱匹配多个客户端，请先核对配置")
 				}
-				if c.matches(in.Protocol, change.secret) || c.matches(in.Protocol, change.previous) || c.Email != "" && (c.Email == change.label || c.Email == change.oldLabel) {
-					if found >= 0 {
-						return nil, "", errors.New("凭据或邮箱匹配多个客户端，请先核对配置")
-					}
-					found, existing = j, c
-				}
+				found, existing = j, c
 			}
 		}
-		path := []string{"inbounds", strconv.Itoa(i), "settings", "clients"}
+		path := []string{"inbounds", strconv.Itoa(i), "settings", key}
 		if change.remove {
 			if found < 0 {
 				return doc, in.Protocol, nil
@@ -215,7 +235,7 @@ func editUserClient(doc *xconfig.Document, change clientChange) (*xconfig.Docume
 		}
 		if found >= 0 {
 			path = append(path, strconv.Itoa(found))
-			for _, key := range []string{"id", "password", "email", "flow"} {
+			for _, key := range []string{"id", "password", "auth", "email", "flow"} {
 				value, ok := fields[key]
 				if !ok && !(key == "flow" && in.Protocol == "vless" && existing.Flow != nil) {
 					continue
@@ -238,8 +258,12 @@ func editUserClient(doc *xconfig.Document, change clientChange) (*xconfig.Docume
 		switch {
 		case in.Settings == nil:
 			edit.Path = path[:3]
-			edit.Value, _ = json.Marshal(map[string]any{"clients": []any{fields}})
-		case in.Settings.Clients == nil:
+			settings := map[string]any{"clients": []any{fields}}
+			if in.Protocol == "hysteria" {
+				settings["version"] = 2
+			}
+			edit.Value, _ = json.Marshal(settings)
+		case clients == nil:
 			edit.Value, _ = json.Marshal([]any{fields})
 		default:
 			edit.Op = "add"

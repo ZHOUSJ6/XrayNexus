@@ -38,7 +38,15 @@ func TestKeygenSessionAndVaultBoundary(t *testing.T) {
 		}
 		return w
 	}
+	path := "nodes/" + uuid.NewString() + "/inbound-meta"
+	post(path, `{}`, 401)
+	wGet := httptest.NewRecorder()
+	h.ServeHTTP(wGet, httptest.NewRequest("GET", "https://panel.test/api/v1/"+path, nil))
+	if wGet.Code != 401 {
+		t.Fatal(wGet.Code)
+	}
 	session = post("login", `{"password":"fixture"}`, 200).Result().Cookies()[0]
+	testInvalidMeta(t, func(body string) string { return post(path, body, 400).Body.String() })
 	w := post("keygen", `{"kind":"uuid"}`, 200)
 	var generated map[string]string
 	if json.Unmarshal(w.Body.Bytes(), &generated) != nil || uuid.Validate(generated["uuid"]) != nil || len(generated) != 1 {
@@ -173,12 +181,12 @@ func TestSubscriptionTargetAndHeaders(t *testing.T) {
 func TestLegacyVMessStrictSelections(t *testing.T) {
 	raw := json.RawMessage(`{"inbounds":[{"protocol":"vmess","tag":"vm","port":443,"settings":{"clients":[{"id":"` + uuid.NewString() + `"}]}}]}`)
 	pick := share.Selection{Inbound: 0, Client: 0}
-	links, err := legacyLinks(raw, "host.test", []share.Selection{pick})
+	links, err := legacyLinks(raw, "host.test", []share.Selection{pick}, nil)
 	if err != nil || len(links) != 1 || !strings.HasPrefix(links[0], "vmess://") {
 		t.Fatal(err)
 	}
 	for _, bad := range [][]share.Selection{nil, {pick, pick}, {pick, {Client: 1}}, {{Inbound: -1}}} {
-		if _, err = legacyLinks(raw, "host.test", bad); err == nil {
+		if _, err = legacyLinks(raw, "host.test", bad, nil); err == nil {
 			t.Fatal("accepted ambiguous selection")
 		}
 	}
@@ -338,6 +346,33 @@ func testUserLedger(t *testing.T, db *pgxpool.Pool) {
 	if err != nil || v.Summary.Clients != 0 {
 		t.Fatal("client not removed", err)
 	}
+	metaCall := func(id uuid.UUID, body string, want int) string {
+		t.Helper()
+		method := "GET"
+		if body != "" {
+			method = "POST"
+		}
+		r := httptest.NewRequestWithContext(ctx, method, "/", strings.NewReader(body))
+		r.SetPathValue("id", id.String())
+		w := httptest.NewRecorder()
+		s.inboundMeta(w, r)
+		if w.Code != want {
+			t.Fatalf("inbound-meta %s got %d want %d", method, w.Code, want)
+		}
+		return w.Body.String()
+	}
+	missing := uuid.New()
+	metaCall(missing, "", 404)
+	metaCall(missing, `{"inbound_tag":"hy","meta":{}}`, 404)
+	testMetaChanges(t, func(body string) string { return metaCall(first, body, 200) })
+	var count int
+	if err := db.QueryRow(ctx, "SELECT count(*) FROM control.operations WHERE node_id=$1 AND action='inbound_meta'", first).Scan(&count); err != nil || count != 3 {
+		t.Fatal(count, err)
+	}
+	if _, err := s.changeNode(ctx, second, "", "revoke"); err != nil {
+		t.Fatal(err)
+	}
+	metaCall(second, `{"inbound_tag":"hy","meta":{}}`, 409)
 }
 
 func TestSubscriptionIdentity(t *testing.T) {
@@ -376,5 +411,125 @@ func TestSubscriptionIdentity(t *testing.T) {
 	target.ClientRef = ""
 	if len(subscriptionPicks(vault, doc(b), []subTarget{target}, "", subscriber{})) != 0 {
 		t.Fatal("unsafe legacy selection")
+	}
+}
+
+func testInvalidMeta(t *testing.T, post func(string) string) {
+	t.Helper()
+	post(`{"inbound_tag":""}`)
+	post(`{"inbound_tag":"a\nb"}`)
+	post(`{"inbound_tag":"` + strings.Repeat("a", 129) + `"}`)
+	post(`{"inbound_tag":"hy","extra":true}`)
+	post(`{"inbound_tag":"hy","meta":{"extra":true}}`)
+	body := post(`{"inbound_tag":"hy","meta":{"hop_interval":1}}`)
+	_, err := share.ValidateInboundExportMeta(share.InboundExportMeta{HopInterval: 1})
+	if !strings.Contains(body, err.Error()) {
+		t.Fatal(body)
+	}
+}
+
+func testMetaChanges(t *testing.T, call func(string) string) {
+	t.Helper()
+	check := func(want string) {
+		t.Helper()
+		if body := strings.TrimSpace(call("")); body != want {
+			t.Fatal(body)
+		}
+	}
+	check(`{"items":{}}`)
+	for _, sni := range []string{"first.test", "second.test", ""} {
+		body := call(`{"inbound_tag":"hy","meta":{"sni":" ` + sni + ` "}}`)
+		var got inboundMetaRequest
+		if err := json.Unmarshal([]byte(body), &got); err != nil || got.Tag != "hy" || got.Meta.SNI != sni {
+			t.Fatal(body, err)
+		}
+		if sni == "" {
+			check(`{"items":{}}`)
+		} else {
+			check(`{"items":{"hy":{"sni":"` + sni + `"}}}`)
+		}
+	}
+}
+
+func TestHysteriaEdit(t *testing.T) {
+	for _, key := range []string{"clients", "users"} {
+		doc, err := xconfig.Parse(`{"inbounds":[{"tag":"hy","protocol":"hysteria","settings":{"version":2,"` + key + `":[{"auth":"old","level": 7,/* keep */"extra":true},{"auth":"other"}]}}]}`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		change := clientChange{bindingEdit: bindingEdit{tag: "hy"}, label: "alice", previous: userSecret{Password: "old"}, secret: userSecret{Password: "new"}}
+		for i, remove := range []bool{false, true, false} {
+			change.remove = remove
+			edited, protocol, err := editUserClient(doc, change)
+			if err != nil || protocol != "hysteria" {
+				t.Fatal(err, protocol)
+			}
+			doc = edited
+			in := configInbounds(doc.JSON)[0]
+			name, clients := in.clientArray()
+			if name != key || !strings.Contains(doc.Text, `{"auth":"other"}`) || strings.Contains(doc.Text, "old") || strings.Contains(doc.Text, "password") {
+				t.Fatal(doc.Text)
+			}
+			if remove {
+				if len(clients) != 1 || strings.Contains(doc.Text, "new") {
+					t.Fatal(doc.Text)
+				}
+			} else if len(clients) != 2 || !strings.Contains(doc.Text, `"auth":"new"`) || !strings.Contains(doc.Text, "alice") {
+				t.Fatal(doc.Text)
+			}
+			if i == 0 && !strings.Contains(doc.Text, `"level": 7,/* keep */"extra":true`) {
+				t.Fatal(doc.Text)
+			}
+		}
+	}
+	doc, err := xconfig.Parse(`{"inbounds":[{"tag":"hy","protocol":"hysteria"}]}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc, _, err = editUserClient(doc, clientChange{bindingEdit: bindingEdit{tag: "hy"}, label: "alice", secret: userSecret{Password: "new"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	in := configInbounds(doc.JSON)[0]
+	if in.Settings.Version != 2 || len(in.Settings.Clients) != 1 || clientCredentials(in)[0] != "new" || listInbounds(doc.JSON)[0].Network != "hysteria" {
+		t.Fatal(doc.Text)
+	}
+}
+
+func TestHysteriaIdentity(t *testing.T) {
+	vault, err := openCipher(strings.Repeat("ba", 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	node := configNode{NodeID: uuid.New()}
+	doc := func(settings, auth string) json.RawMessage {
+		return json.RawMessage(`{"inbounds":[{"tag":"hy","protocol":"hysteria","port":443,"settings":{"version":2,` + settings + `},"streamSettings":{"method":"hysteria","security":"tls","hysteriaSettings":{"auth":"` + auth + `"}}}]}`)
+	}
+	first := doc(`"clients":[{"auth":"a"},{"auth":"b"}],"users":[{"auth":"c"}]`, "d")
+	clients := subscriptionClients(vault, node, first)
+	if len(clients) != 2 || clients[0].ClientRef == clients[1].ClientRef {
+		t.Fatal("缺少独立的客户端标识")
+	}
+	target := subTarget{bindingTarget: bindingTarget{NodeID: node.NodeID, InboundTag: "hy"}, ClientRef: clients[0].ClientRef}
+	users := doc(`"clients":[],"users":[{"auth":"b"},{"auth":"a"}]`, "d")
+	single := doc(`"users":[]`, "a")
+	for _, raw := range []json.RawMessage{users, single} {
+		listed := subscriptionClients(vault, node, raw)
+		if len(listed) == 0 || listed[len(listed)-1].ClientRef != target.ClientRef {
+			t.Fatal("凭据标识不一致")
+		}
+	}
+	for _, user := range []string{"", uuid.NewString()} {
+		picks := func(raw json.RawMessage) []share.Selector {
+			return subscriptionPicks(vault, raw, []subTarget{target}, user, subscriber{secret: userSecret{Password: "a"}})
+		}
+		for _, raw := range []json.RawMessage{first, users, single} {
+			if got := picks(raw); len(got) != 1 || got[0].ClientID != "a" {
+				t.Fatal(got)
+			}
+		}
+		if len(picks(doc(`"clients":[{"auth":"b"}]`, "a"))) != 0 || len(picks(doc(`"users":[{"auth":"a"},{"auth":"a"}]`, "d"))) != 0 {
+			t.Fatal("误选客户端")
+		}
 	}
 }

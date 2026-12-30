@@ -556,7 +556,12 @@ func (s *localServer) localNodeSubscriptions(w http.ResponseWriter, r *http.Requ
 			fail(w, 404, "找不到指定的配置")
 			return
 		}
-		links, err := legacyLinks(doc.JSON, req.Host, req.Selections)
+		meta, err := loadLocalInboundMeta(ctx, s.db, id)
+		if err != nil {
+			fail(w, 503, "无法读取入站导出设置")
+			return
+		}
+		links, err := legacyLinks(doc.JSON, req.Host, req.Selections, meta)
 		if err != nil {
 			fail(w, 400, err.Error())
 			return
@@ -647,7 +652,12 @@ func (s *localServer) localConsume(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	s.rules.serveLegacySub(w, r, doc.JSON, host, picks)
+	meta, err := loadLocalInboundMeta(r.Context(), s.db, id)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	s.rules.serveLegacySub(w, r, doc.JSON, host, picks, meta)
 }
 
 func (s *localServer) subscriber(ctx context.Context, tx *sql.Tx, sub *dynamicSub) (subscriber, error) {
@@ -753,7 +763,11 @@ func (s *localServer) resolveEntries(ctx context.Context, tx *sql.Tx, sub dynami
 		if len(picks) == 0 {
 			continue
 		}
-		nodes, skips, err := share.ExtractNodes(doc.JSON, share.ExtractOptions{Host: host, NodeName: name, Fingerprint: sub.Options.Fingerprint}, picks)
+		meta, err := loadLocalInboundMeta(ctx, tx, k.node)
+		if err != nil {
+			return nil, nil, err
+		}
+		nodes, skips, err := share.ExtractNodes(doc.JSON, share.ExtractOptions{Host: host, NodeName: name, Fingerprint: sub.Options.Fingerprint, InboundMeta: meta}, picks)
 		if err != nil {
 			warn("节点配置无法导出")
 			continue

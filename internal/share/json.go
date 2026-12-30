@@ -1,6 +1,10 @@
 package share
 
-import "slices"
+import (
+	"fmt"
+	"slices"
+	"strings"
+)
 
 type object = map[string]any
 
@@ -15,6 +19,44 @@ type clientConfig struct {
 func singProxy(e NodeEntry) object {
 	m := object{"type": e.Protocol, "tag": e.Name, "server": e.Host, "server_port": e.Port}
 	switch e.Protocol {
+	case "hysteria2":
+		m["password"] = e.Password
+		if e.PortHopping != "" {
+			ports := strings.Split(e.PortHopping, ",")
+			for i, part := range ports {
+				lo, hi, span := strings.Cut(part, "-")
+				if !span {
+					hi = lo
+				}
+				ports[i] = lo + ":" + hi
+			}
+			delete(m, "server_port")
+			m["server_ports"] = ports
+		}
+		if e.HopInterval > 0 {
+			m["hop_interval"] = fmt.Sprintf("%ds", e.HopInterval)
+		}
+		if e.UpMbps > 0 {
+			m["up_mbps"] = e.UpMbps
+		}
+		if e.DownMbps > 0 {
+			m["down_mbps"] = e.DownMbps
+		}
+		if e.Obfs != "" {
+			m["obfs"] = object{"type": e.Obfs, "password": e.ObfsPassword}
+		}
+		tls := object{"enabled": true, "server_name": e.SNI}
+		if len(e.ALPN) > 0 {
+			tls["alpn"] = e.ALPN
+		}
+		if e.Insecure {
+			tls["insecure"] = true
+		}
+		if e.SPKISHA256 != "" {
+			tls["certificate_public_key_sha256"] = []string{e.SPKISHA256}
+		}
+		m["tls"] = tls
+		return m
 	case "vless":
 		m["uuid"] = e.UUID
 		if e.Flow != "" {

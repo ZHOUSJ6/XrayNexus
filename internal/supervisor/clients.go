@@ -55,7 +55,7 @@ func inboundTag(tag, protocol string, index int) string {
 // extractClientBindings walks the active JSONC and lists every
 // authenticatable client per inbound, capped at maxClientBindings. It mirrors
 // the core's own label choice (corepatch/dispatcher.go.in): for vless/vmess a
-// configured UUID outranks the email, while trojan, shadowsocks, socks and
+// configured UUID outranks the email, while trojan, shadowsocks, hysteria, socks and
 // http bind by email or account name, exactly where Xray populates
 // inbound.User.Email.
 func extractClientBindings(text string, key []byte) []ClientBinding {
@@ -66,15 +66,17 @@ func extractClientBindings(text string, key []byte) []ClientBinding {
 	if err != nil {
 		return nil
 	}
+	type client struct {
+		ID    string
+		Email string
+	}
 	var config struct {
 		Inbounds []struct {
 			Tag      string
 			Protocol string
 			Settings struct {
-				Clients []struct {
-					ID    string
-					Email string
-				}
+				Clients  []client
+				Users    []client
 				Accounts []struct {
 					User string
 				}
@@ -118,8 +120,12 @@ func extractClientBindings(text string, key []byte) []ClientBinding {
 					return out
 				}
 			}
-		case "trojan", "shadowsocks":
-			for ci, client := range in.Settings.Clients {
+		case "trojan", "shadowsocks", "hysteria":
+			clients := in.Settings.Clients
+			if protocol == "hysteria" && len(clients) == 0 {
+				clients = in.Settings.Users
+			}
+			for ci, client := range clients {
 				if client.Email == "" {
 					continue
 				}

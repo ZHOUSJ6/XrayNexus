@@ -36,7 +36,10 @@ const clientsConfig = `{
   {"tag":"dokodemo","port":10802,"protocol":"dokodemo-door","settings":{"address":"127.0.0.1"}},
   {"port":10803,"protocol":"socks","settings":{"auth":"password","accounts":[{"user":"untagged","pass":"socks-pass2-never-leak"}]}},
   {"port":10804,"protocol":"socks","settings":{"auth":"password","accounts":[{"user":"gina","pass":"socks-pass3-never-leak"}]}},
-  {"tag":"bad\ttag","port":10805,"protocol":"socks","settings":{"auth":"password","accounts":[{"user":"hank","pass":"socks-pass4-never-leak"}]}}
+  {"tag":"bad\ttag","port":10805,"protocol":"socks","settings":{"auth":"password","accounts":[{"user":"hank","pass":"socks-pass4-never-leak"}]}},
+  {"tag":"hy-a","protocol":"hysteria","settings":{"version":2,"clients":[{"auth":"hy-secret"},{"auth":"hy-secret2","email":"ivy"}],"users":[{"auth":"ignored","email":"ignored"}]}},
+  {"tag":"hy-b","protocol":"hysteria","settings":{"version":2,"users":[{"auth":"hy-secret3","email":"jay"}]}},
+  {"tag":"hy-c","protocol":"hysteria","settings":{"version":2,"clients":[],"users":[{"auth":"hy-secret4","email":"bad\tmail"}]}}
  ],
  "outbounds":[{"protocol":"freedom"}]
 }`
@@ -95,6 +98,9 @@ func TestExtractClientBindings(t *testing.T) {
 		{"socks#7", "socks", "untagged", "untagged", 0},
 		{"socks#8", "socks", "gina", "gina", 0},
 		{"socks#9", "socks", "hank", "hank", 0},
+		{"hy-a", "hysteria", "ivy", "ivy", 1},
+		{"hy-b", "hysteria", "jay", "jay", 0},
+		{"hy-c", "hysteria", "", "bad\tmail", 0},
 	}
 	if len(got) != len(wants) {
 		t.Fatalf("got %d bindings, want %d: %+v", len(got), len(wants), got)
@@ -168,7 +174,7 @@ func TestReportMarshalHasNoSecrets(t *testing.T) {
 		"ss-psk-never-leak", "ss-user-pass-never-leak",
 		"socks-pass-never-leak", "socks-pass2-never-leak",
 		"socks-pass3-never-leak", "socks-pass4-never-leak",
-		"http-pass-never-leak",
+		"http-pass-never-leak", "hy-secret",
 		string(key),
 	} {
 		if strings.Contains(s, secret) {
@@ -182,7 +188,7 @@ func TestReportMarshalHasNoSecrets(t *testing.T) {
 	if err := json.Unmarshal(data, &back); err != nil {
 		t.Fatal(err)
 	}
-	if len(back.Clients) != 12 {
+	if len(back.Clients) != 15 {
 		t.Fatalf("round-trip lost bindings: %d", len(back.Clients))
 	}
 }
@@ -248,7 +254,7 @@ func TestClientBindingsCache(t *testing.T) {
 	m := &Manager{db: &stateStore{userKey: key}, saved: checkpoint{Active: snapshot{Text: clientsConfig}}}
 	first := m.clientBindings()
 	second := m.clientBindings()
-	if len(first) != 12 || &first[0] != &second[0] {
+	if len(first) != 15 || &first[0] != &second[0] {
 		t.Fatal("bindings were not cached by fingerprint")
 	}
 	if r := m.Report(); len(r.Clients) != len(first) {
@@ -267,6 +273,23 @@ func TestClientBindingsCache(t *testing.T) {
 	for i := 0; i < 2; i++ {
 		if got := m.clientBindings(); got != nil {
 			t.Fatalf("empty config produced bindings: %+v", got)
+		}
+	}
+}
+
+func TestRequiresRestartHandover(t *testing.T) {
+	for _, tc := range []struct {
+		inbounds string
+		want     bool
+	}{
+		{`{"protocol":"vless","listen":"0.0.0.0"}`, false},
+		{`{"protocol":"vless","listen":"/tmp/xray.sock"}`, true},
+		{`{"protocol":"vless","listen":"@xray"}`, true},
+		{`{"protocol":"vless"},{"protocol":"hysteria","settings":{"version":2}}`, true},
+		{`{"protocol":"hysteria","streamSettings":{"finalmask":{"udp":[{}]}}}`, true},
+	} {
+		if got := requiresRestartHandover(`{"inbounds":[` + tc.inbounds + `]}`); got != tc.want {
+			t.Errorf("%s 重启判断为 %v，期望 %v", tc.inbounds, got, tc.want)
 		}
 	}
 }

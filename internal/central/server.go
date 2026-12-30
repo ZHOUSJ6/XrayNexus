@@ -69,6 +69,8 @@ func Handler(db *pgxpool.Pool, files fs.FS, version, adminPassword string, secur
 	mux.HandleFunc("GET /healthz", s.health)
 	mux.HandleFunc("POST /api/v1/login", s.login)
 	mux.HandleFunc("POST /api/v1/logout", s.auth(s.logout))
+	mux.HandleFunc("GET /api/v1/nodes/{id}/inbound-meta", s.auth(s.inboundMeta))
+	mux.HandleFunc("POST /api/v1/nodes/{id}/inbound-meta", s.auth(s.inboundMeta))
 	mux.HandleFunc("GET /api/v1/nodes/{id}/configs", s.auth(s.configs))
 	mux.HandleFunc("POST /api/v1/nodes/{id}/configs", s.auth(s.configs))
 	mux.HandleFunc("GET /api/v1/alerts", s.auth(s.alerts))

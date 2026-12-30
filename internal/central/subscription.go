@@ -69,7 +69,12 @@ func (s *Server) subscriptions(w http.ResponseWriter, r *http.Request) {
 			fail(w, 404, "找不到指定的配置")
 			return
 		}
-		links, err := legacyLinks(doc.JSON, req.Host, req.Selections)
+		meta, err := loadInboundMeta(ctx, s.db, id)
+		if err != nil {
+			fail(w, 503, "无法读取入站导出设置")
+			return
+		}
+		links, err := legacyLinks(doc.JSON, req.Host, req.Selections, meta)
 		if err != nil {
 			fail(w, 400, err.Error())
 			return
@@ -165,12 +170,17 @@ func (s *Server) consume(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	s.rules.serveLegacySub(w, r, doc.JSON, host, picks)
+	meta, err := loadInboundMeta(r.Context(), s.db, id)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	s.rules.serveLegacySub(w, r, doc.JSON, host, picks, meta)
 }
 
 // Preserve legacy URI bytes and revision binding. For config-aware clients,
 // only render the exact selections authorized by this revision's token.
-func (rules *Rules) serveLegacySub(w http.ResponseWriter, r *http.Request, raw json.RawMessage, host string, picks []share.Selection) {
+func (rules *Rules) serveLegacySub(w http.ResponseWriter, r *http.Request, raw json.RawMessage, host string, picks []share.Selection, meta map[string]share.InboundExportMeta) {
 	target := subscriptionTarget(r, subOptions{})
 	if len(picks) == 0 || len(picks) > 100 || target == "" {
 		http.NotFound(w, r)
@@ -179,7 +189,7 @@ func (rules *Rules) serveLegacySub(w http.ResponseWriter, r *http.Request, raw j
 	w.Header().Set("X-Robots-Tag", "noindex, nofollow")
 	w.Header().Set("Cache-Control", "no-store")
 	if target == "links" || target == "base64" {
-		links, err := legacyLinks(raw, host, picks)
+		links, err := legacyLinks(raw, host, picks, meta)
 		if err != nil {
 			http.NotFound(w, r)
 			return
@@ -196,7 +206,7 @@ func (rules *Rules) serveLegacySub(w http.ResponseWriter, r *http.Request, raw j
 	for i, p := range picks {
 		selectors[i] = share.Selector{Inbound: &p.Inbound, Client: &p.Client}
 	}
-	entries, _, err := share.ExtractNodes(raw, share.ExtractOptions{Host: host, Strict: true}, selectors)
+	entries, _, err := share.ExtractNodes(raw, share.ExtractOptions{Host: host, Strict: true, InboundMeta: meta}, selectors)
 	if err != nil || len(entries) != len(picks) {
 		http.NotFound(w, r)
 		return
@@ -212,8 +222,8 @@ func (rules *Rules) serveLegacySub(w http.ResponseWriter, r *http.Request, raw j
 }
 
 // Preserve every byte of the original exporter for legacy protocols.
-// Only VMess selections use the newer renderer. Never accept partial output.
-func legacyLinks(raw json.RawMessage, host string, picks []share.Selection) ([]string, error) {
+// VMess 和 Hysteria2 使用统一渲染器。
+func legacyLinks(raw json.RawMessage, host string, picks []share.Selection, meta map[string]share.InboundExportMeta) ([]string, error) {
 	links, err := share.Links(raw, host, picks)
 	if err == nil || len(picks) == 0 || len(picks) > 100 {
 		return links, err
@@ -226,7 +236,7 @@ func legacyLinks(raw json.RawMessage, host string, picks []share.Selection) ([]s
 			return nil, err
 		}
 		seen[p] = true
-		if in[p.Inbound].Protocol != "vmess" {
+		if protocol := in[p.Inbound].Protocol; protocol != "vmess" && protocol != "hysteria" {
 			item, e := share.Links(raw, host, []share.Selection{p})
 			if e != nil {
 				return nil, e
@@ -234,7 +244,7 @@ func legacyLinks(raw json.RawMessage, host string, picks []share.Selection) ([]s
 			links = append(links, item[0])
 			continue
 		}
-		entries, _, e := share.ExtractNodes(raw, share.ExtractOptions{Host: host, Strict: true}, []share.Selector{{Inbound: &p.Inbound, Client: &p.Client}})
+		entries, _, e := share.ExtractNodes(raw, share.ExtractOptions{Host: host, Strict: true, InboundMeta: meta}, []share.Selector{{Inbound: &p.Inbound, Client: &p.Client}})
 		if e != nil {
 			return nil, e
 		}

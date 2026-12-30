@@ -179,8 +179,11 @@ func observe(ctx context.Context, link *transport.Link, dst net.Destination, ob 
 	}
 	peer := false
 	if l.Carrier == 0 && in.Conn != nil {
-		if addr, ok := in.Conn.RemoteAddr().(*net.TCPAddr); ok && addr.IP.String() == l.Source {
-			peer = true
+		switch addr := in.Conn.RemoteAddr().(type) {
+		case *net.TCPAddr:
+			peer = addr.IP.String() == l.Source
+		case *net.UDPAddr:
+			peer = addr.IP.String() == l.Source
 		}
 	}
 	release, allowed := reg.Reserve(l, peer)

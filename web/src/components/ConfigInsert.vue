@@ -19,7 +19,7 @@ const targetInbound = ref(0)
 const clSecret = ref('')
 const clEmail = ref('')
 const clFlow = ref('')
-const targets = computed(() => props.inbounds.filter((n) => ['vless', 'vmess', 'trojan', 'shadowsocks'].includes(n.protocol)))
+const targets = computed(() => props.inbounds.filter((n) => ['vless', 'vmess', 'trojan', 'shadowsocks', 'hysteria'].includes(n.protocol)))
 const chosenInbound = computed(() => targets.value.find((n) => n.index === targetInbound.value))
 const usesUuid = computed(() => ['vless', 'vmess'].includes(chosenInbound.value?.protocol || ''))
 
@@ -48,15 +48,17 @@ async function generate() {
 function submitClient() {
   err.value = ''
   const target = chosenInbound.value
-  if (!target) return (err.value = '当前配置中没有支持用户列表的入站（vless/vmess/trojan/shadowsocks）')
+  if (!target) return (err.value = '当前配置中没有支持用户列表的入站（vless/vmess/trojan/shadowsocks/hysteria）')
   const cred = clSecret.value.trim()
   if (!cred) return (err.value = target.protocol === 'vless' || target.protocol === 'vmess' ? '请填写用户 UUID' : '请填写用户密码')
   const client: Record<string, unknown> =
-    target.protocol === 'vless' || target.protocol === 'vmess' ? { id: cred } : { password: cred }
+    target.protocol === 'vless' || target.protocol === 'vmess' ? { id: cred } : target.protocol === 'hysteria' ? { auth: cred } : { password: cred }
   if (clEmail.value.trim()) client.email = clEmail.value.trim()
   if (target.protocol === 'vless' && clFlow.value.trim()) client.flow = clFlow.value.trim()
-  if (Array.isArray((target.raw.settings as Record<string, unknown> | undefined)?.clients)) {
-    emit('applyEdit', { op: 'add', path: ['inbounds', String(target.index), 'settings', 'clients', '-'], value: client })
+  const settings = target.raw.settings as Record<string, unknown> | undefined
+  const field = target.protocol === 'hysteria' && !settings?.clients && Array.isArray(settings?.users) ? 'users' : 'clients'
+  if (Array.isArray(settings?.[field])) {
+    emit('applyEdit', { op: 'add', path: ['inbounds', String(target.index), 'settings', field, '-'], value: client })
   } else {
     emit('applyEdit', { op: 'set', path: ['inbounds', String(target.index), 'settings', 'clients'], value: [client] })
   }

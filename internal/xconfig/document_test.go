@@ -111,3 +111,27 @@ func TestStaticReferences(t *testing.T) {
 		t.Fatal(m, err)
 	}
 }
+
+func TestHysteriaClientCount(t *testing.T) {
+	for _, tc := range []struct {
+		settings string
+		want     int
+	}{
+		{`"clients":[{"auth":"a"}]`, 1},
+		{`"users":[{"auth":"b"},{"auth":"c"}]`, 2},
+		{`"clients":[],"users":[{"auth":"b"}]`, 1},
+		{`"clients":[{"auth":"a"}],"users":[{"auth":"b"},{"auth":"c"}]`, 1},
+	} {
+		doc, err := Parse(`{"inbounds":[{"protocol":"hysteria","settings":{"version":2,` + tc.settings + `}}]}`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		summary, err := doc.Check()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if summary.Clients != tc.want {
+			t.Errorf("%s 统计为 %d，期望 %d", tc.settings, summary.Clients, tc.want)
+		}
+	}
+}

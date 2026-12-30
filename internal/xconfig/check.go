@@ -15,6 +15,7 @@ type inbound struct {
 	Protocol string          `json:"protocol"`
 	Settings struct {
 		Clients []json.RawMessage `json:"clients"`
+		Users   []json.RawMessage `json:"users"`
 	} `json:"settings"`
 }
 type outbound struct {
@@ -98,7 +99,11 @@ func (d *Document) Check() (Summary, error) {
 				}
 			}
 		}
-		result.Clients += len(x.Settings.Clients)
+		clients := x.Settings.Clients
+		if strings.EqualFold(x.Protocol, "hysteria") && len(clients) == 0 {
+			clients = x.Settings.Users
+		}
+		result.Clients += len(clients)
 	}
 	for i, x := range c.Out {
 		if x.Protocol == "" || x.Tag != "" && out[x.Tag] {

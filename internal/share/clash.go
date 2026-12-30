@@ -30,6 +30,38 @@ func clashProxy(e NodeEntry, udp bool) string {
 	}
 	fmt.Fprintf(&b, "    type: %s\n    server: %s\n    port: %d\n    udp: %t\n", kind, yamlStr(e.Host), e.Port, udp)
 	switch kind {
+	case "hysteria2":
+		if e.PortHopping != "" {
+			field("ports", e.PortHopping)
+		}
+		if e.HopInterval > 0 {
+			fmt.Fprintf(&b, "    hop-interval: %d\n", e.HopInterval)
+		}
+		field("password", e.Password)
+		if e.UpMbps > 0 {
+			field("up", fmt.Sprintf("%d Mbps", e.UpMbps))
+		}
+		if e.DownMbps > 0 {
+			field("down", fmt.Sprintf("%d Mbps", e.DownMbps))
+		}
+		if e.Obfs != "" {
+			field("obfs", e.Obfs)
+			field("obfs-password", e.ObfsPassword)
+		}
+		if e.SNI != "" {
+			field("sni", e.SNI)
+		}
+		if e.Insecure {
+			b.WriteString("    skip-cert-verify: true\n")
+		}
+		if e.PinSHA256 != "" {
+			field("fingerprint", e.PinSHA256)
+		}
+		if len(e.ALPN) > 0 {
+			b.WriteString("    alpn:\n")
+			b.WriteString(yamlNames(e.ALPN))
+		}
+		return b.String()
 	case "ss":
 		field("cipher", e.Method)
 		field("password", e.Password)

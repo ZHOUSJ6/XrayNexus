@@ -89,6 +89,9 @@ func nameFilter(pattern string) (func(string) bool, error) {
 }
 
 func skipReason(e NodeEntry, target string) string {
+	if e.Protocol == "hysteria2" && target == "xray" {
+		return "Xray JSON 格式暂不导出 Hysteria2 节点，请使用 Clash/Mihomo、sing-box 或分享链接"
+	}
 	if !e.validTransport() {
 		return incompatible.Error()
 	}
@@ -153,7 +156,7 @@ func Render(entries []NodeEntry, opts RenderOptions) (RenderResult, error) {
 			e.Security = "none"
 		}
 		if e.Security != "none" {
-			if e.Fingerprint == "" {
+			if e.Protocol != "hysteria2" && e.Fingerprint == "" {
 				e.Fingerprint = "chrome"
 			}
 			if e.SNI == "" {
@@ -258,13 +261,30 @@ func shareURI(e NodeEntry) string {
 		return "vmess://" + base64.StdEncoding.EncodeToString(b)
 	}
 	u := url.URL{Scheme: e.Protocol, Host: net.JoinHostPort(e.Host, port), Fragment: e.Name}
-	q := url.Values{"security": {e.Security}, "type": {e.Network}}
+	q := url.Values{}
 	set := func(k, v string) {
 		if v != "" {
 			q.Set(k, v)
 		}
 	}
 	switch e.Protocol {
+	case "hysteria2":
+		u.User = url.User(e.Password)
+		set("mport", e.PortHopping)
+		if e.HopInterval > 0 {
+			q.Set("hop-interval", strconv.Itoa(e.HopInterval))
+		}
+		set("sni", e.SNI)
+		if e.Insecure {
+			q.Set("insecure", "1")
+		}
+		set("pinSHA256", e.PinSHA256)
+		if e.Obfs != "" {
+			q.Set("obfs", e.Obfs)
+			set("obfs-password", e.ObfsPassword)
+		}
+		u.RawQuery = q.Encode()
+		return u.String()
 	case "shadowsocks":
 		u.Scheme = "ss"
 		if strings.HasPrefix(e.Method, "2022-") {
@@ -280,6 +300,8 @@ func shareURI(e NodeEntry) string {
 	case "trojan":
 		u.User = url.User(e.Password)
 	}
+	q.Set("security", e.Security)
+	q.Set("type", e.Network)
 	set("sni", e.SNI)
 	set("alpn", alpn)
 	set("fp", e.Fingerprint)

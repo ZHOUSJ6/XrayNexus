@@ -706,3 +706,129 @@ func TestSubscriptionProxyDefault(t *testing.T) {
 		checkContains(t, out.Body, "203.0.113.0/24", "2001:db8::/32")
 	}
 }
+
+func TestValidateInboundExportMeta(t *testing.T) {
+	spki := base64.StdEncoding.EncodeToString(make([]byte, 32))
+	m, err := ValidateInboundExportMeta(InboundExportMeta{PortHopping: " 1-65535,8443 ", HopInterval: 5, SNI: " test.example ", PinSHA256: " " + strings.Repeat("AB:", 31) + "AB ", SPKISHA256: " " + spki + " ", UpMbps: 100000, DownMbps: 100000})
+	if err != nil || m.PortHopping != "1-65535,8443" || m.SNI != "test.example" || m.PinSHA256 != strings.Repeat("ab", 32) || m.SPKISHA256 != spki {
+		t.Fatalf("%+v %v", m, err)
+	}
+	for _, valid := range []InboundExportMeta{{}, {PortHopping: strings.Repeat("1,", 15) + "65535-65535", HopInterval: 3600, PinSHA256: m.PinSHA256}} {
+		if _, err := ValidateInboundExportMeta(valid); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, ports := range []string{"0", "65536", "1-65536", "2-1", "1-", "-2", "1-2-3", "1,,2", "1,", "a", "+1", strings.Repeat("1,", 16) + "2"} {
+		if _, err := ValidateInboundExportMeta(InboundExportMeta{PortHopping: ports}); err == nil {
+			t.Errorf("接受了无效端口 %q", ports)
+		}
+	}
+	for _, bad := range []InboundExportMeta{{HopInterval: -1}, {HopInterval: 4}, {HopInterval: 3601}, {SNI: "host:443"}, {PinSHA256: "ab"}, {PinSHA256: strings.Repeat("z", 64)}, {SPKISHA256: "!"}, {SPKISHA256: "YQ=="}, {UpMbps: -1}, {DownMbps: -1}, {UpMbps: 100001}, {DownMbps: 100001}} {
+		if _, err := ValidateInboundExportMeta(bad); err == nil {
+			t.Errorf("接受了无效配置 %+v", bad)
+		}
+	}
+}
+
+const hyInbound = `{"inbounds":[{"protocol":"Hysteria","tag":"hy","port":443,
+ "settings":{"version":2,"clients":[{"auth":"a@b:/?","email":"alice"}],"users":[{"auth":"other","email":"bob"}]},
+ "streamSettings":{"network":"hysteria","security":"tls","tlsSettings":{"serverName":"tls.example"},
+ "hysteriaSettings":{"auth":"anonymous"},"finalmask":{"udp":[{"type":"salamander","settings":{"password":"mask+secret"}}]}}}]}`
+
+func TestHysteriaClients(t *testing.T) {
+	opts := ExtractOptions{Host: "host.example", Strict: true}
+	users := strings.Replace(hyInbound, `"clients"`, `"clients":[],"unused"`, 1)
+	users = strings.Replace(users, `"network"`, `"method"`, 1)
+	anonymous := strings.NewReplacer(`"users"`, `"unusedUsers"`, `"serverName":"tls.example"`, `"alpn":["custom"]`, `"finalmask"`, `"unusedMask"`).Replace(users)
+	for _, tc := range []struct{ raw, auth, label, sni, alpn string }{
+		{hyInbound, "a@b:/?", "alice", "tls.example", "h3"},
+		{users, "other", "bob", "tls.example", "h3"},
+		{anonymous, "anonymous", "", "host.example", "custom"},
+	} {
+		nodes, w, err := ExtractNodes([]byte(tc.raw), opts, nil)
+		if err != nil || len(w) != 0 || len(nodes) != 1 {
+			t.Fatalf("%v %v", err, w)
+		}
+		e := nodes[0]
+		if e.Protocol != "hysteria2" || e.Network != "hysteria" || e.Password != tc.auth || e.ClientLabel != tc.label || e.SNI != tc.sni || !slices.Equal(e.ALPN, []string{tc.alpn}) || e.Fingerprint != "" {
+			t.Fatal("入站提取错误")
+		}
+	}
+	for _, pair := range [][2]string{{`"version":2`, `"version":1`}, {"salamander", "other"}, {"mask+secret", ""}, {`"udp":[`, `"udp":[{},`}, {`"network":"hysteria"`, `"network":"tcp"`}, {`"tls"`, `"none"`}, {"a@b:/?", ""}} {
+		raw := strings.Replace(hyInbound, pair[0], pair[1], 1)
+		if _, _, err := ExtractNodes([]byte(raw), opts, nil); err != incompatible {
+			t.Errorf("%s: %v", pair[0], err)
+		}
+	}
+	opts.InboundMeta = map[string]InboundExportMeta{"hy": {HopInterval: 1}}
+	if _, _, err := ExtractNodes([]byte(hyInbound), opts, nil); err == nil {
+		t.Fatal("未拒绝错误间隔")
+	}
+	opts.Strict = false
+	if n, w, err := ExtractNodes([]byte(hyInbound), opts, nil); err != nil || len(n) != 0 || len(w) != 1 {
+		t.Fatal("未跳过错误配置")
+	}
+}
+
+func TestHysteriaRender(t *testing.T) {
+	raw := []byte(hyInbound)
+	pin := strings.Repeat("ab", 32)
+	spki := base64.StdEncoding.EncodeToString(make([]byte, 32))
+	opts := ExtractOptions{Host: "2001:db8::1", InboundMeta: map[string]InboundExportMeta{"hy": {SNI: "override.example", PortHopping: "26000-32000", HopInterval: 15, Insecure: true, PinSHA256: strings.ToUpper(pin), SPKISHA256: spki, UpMbps: 20, DownMbps: 100}}}
+	nodes, w, err := ExtractNodes(raw, opts, []Selector{{InboundTag: "hy", ClientID: "a@b:/?"}})
+	if err != nil || len(w) != 0 || len(nodes) != 1 {
+		t.Fatalf("%v %v", err, w)
+	}
+	items, err := ListExportable(raw)
+	if err != nil || len(items) != 1 || items[0].Protocol != "hysteria" || items[0].Email != "alice" {
+		t.Fatal("公开列表错误", err)
+	}
+	for _, v := range []any{items, nodes} {
+		b, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkAbsent(t, string(b), "a@b:/?", "mask+secret", "ObfsPassword")
+	}
+	render := func(target string) RenderResult {
+		t.Helper()
+		r, err := Render(nodes, RenderOptions{Target: target, UDP: true})
+		if err != nil || target != "xray" && (r.Count != 1 || len(r.Warnings) != 0) {
+			t.Fatalf("%s %v %v", target, err, r.Warnings)
+		}
+		return r
+	}
+	clash := render("clash").Body
+	checkContains(t, clash, "type: hysteria2", "port: 443", "udp: true", `ports: "26000-32000"`, "hop-interval: 15", `password: "a@b:/?"`, `up: "20 Mbps"`, `down: "100 Mbps"`, `obfs: "salamander"`, `obfs-password: "mask+secret"`, `sni: "override.example"`, "skip-cert-verify: true", `fingerprint: "`+pin+`"`, "alpn:\n      - \"h3\"")
+	checkAbsent(t, clash, "network:", "tls:", "client-fingerprint:")
+	link := render("links").Body
+	decoded, err := base64.StdEncoding.DecodeString(render("base64").Body)
+	if err != nil || string(decoded) != link {
+		t.Fatal("链接编码错误")
+	}
+	u, err := url.Parse(link)
+	if err != nil || u.Scheme != "hysteria2" || u.Host != "[2001:db8::1]:443" || u.User.Username() != "a@b:/?" || u.Fragment != "hy" || !reflect.DeepEqual(u.Query(), url.Values{"mport": {"26000-32000"}, "hop-interval": {"15"}, "pinSHA256": {pin}, "sni": {"override.example"}, "insecure": {"1"}, "obfs": {"salamander"}, "obfs-password": {"mask+secret"}}) {
+		t.Fatal("分享链接错误")
+	}
+	var cfg clientConfig
+	if err := json.Unmarshal([]byte(render("singbox").Body), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	want := object{"type": "hysteria2", "tag": "hy", "server": opts.Host, "password": "a@b:/?", "server_ports": []any{"26000:32000"}, "hop_interval": "15s", "up_mbps": float64(20), "down_mbps": float64(100), "obfs": object{"type": "salamander", "password": "mask+secret"}, "tls": object{"enabled": true, "server_name": "override.example", "insecure": true, "alpn": []any{"h3"}, "certificate_public_key_sha256": []any{spki}}}
+	if !reflect.DeepEqual(cfg.Outbounds[len(cfg.Outbounds)-1], want) {
+		t.Fatal("sing-box 出站错误")
+	}
+	x := render("xray")
+	if x.Count != 0 || len(x.Warnings) != 1 || x.Warnings[0].Reason != "Xray JSON 格式暂不导出 Hysteria2 节点，请使用 Clash/Mihomo、sing-box 或分享链接" {
+		t.Fatal(x.Warnings)
+	}
+	checkAbsent(t, x.Body, "hysteria2", "mask+secret", "a@b:/?")
+	e := NodeEntry{Protocol: "hysteria2", Port: 443}
+	if m := singProxy(e); m["server_port"] != 443 || m["server_ports"] != nil {
+		t.Fatal("主端口错误")
+	}
+	e.PortHopping = "1-2,8443"
+	if !reflect.DeepEqual(singProxy(e)["server_ports"], []string{"1:2", "8443:8443"}) {
+		t.Fatal("跳跃端口错误")
+	}
+}

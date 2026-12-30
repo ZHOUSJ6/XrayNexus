@@ -492,7 +492,7 @@ async function confirmDelete() {
 
       <div class="field span-2">
         <div class="toolbar" style="justify-content: space-between">
-          <label class="field-label" for="u-pass">Trojan / Shadowsocks 密码</label>
+          <label class="field-label" for="u-pass">Trojan / Shadowsocks / Hysteria2 密码</label>
           <button type="button" class="btn-ghost btn-sm" :disabled="keygenBusy" @click="genField('password')">
             <Sparkles :size="12" />随机生成强密码
           </button>
@@ -518,7 +518,7 @@ async function confirmDelete() {
       <div class="field span-2">
         <span class="field-label">绑定节点与入站（支持跨节点多选）</span>
         <div v-if="!nodeInbounds.some((n) => n.inbounds.length)" class="field-hint">
-          当前节点尚未保存包含 VLESS / VMess / Trojan / Shadowsocks 的入站配置；你仍可先创建用户，稍后再绑定。
+          当前节点尚未保存包含 VLESS / VMess / Trojan / Shadowsocks / Hysteria2 的入站配置；你仍可先创建用户，稍后再绑定。
         </div>
         <div v-else class="target-groups">
           <div v-for="n in nodeInbounds" :key="n.node_id" class="target-group">

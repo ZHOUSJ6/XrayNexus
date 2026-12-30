@@ -5,6 +5,7 @@ import (
 	"crypto/ecdh"
 	"crypto/mldsa"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -23,7 +24,72 @@ type Selector struct {
 	ClientID    string `json:"client_id,omitempty"`
 }
 
+type InboundExportMeta struct {
+	PortHopping string `json:"port_hopping,omitempty"`
+	HopInterval int    `json:"hop_interval,omitempty"`
+	SNI         string `json:"sni,omitempty"`
+	Insecure    bool   `json:"insecure,omitempty"`
+	PinSHA256   string `json:"pin_sha256,omitempty"`
+	SPKISHA256  string `json:"spki_sha256,omitempty"`
+	UpMbps      int    `json:"up_mbps,omitempty"`
+	DownMbps    int    `json:"down_mbps,omitempty"`
+}
+
+func ValidateInboundExportMeta(m InboundExportMeta) (InboundExportMeta, error) {
+	m.PortHopping = strings.TrimSpace(m.PortHopping)
+	if m.PortHopping != "" {
+		parts := strings.Split(m.PortHopping, ",")
+		if len(parts) > 16 {
+			return m, errors.New("跳跃端口最多支持 16 段")
+		}
+		for _, part := range parts {
+			lo, hi, span := strings.Cut(part, "-")
+			if !span {
+				hi = lo
+			}
+			a, errLo := strconv.ParseUint(lo, 10, 16)
+			b, errHi := strconv.ParseUint(hi, 10, 16)
+			if errLo != nil || errHi != nil || a == 0 || a > b {
+				return m, errors.New("跳跃端口须为 1 到 65535 之间的单个端口或升序范围")
+			}
+		}
+	}
+	if m.HopInterval != 0 && (m.HopInterval < 5 || m.HopInterval > 3600) {
+		return m, errors.New("跳跃间隔须为 0 或 5 到 3600 秒")
+	}
+	m.SNI = strings.TrimSpace(m.SNI)
+	if m.SNI != "" {
+		host, err := ValidateHost(m.SNI)
+		if err != nil {
+			return m, err
+		}
+		m.SNI = host
+	}
+	m.PinSHA256 = strings.TrimSpace(m.PinSHA256)
+	if m.PinSHA256 != "" {
+		pin := strings.ReplaceAll(m.PinSHA256, ":", "")
+		b, err := hex.DecodeString(pin)
+		if err != nil || len(b) != 32 {
+			return m, errors.New("证书指纹须为 64 位十六进制数")
+		}
+		m.PinSHA256 = hex.EncodeToString(b)
+	}
+	m.SPKISHA256 = strings.TrimSpace(m.SPKISHA256)
+	if m.SPKISHA256 != "" {
+		b, err := base64.StdEncoding.DecodeString(m.SPKISHA256)
+		if err != nil || len(b) != 32 {
+			return m, errors.New("公钥指纹须为 32 字节的标准 Base64 编码")
+		}
+		m.SPKISHA256 = base64.StdEncoding.EncodeToString(b)
+	}
+	if m.UpMbps < 0 || m.UpMbps > 100000 || m.DownMbps < 0 || m.DownMbps > 100000 {
+		return m, errors.New("上下行带宽须在 0 到 100000 Mbps 之间")
+	}
+	return m, nil
+}
+
 type ExtractOptions struct {
+	InboundMeta                 map[string]InboundExportMeta
 	Host, NodeName, Fingerprint string
 	Strict                      bool
 }
@@ -38,6 +104,12 @@ type SkipWarning struct {
 
 // NodeEntry contains client credentials. Use ListExportable for public metadata.
 type NodeEntry struct {
+	PortHopping                             string
+	HopInterval                             int
+	Insecure                                bool
+	PinSHA256, SPKISHA256, Obfs             string
+	ObfsPassword                            string `json:"-"`
+	UpMbps, DownMbps                        int
 	Name, NodeName, InboundTag, ClientLabel string
 	Protocol, Host                          string
 	Port                                    int
@@ -70,22 +142,36 @@ type ExportableClient struct {
 
 type client struct {
 	account
-	Email   string
-	AlterID int
+	Email, Auth string
+	AlterID     int
 }
 
 type inbound struct {
 	Tag, Protocol string
 	Port          json.RawMessage
 	Settings      struct {
-		Clients                      []json.RawMessage
+		Version                      int
+		Clients, Users               []json.RawMessage
 		Method, Password, Decryption string
 	}
-	StreamSettings stream
+	StreamSettings struct {
+		stream
+		Method           string
+		HysteriaSettings struct{ Auth string }
+		FinalMask        struct {
+			UDP []struct {
+				Type     string
+				Settings struct{ Password string }
+			}
+		}
+	}
 }
 
 // Check the same transport constraints at both public API boundaries.
 func (e NodeEntry) validTransport() bool {
+	if e.Protocol == "hysteria2" {
+		return e.Network == "hysteria" && e.Security == "tls"
+	}
 	switch e.Network {
 	case "tcp", "ws", "grpc", "xhttp":
 	default:
@@ -117,6 +203,39 @@ func (x inbound) base(opts ExtractOptions) (NodeEntry, error) {
 	}
 	if opts.NodeName != "" {
 		e.Name = opts.NodeName + " · " + e.Name
+	}
+	if x.Protocol == "hysteria" {
+		e.Protocol = "hysteria2"
+		if st.Method == "hysteria" {
+			e.Network = "hysteria"
+		}
+		if x.Settings.Version != 2 || !e.validTransport() {
+			return e, incompatible
+		}
+		if masks := st.FinalMask.UDP; len(masks) > 0 {
+			if len(masks) != 1 || masks[0].Type != "salamander" || masks[0].Settings.Password == "" {
+				return e, incompatible
+			}
+			e.Obfs, e.ObfsPassword = masks[0].Type, masks[0].Settings.Password
+		}
+		meta, err := ValidateInboundExportMeta(opts.InboundMeta[x.Tag])
+		if err != nil {
+			return e, err
+		}
+		e.PortHopping, e.HopInterval = meta.PortHopping, meta.HopInterval
+		e.Insecure, e.PinSHA256, e.SPKISHA256 = meta.Insecure, meta.PinSHA256, meta.SPKISHA256
+		e.UpMbps, e.DownMbps = meta.UpMbps, meta.DownMbps
+		e.SNI, e.ALPN = st.TLSSettings.ServerName, st.TLSSettings.ALPN
+		if meta.SNI != "" {
+			e.SNI = meta.SNI
+		}
+		if e.SNI == "" {
+			e.SNI = e.Host
+		}
+		if len(e.ALPN) == 0 {
+			e.ALPN = []string{"h3"}
+		}
+		return e, nil
 	}
 	switch e.Network {
 	case "", "raw", "tcp":
@@ -223,12 +342,15 @@ func (x inbound) credential(a client) string {
 	if x.Protocol == "vless" || x.Protocol == "vmess" {
 		return a.ID
 	}
+	if x.Protocol == "hysteria" {
+		return a.Auth
+	}
 	return a.Password
 }
 
 func (x inbound) entry(e NodeEntry, a client) (NodeEntry, error) {
 	e.ClientLabel = cleanName(a.Email)
-	if e.ClientLabel == x.credential(a) || e.ClientLabel == x.Settings.Password || uuid.Validate(e.ClientLabel) == nil {
+	if e.ClientLabel == x.credential(a) || e.ClientLabel == e.ObfsPassword || e.ClientLabel == x.Settings.Password || uuid.Validate(e.ClientLabel) == nil {
 		e.ClientLabel = ""
 	}
 	switch e.Protocol {
@@ -246,11 +368,11 @@ func (x inbound) entry(e NodeEntry, a client) (NodeEntry, error) {
 			}
 			e.AlterID = a.AlterID
 		}
-	case "trojan":
-		if a.Password == "" {
+	case "trojan", "hysteria2":
+		e.Password = x.credential(a)
+		if e.Password == "" {
 			return e, incompatible
 		}
-		e.Password = a.Password
 	case "shadowsocks":
 		e.Method, e.Password = a.Method, a.Password
 		if e.Method == "" {
@@ -303,13 +425,13 @@ func ExtractNodes(raw json.RawMessage, opts ExtractOptions, picks []Selector) ([
 
 func ListExportable(raw json.RawMessage) ([]ExportableClient, error) {
 	items := []ExportableClient{}
-	_, _, err := extract(raw, ExtractOptions{Host: "localhost"}, nil, func(i, j int, e NodeEntry) {
-		items = append(items, ExportableClient{i, e.InboundTag, e.Protocol, e.Port, e.Network, e.Security, j, e.ClientLabel})
+	_, _, err := extract(raw, ExtractOptions{Host: "localhost"}, nil, func(i, j int, protocol string, e NodeEntry) {
+		items = append(items, ExportableClient{i, e.InboundTag, protocol, e.Port, e.Network, e.Security, j, e.ClientLabel})
 	})
 	return items, err
 }
 
-func extract(raw json.RawMessage, opts ExtractOptions, picks []Selector, visit func(int, int, NodeEntry)) ([]NodeEntry, []SkipWarning, error) {
+func extract(raw json.RawMessage, opts ExtractOptions, picks []Selector, visit func(int, int, string, NodeEntry)) ([]NodeEntry, []SkipWarning, error) {
 	host, err := ValidateHost(opts.Host)
 	if err != nil {
 		return nil, nil, err
@@ -333,7 +455,15 @@ func extract(raw json.RawMessage, opts ExtractOptions, picks []Selector, visit f
 			s.err = incompatible
 			continue
 		}
+		s.Protocol = strings.ToLower(s.Protocol)
 		s.baseEntry, s.err = s.base(opts)
+		if s.Protocol == "hysteria" && len(s.Settings.Clients) == 0 {
+			s.Settings.Clients = s.Settings.Users
+			if auth := s.StreamSettings.HysteriaSettings.Auth; len(s.Settings.Clients) == 0 && auth != "" {
+				s.clients = []client{{Auth: auth}}
+				continue
+			}
+		}
 		s.clients = make([]client, len(s.Settings.Clients))
 		for j, c := range s.Settings.Clients {
 			if json.Unmarshal(c, &s.clients[j]) != nil {
@@ -371,7 +501,7 @@ func extract(raw json.RawMessage, opts ExtractOptions, picks []Selector, visit f
 				e, entryErr := s.entry(s.baseEntry, s.clients[j])
 				if entryErr == nil {
 					if visit != nil {
-						visit(i, j, e)
+						visit(i, j, s.Protocol, e)
 					} else {
 						e.Name = names.unique(e, "")
 						nodes = append(nodes, e)

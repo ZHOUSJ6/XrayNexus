@@ -437,7 +437,19 @@ export const roleLabel: Record<string, string> = {
   unknown: '未设定',
 }
 
+export interface InboundExportMeta {
+  port_hopping?: string
+  hop_interval?: number
+  sni?: string
+  insecure?: boolean
+  pin_sha256?: string
+  spki_sha256?: string
+  up_mbps?: number
+  down_mbps?: number
+}
+
 export const actionLabel: Record<string, string> = {
+  inbound_meta: '入站导出设置',
   disconnect: '断开连接',
   plan: '调整套餐',
   policy: '准入策略',

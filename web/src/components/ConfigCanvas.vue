@@ -16,7 +16,7 @@ import {
 } from '@lucide/vue'
 import ModalDrawer from './ModalDrawer.vue'
 import ConfigInsert from './ConfigInsert.vue'
-import { api, generateCredential, isUnsafeNumber, type Edit } from '../lib/api'
+import { api, ApiError, generateCredential, isUnsafeNumber, type Edit, type InboundExportMeta } from '../lib/api'
 import {
   buildOutboundEntry,
   parseOutboundLink,
@@ -28,11 +28,15 @@ import {
 const props = defineProps<{
   document?: Record<string, unknown>
   busy?: boolean
+  nodeId?: string
+  inboundMeta?: Record<string, InboundExportMeta>
 }>()
 
 const emit = defineEmits<{
   applyEdits: [edits: Edit[], notice: string]
   initBlank: []
+  metaSaved: [tag: string, meta: InboundExportMeta]
+  expired: []
 }>()
 
 // ==================== PARSED VIEW MODELS ====================
@@ -96,17 +100,19 @@ const inbounds = computed<InboundNode[]>(() => {
     const raw = asObj(item)
     const settings = asObj(raw.settings)
     const stream = asObj(raw.streamSettings)
-    const clients = Array.isArray(settings.clients) ? settings.clients : []
+    const protocol = String(raw.protocol || 'unknown').toLowerCase()
+    let clients = Array.isArray(settings.clients) ? settings.clients : []
+    if (protocol === 'hysteria' && !clients.length && Array.isArray(settings.users)) clients = settings.users
     const emails = clients
       .map((c) => asObj(c).email)
       .filter((e): e is string => typeof e === 'string' && e.trim() !== '')
     return {
       index,
       tag: typeof raw.tag === 'string' ? raw.tag.trim() : '',
-      protocol: String(raw.protocol || 'unknown').toLowerCase(),
+      protocol,
       listen: typeof raw.listen === 'string' && raw.listen ? raw.listen : '0.0.0.0',
       port: raw.port != null ? String(raw.port) : '—',
-      network: String(stream.network || 'tcp').toLowerCase(),
+      network: String(stream.network || stream.method || 'tcp').toLowerCase(),
       security: String(stream.security || 'none').toLowerCase(),
       clients: clients.length,
       emails,
@@ -573,6 +579,42 @@ function promoteDefaultOutbound(out: OutboundNode) {
   )
 }
 
+const metaTag = ref('')
+const metaForm = ref<InboundExportMeta>({})
+const metaSaving = ref(false)
+const metaErr = ref('')
+
+function openMetaModal(tag: string) {
+  metaTag.value = tag
+  metaForm.value = { ...props.inboundMeta?.[tag] }
+  metaErr.value = ''
+}
+
+async function saveMeta() {
+  metaSaving.value = true
+  metaErr.value = ''
+  const form = metaForm.value
+  const payload = {
+    ...form,
+    hop_interval: form.hop_interval || 0,
+    up_mbps: form.up_mbps || 0,
+    down_mbps: form.down_mbps || 0,
+  }
+  try {
+    const res = await api<{ inbound_tag: string; meta: InboundExportMeta }>(
+      `nodes/${props.nodeId}/inbound-meta`,
+      { inbound_tag: metaTag.value, meta: payload },
+    )
+    emit('metaSaved', res.inbound_tag, res.meta)
+    metaTag.value = ''
+  } catch (e) {
+    if (e instanceof ApiError && e.status === 401) emit('expired')
+    else metaErr.value = (e as Error).message
+  } finally {
+    metaSaving.value = false
+  }
+}
+
 // ==================== INLINE QUICK TAG ASSIGNMENT ====================
 const tagModal = ref<{ kind: 'inbounds' | 'outbounds'; index: number; value: string }>()
 function openTagModal(kind: 'inbounds' | 'outbounds', index: number, current: string) {
@@ -785,10 +827,10 @@ function onRuleDrop(toIndex: number) {
 // ==================== CREATE INBOUND MODAL ====================
 const addInModal = ref(false)
 const newInTag = ref('')
-const newInProto = ref<'vless' | 'trojan' | 'shadowsocks' | 'socks' | 'http'>('vless')
+const newInProto = ref<'vless' | 'trojan' | 'shadowsocks' | 'hysteria' | 'socks' | 'http'>('vless')
 const newInListen = ref('127.0.0.1')
 const newInPort = ref(10443)
-const newInNetwork = ref<'tcp' | 'ws' | 'xhttp' | 'grpc'>('tcp')
+const newInNetwork = ref<InboundPreset['network']>('tcp')
 const newInSecurity = ref<'none' | 'tls' | 'reality'>('none')
 const newInSecret = ref('')
 const newInEmail = ref('')
@@ -796,6 +838,8 @@ const newInMethod = ref('2022-blake3-aes-128-gcm')
 const newInPath = ref('/')
 const newInCertFile = ref('')
 const newInKeyFile = ref('')
+const newInSni = ref('')
+const newInMasqUrl = ref('https://www.bing.com/')
 const newInRealityTarget = ref('www.microsoft.com:443')
 const newInRealitySni = ref('www.microsoft.com')
 const newInRealityKey = ref('')
@@ -812,10 +856,10 @@ interface InboundPreset {
   label: string
   desc: string
   tag: string
-  proto: 'vless' | 'trojan' | 'shadowsocks'
+  proto: 'vless' | 'trojan' | 'shadowsocks' | 'hysteria'
   listen: string
   port: number
-  network: 'tcp' | 'ws' | 'xhttp' | 'grpc'
+  network: 'tcp' | 'ws' | 'xhttp' | 'grpc' | 'hysteria'
   security: 'none' | 'tls' | 'reality'
   method?: string
   path?: string
@@ -886,6 +930,17 @@ const INBOUND_PRESETS: InboundPreset[] = [
     network: 'tcp',
     security: 'tls',
   },
+  {
+    id: 'hysteria2-tls',
+    label: 'Hysteria2',
+    desc: 'QUIC + 伪装反代',
+    tag: 'hysteria2',
+    proto: 'hysteria',
+    listen: '0.0.0.0',
+    port: 8443,
+    network: 'hysteria',
+    security: 'tls',
+  },
 ]
 
 function pickFreeInboundPort(preferred: number): number {
@@ -910,6 +965,8 @@ async function applyInboundPreset(preset: InboundPreset) {
   newInPath.value = preset.path || '/'
   newInCertFile.value = ''
   newInKeyFile.value = ''
+  newInSni.value = ''
+  newInMasqUrl.value = 'https://www.bing.com/'
   newInRealityTarget.value = preset.realityTarget || 'www.microsoft.com:443'
   newInRealitySni.value = preset.realitySni || 'www.microsoft.com'
   newInSecret.value = ''
@@ -956,6 +1013,8 @@ function openAddInbound() {
   newInSecurity.value = 'none'
   newInSecret.value = ''
   newInEmail.value = ''
+  newInSni.value = ''
+  newInMasqUrl.value = 'https://www.bing.com/'
   newInMethod.value = '2022-blake3-aes-128-gcm'
   newInPath.value = '/'
   newInCertFile.value = ''
@@ -1019,6 +1078,11 @@ function submitNewInbound() {
     if (newInEmail.value.trim()) client.email = newInEmail.value.trim()
     if (newInSecurity.value === 'reality' && newInNetwork.value === 'tcp') client.flow = 'xtls-rprx-vision'
     settings = { clients: [client], decryption: 'none' }
+  } else if (newInProto.value === 'hysteria') {
+    const auth = newInSecret.value.trim()
+    const email = newInEmail.value.trim()
+    if (!auth) return (newInErr.value = '请填写或随机生成 Hysteria2 密码')
+    settings = { version: 2, clients: [{ auth, ...(email ? { email } : {}) }] }
   } else if (newInProto.value === 'trojan') {
     if (!newInSecret.value.trim()) return (newInErr.value = '请填写或随机生成 Trojan 密码')
     const client: Record<string, unknown> = { password: newInSecret.value.trim() }
@@ -1040,7 +1104,26 @@ function submitNewInbound() {
     sniffing: { enabled: true, destOverride: ['http', 'tls', 'quic'] },
   }
 
-  if (newInProto.value === 'vless' || newInProto.value === 'trojan') {
+  if (newInProto.value === 'hysteria') {
+    const certFile = newInCertFile.value.trim()
+    const keyFile = newInKeyFile.value.trim()
+    const sni = newInSni.value.trim()
+    const masqUrl = newInMasqUrl.value.trim()
+    if (!!certFile !== !!keyFile) return (newInErr.value = 'TLS 证书路径和私钥路径需同时填写')
+    entry.streamSettings = {
+      network: 'hysteria',
+      security: 'tls',
+      tlsSettings: {
+        alpn: ['h3'],
+        ...(sni ? { serverName: sni } : {}),
+        ...(certFile ? { certificates: [{ certificateFile: certFile, keyFile }] } : {}),
+      },
+      hysteriaSettings: {
+        version: 2,
+        ...(masqUrl ? { masquerade: { type: 'proxy', url: masqUrl, rewriteHost: true } } : {}),
+      },
+    }
+  } else if (newInProto.value === 'vless' || newInProto.value === 'trojan') {
     const stream: Record<string, unknown> = { network: newInNetwork.value, security: newInSecurity.value }
     if (newInNetwork.value === 'ws') stream.wsSettings = { path: newInPath.value.trim() || '/' }
     else if (newInNetwork.value === 'xhttp') stream.xhttpSettings = { path: newInPath.value.trim() || '/' }
@@ -1395,6 +1478,13 @@ onBeforeUnmount(() => {
               <strong v-if="ib.tag" class="mono io-tag">{{ ib.tag }}</strong>
               <button v-else class="tag warn" @click="openTagModal('inbounds', ib.index, '')">未命名 · 补标签</button>
               <div class="spacer"></div>
+              <button
+                v-if="ib.protocol === 'hysteria' && ib.tag"
+                class="btn-ghost btn-sm"
+                :disabled="busy"
+                title="设置端口跳跃与自签证书指纹"
+                @click="openMetaModal(ib.tag)"
+              >订阅参数</button>
               <button class="btn-ghost btn-sm" :disabled="busy" title="删除入站" @click="deleteInbound(ib)">
                 <Trash2 :size="12" style="color: var(--danger)" />
               </button>
@@ -1404,6 +1494,13 @@ onBeforeUnmount(() => {
               <span v-if="ib.network !== 'tcp'"> · {{ ib.network.toUpperCase() }}</span>
               <span v-if="ib.security !== 'none'"> · {{ ib.security.toUpperCase() }}</span>
               <span v-if="ib.clients"> · {{ ib.clients }} 用户</span>
+            </div>
+            <div
+              v-if="ib.protocol === 'hysteria' && ib.tag && (inboundMeta?.[ib.tag]?.port_hopping || inboundMeta?.[ib.tag]?.pin_sha256)"
+              class="pills"
+            >
+              <span v-if="inboundMeta?.[ib.tag]?.port_hopping" class="tag accent mono">跳跃 {{ inboundMeta[ib.tag].port_hopping }}</span>
+              <span v-if="inboundMeta?.[ib.tag]?.pin_sha256" class="tag">证书固定</span>
             </div>
             <!-- Mobile-friendly route badges -->
             <div v-if="ib.tag" class="io-links">
@@ -1768,6 +1865,57 @@ onBeforeUnmount(() => {
       </template>
     </ModalDrawer>
 
+    <ModalDrawer
+      v-if="metaTag"
+      drawer
+      :title="`订阅导出参数 · ${metaTag}`"
+      subtitle="仅用于生成客户端订阅，不修改 Xray 配置原文，无需重启核心"
+      @close="metaTag = ''"
+    >
+      <form id="inbound-meta" class="form-grid" @submit.prevent="saveMeta">
+        <label class="field">
+          <span class="field-label">端口跳跃范围</span>
+          <input v-model="metaForm.port_hopping" class="input mono" placeholder="如 26000-32000，留空仅用主端口" />
+        </label>
+        <label class="field">
+          <span class="field-label">跳跃间隔（秒）</span>
+          <input v-model.number="metaForm.hop_interval" type="number" min="0" max="3600" class="input num" placeholder="0 表示使用客户端默认" />
+        </label>
+        <label class="field span-2">
+          <span class="field-label">SNI 域名（可选覆盖）</span>
+          <input v-model="metaForm.sni" class="input mono" placeholder="如 www.bing.com，留空取入站配置" />
+        </label>
+        <label class="field span-2">
+          <span class="field-label">证书 SHA-256 指纹 (pinSHA256)</span>
+          <input v-model="metaForm.pin_sha256" class="input mono" placeholder="64 位十六进制，支持带冒号；Clash / 小火箭证书固定用" />
+        </label>
+        <label class="check-row span-2">
+          <input v-model="metaForm.insecure" type="checkbox" />
+          允许自签证书（insecure / skip-cert-verify）
+        </label>
+        <span class="field-hint span-2">使用自签证书时需开启，建议同时填写上方证书指纹</span>
+        <label class="field span-2">
+          <span class="field-label">sing-box 公钥指纹（SPKI Base64，可选）</span>
+          <input v-model="metaForm.spki_sha256" class="input mono" placeholder="32 字节标准 Base64，仅 sing-box 证书固定需要" />
+        </label>
+        <label class="field">
+          <span class="field-label">客户端上行带宽提示 (Mbps)</span>
+          <input v-model.number="metaForm.up_mbps" type="number" min="0" max="100000" class="input num" />
+        </label>
+        <label class="field">
+          <span class="field-label">客户端下行带宽提示 (Mbps)</span>
+          <input v-model.number="metaForm.down_mbps" type="number" min="0" max="100000" class="input num" />
+        </label>
+      </form>
+      <div v-if="metaErr" class="banner danger">{{ metaErr }}</div>
+      <template #footer>
+        <button class="btn-ghost" :disabled="metaSaving" @click="metaForm = {}; metaErr = ''">清空参数</button>
+        <div class="spacer"></div>
+        <button class="btn" @click="metaTag = ''">取消</button>
+        <button class="btn-primary" form="inbound-meta" :disabled="busy || metaSaving">保存参数</button>
+      </template>
+    </ModalDrawer>
+
     <!-- ==================== CREATE INBOUND MODAL ==================== -->
     <ModalDrawer
       v-if="addInModal"
@@ -1801,10 +1949,11 @@ onBeforeUnmount(() => {
         </div>
         <div class="field">
           <label class="field-label" for="ci-proto">协议</label>
-          <select id="ci-proto" v-model="newInProto" class="select" style="width: 100%">
+          <select id="ci-proto" v-model="newInProto" @change="newInNetwork === 'hysteria' && (newInNetwork = 'tcp')" class="select" style="width: 100%">
             <option value="vless">VLESS</option>
             <option value="trojan">Trojan</option>
             <option value="shadowsocks">Shadowsocks</option>
+            <option value="hysteria">Hysteria2</option>
             <option value="socks">SOCKS5</option>
             <option value="http">HTTP</option>
           </select>
@@ -1883,7 +2032,26 @@ onBeforeUnmount(() => {
           </template>
         </template>
 
-        <template v-if="newInProto === 'vless' || newInProto === 'trojan' || newInProto === 'shadowsocks'">
+        <template v-if="newInProto === 'hysteria'">
+          <label class="field span-2">
+            <span class="field-label">TLS 证书路径（可选）</span>
+            <input v-model="newInCertFile" class="input mono" placeholder="/var/lib/xray-nexus/certs/hysteria.crt" />
+          </label>
+          <label class="field span-2">
+            <span class="field-label">TLS 私钥路径（可选）</span>
+            <input v-model="newInKeyFile" class="input mono" placeholder="/var/lib/xray-nexus/certs/hysteria.key" />
+          </label>
+          <label class="field span-2">
+            <span class="field-label">TLS SNI（可选）</span>
+            <input v-model="newInSni" class="input mono" placeholder="如 www.bing.com" />
+          </label>
+          <label class="field span-2">
+            <span class="field-label">伪装反代地址（可选）</span>
+            <input v-model="newInMasqUrl" class="input mono" />
+          </label>
+        </template>
+
+        <template v-if="newInProto === 'vless' || newInProto === 'trojan' || newInProto === 'shadowsocks' || newInProto === 'hysteria'">
           <div v-if="newInProto === 'shadowsocks'" class="field span-2">
             <label class="field-label">加密算法</label>
             <select v-model="newInMethod" class="select" style="width: 100%">
@@ -1896,7 +2064,7 @@ onBeforeUnmount(() => {
           <div class="field span-2">
             <div class="toolbar">
               <label class="field-label" for="ci-secret">
-                {{ newInProto === 'vless' ? '初始用户 UUID' : newInProto === 'trojan' ? '初始用户密码' : '密钥' }}
+                {{ newInProto === 'vless' ? '初始用户 UUID' : newInProto === 'shadowsocks' ? '密钥' : '初始用户密码' }}
               </label>
               <div class="spacer"></div>
               <button type="button" class="btn-ghost btn-sm" :disabled="credentialBusy" @click="genRandomCredential">随机生成</button>

@@ -37,14 +37,15 @@ func clientRef(vault cipher.AEAD, node uuid.UUID, tag, protocol, credential stri
 }
 
 func clientCredentials(in configInbound) []string {
-	if in.Settings == nil {
-		return nil
+	_, clients := in.clientArray()
+	if in.Protocol == "hysteria" && len(clients) == 0 && in.StreamSettings.HysteriaSettings.Auth != "" {
+		return []string{in.StreamSettings.HysteriaSettings.Auth}
 	}
-	if in.Protocol == "shadowsocks" && len(in.Settings.Clients) == 0 {
+	if in.Protocol == "shadowsocks" && in.Settings != nil && len(clients) == 0 {
 		return []string{in.Settings.Password}
 	}
-	values := make([]string, len(in.Settings.Clients))
-	for i, raw := range in.Settings.Clients {
+	values := make([]string, len(clients))
+	for i, raw := range clients {
 		var c configClient
 		if json.Unmarshal(raw, &c) != nil {
 			continue
@@ -54,6 +55,8 @@ func clientCredentials(in configInbound) []string {
 			values[i] = c.ID
 		case "trojan", "shadowsocks":
 			values[i] = c.Password
+		case "hysteria":
+			values[i] = c.Auth
 		}
 	}
 	return values

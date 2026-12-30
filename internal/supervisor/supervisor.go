@@ -254,10 +254,8 @@ func waitListenersClosed(pid int, done <-chan struct{}, text string, timeout tim
 	}
 }
 
-// usesUnixSocket reports whether any inbound listens on a filesystem or
-// abstract socket. Such listeners cannot be shared by two live cores, so
-// switching them falls back to the classic stop-and-start handover.
-func usesUnixSocket(text string) bool {
+// Unix 套接字无法共享。Hysteria 监听器关闭时会中断已有的 QUIC 连接。
+func requiresRestartHandover(text string) bool {
 	if text == "" {
 		return false
 	}
@@ -267,14 +265,15 @@ func usesUnixSocket(text string) bool {
 	}
 	var config struct {
 		Inbounds []struct {
-			Listen string
+			Listen   string
+			Protocol string
 		}
 	}
 	if json.Unmarshal(doc.JSON, &config) != nil {
 		return false
 	}
 	for _, in := range config.Inbounds {
-		if strings.HasPrefix(in.Listen, "/") || strings.HasPrefix(in.Listen, "@") {
+		if strings.EqualFold(in.Protocol, "hysteria") || strings.HasPrefix(in.Listen, "/") || strings.HasPrefix(in.Listen, "@") {
 			return true
 		}
 	}
@@ -531,7 +530,7 @@ func (m *Manager) Execute(job Job) error {
 		default:
 		}
 	}
-	if m.cmd != nil && next.Enabled && !usesUnixSocket(old.Active.Text) && !usesUnixSocket(next.Active.Text) {
+	if m.cmd != nil && next.Enabled && !requiresRestartHandover(old.Active.Text) && !requiresRestartHandover(next.Active.Text) {
 		// Zero-drop handover: the new core shares the old core's ports via
 		// SO_REUSEPORT, so it accepts new flows before the old one exits.
 		newCmd, newDone, ok := m.startProcess(next.Active.Text)

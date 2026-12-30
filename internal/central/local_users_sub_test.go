@@ -199,7 +199,7 @@ func TestStandaloneManagementUpgrade(t *testing.T) {
 	f.exec("ALTER TABLE traffic_meta DROP COLUMN public_host")
 	f.exec("DROP TABLE operations")
 	f.exec(`CREATE TABLE operations(id INTEGER PRIMARY KEY,node_id TEXT NOT NULL,
- action TEXT NOT NULL CHECK(action IN ('config','apply','start')),at INTEGER NOT NULL,
+ action TEXT NOT NULL CHECK(action IN ('config','apply','start','host')),at INTEGER NOT NULL,
  epoch TEXT,flow_id INTEGER,expires_at INTEGER,outcome TEXT,revision INTEGER)`)
 	f.exec("CREATE INDEX operations_node ON operations(node_id)")
 	f.exec("CREATE UNIQUE INDEX one_core_command ON operations(node_id) WHERE outcome='queued'")
@@ -229,6 +229,7 @@ func TestStandaloneManagementUpgrade(t *testing.T) {
 	}
 	f.exec(`INSERT INTO operations(node_id,action,at) VALUES(?,'host',210)`, f.node)
 	snap, err := f.localSnapshot(t.Context(), "24h", nil, time.UTC)
+	f.exec(`INSERT INTO operations(node_id,action,at) VALUES(?,'inbound_meta',220)`, f.node)
 	if err != nil || len(snap.Operations) != 2 || snap.Operations[0].Action != "host" || snap.Operations[1].At.Unix() != 100 || snap.Operations[1].Outcome == nil || *snap.Operations[1].Outcome != "expired" {
 		t.Fatal("invalid operation history", err)
 	}
@@ -734,4 +735,105 @@ func TestStandaloneGeoAndAccessLimit(t *testing.T) {
 	}
 	f.call(path, localPayload{"kind": "ip", "subject": "192.0.2.1", "mode": "block"}, 409)
 	f.call(path, localPayload{"kind": "ip", "subject": "10.0.0.1", "mode": "block"}, 202)
+}
+
+func TestStandaloneInboundMeta(t *testing.T) {
+	f := newLocalFixture(t)
+	path := f.prefix + "inbound-meta"
+	cookie := f.cookie
+	f.cookie = nil
+	f.call(path, nil, 401)
+	f.call(path, localPayload{}, 401)
+	f.cookie = cookie
+	foreign := "nodes/" + uuid.NewString() + "/inbound-meta"
+	f.call(foreign, nil, 404)
+	f.call(foreign, localPayload{"inbound_tag": "hy"}, 404)
+	testInvalidMeta(t, func(body string) string { return f.call(path, json.RawMessage(body), 400).Body.String() })
+	testMetaChanges(t, func(body string) string {
+		if body == "" {
+			return f.call(path, nil, 200).Body.String()
+		}
+		return f.call(path, json.RawMessage(body), 200).Body.String()
+	})
+	var count int
+	if err := f.db.QueryRow("SELECT count(*) FROM operations WHERE node_id=? AND action='inbound_meta'", f.node).Scan(&count); err != nil || count != 3 {
+		t.Fatal(count, err)
+	}
+}
+
+func TestStandaloneHysteriaDelivery(t *testing.T) {
+	f := newLocalFixture(t)
+	f.call(f.prefix+"fleet", localPayload{"public_host": "edge.test", "confirm": true}, 204)
+	text := `{"inbounds":[{"tag":"hy","protocol":"hysteria","port":443,"settings":{"version":2,"users":[{"auth":"unselected","email":"bob"}]},"streamSettings":{"network":"hysteria","security":"tls"}}]}`
+	f.call(f.prefix+"configs", localPayload{"save": true, "text": text}, 201, "If-Match", `"0"`)
+	f.report(supervisor.Report{})
+	password := randomKey()
+	user := f.issue("users", localPayload{"action": "create", "name": "alice", "email": "alice@test", "password": password, "sync_config": true, "apply": true, "targets": []localPayload{{"node_id": f.node, "inbound_tag": "hy"}}})
+	if len(user.Results) != 1 || !user.Results[0].Applied || user.Results[0].Revision != 2 {
+		t.Fatal(user.Results)
+	}
+	job := f.report(supervisor.Report{})
+	if !strings.Contains(job.Text, password) || !strings.Contains(job.Text, "unselected") {
+		t.Fatal("同步凭据错误")
+	}
+	f.confirm(job, []supervisor.ClientBinding{{InboundTag: "hy", ClientIndex: 1, Label: "alice@test", Protocol: "hysteria", UserID: localSubject}})
+	pin := strings.Repeat("ab", 32)
+	f.call(f.prefix+"inbound-meta", localPayload{"inbound_tag": "hy", "meta": localPayload{"port_hopping": "26000-32000", "hop_interval": 30, "sni": "www.bing.com", "insecure": true, "pin_sha256": strings.ToUpper(pin)}}, 200)
+	sub := f.issue("subscriptions", localPayload{"action": "create", "name": "Private", "user_id": user.ID, "days": 30})
+	fetch := func(token, target string) string {
+		t.Helper()
+		body := f.call("/sub/"+token+"?target="+target, nil, 200).Body.String()
+		if strings.Contains(body, "unselected") {
+			t.Fatal("导出了其他客户端")
+		}
+		return body
+	}
+	check := func(body string, parts ...string) {
+		t.Helper()
+		for _, part := range parts {
+			if !strings.Contains(body, part) {
+				t.Fatal("订阅缺少", part)
+			}
+		}
+	}
+	checkClash := func(body string) {
+		t.Helper()
+		check(body, "type: hysteria2", "port: 443", `ports: "26000-32000"`, "hop-interval: 30", `sni: "www.bing.com"`, "skip-cert-verify: true", `fingerprint: "`+pin+`"`, `password: "`+password+`"`)
+	}
+	checkClash(fetch(sub.Token, "clash"))
+	checkLink := func(link string) {
+		t.Helper()
+		check(link, "hysteria2://"+password+"@edge.test:443?", "mport=26000-32000", "hop-interval=30", "sni=www.bing.com", "insecure=1", "pinSHA256="+pin)
+		if strings.Contains(link, "\n") {
+			t.Fatal("多余的链接")
+		}
+	}
+	link := fetch(sub.Token, "links")
+	checkLink(link)
+	decoded, err := base64.StdEncoding.DecodeString(fetch(sub.Token, "base64"))
+	if err != nil || string(decoded) != link {
+		t.Fatal("订阅编码错误", err)
+	}
+	var compact bytes.Buffer
+	if err := json.Compact(&compact, []byte(fetch(sub.Token, "singbox"))); err != nil {
+		t.Fatal(err)
+	}
+	check(compact.String(), `"type":"hysteria2"`, `"server":"edge.test"`, `"password":"`+password+`"`, `"server_ports":["26000:32000"]`, `"hop_interval":"30s"`, `"server_name":"www.bing.com"`, `"insecure":true`)
+	xray := fetch(sub.Token, "xray")
+	var cfg struct{ Outbounds []struct{ Protocol string } }
+	if err := json.Unmarshal([]byte(xray), &cfg); err != nil || len(cfg.Outbounds) != 2 || cfg.Outbounds[0].Protocol != "freedom" || cfg.Outbounds[1].Protocol != "blackhole" || strings.Contains(xray, password) {
+		t.Fatal("Xray 应跳过 Hysteria2", err)
+	}
+	req := localPayload{"action": "links", "host": "edge.test", "revision": 2, "selections": []share.Selection{{Inbound: 0, Client: 1}}}
+	got := localDecodeTest[struct{ Links []string }](t, f.call(f.prefix+"subscriptions", req, 200))
+	if len(got.Links) != 1 {
+		t.Fatal("即时链接数量错误")
+	}
+	checkLink(got.Links[0])
+	req["action"], req["name"], req["days"] = "subscribe", "legacy", 30
+	legacy := f.issue(f.prefix+"subscriptions", req)
+	if fetch(legacy.Token, "links") != got.Links[0] {
+		t.Fatal("旧版订阅链接不一致")
+	}
+	checkClash(fetch(legacy.Token, "clash"))
 }

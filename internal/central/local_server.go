@@ -410,6 +410,8 @@ func (s *localServer) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/systems", s.localSession(s.localSystems))
 	mux.HandleFunc("GET /api/v1/nodes/{id}/manager", s.localSession(s.localNode(s.localManager)))
 	mux.HandleFunc("POST /api/v1/nodes/{id}/manager", s.localSession(s.localNode(s.localManager)))
+	mux.HandleFunc("GET /api/v1/nodes/{id}/inbound-meta", s.localSession(s.localNode(s.localInboundMeta)))
+	mux.HandleFunc("POST /api/v1/nodes/{id}/inbound-meta", s.localSession(s.localNode(s.localInboundMeta)))
 	mux.HandleFunc("GET /api/v1/nodes/{id}/configs", s.localSession(s.localNode(s.localConfigs)))
 	mux.HandleFunc("POST /api/v1/nodes/{id}/configs", s.localSession(s.localNode(s.localConfigs)))
 	mux.HandleFunc("GET /api/v1/nodes/{id}/access", s.localSession(s.localNode(s.localAccess)))

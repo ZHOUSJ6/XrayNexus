@@ -36,6 +36,7 @@ import {
   type ConfigDoc,
   type Edit,
   type GeoInfo,
+  type InboundExportMeta,
   type ManagedState,
   type NodeInfo,
   type RangeHandoff,
@@ -109,6 +110,13 @@ const runningDoc = ref<{ revision: number; document: Record<string, unknown> }>(
 const editorMode = ref<'canvas' | 'tree' | 'raw'>('canvas')
 const coreBusy = ref(false)
 const coreNotice = ref('')
+const inboundMeta = ref<Record<string, InboundExportMeta>>({})
+
+function onMetaSaved(tag: string, meta: InboundExportMeta) {
+  inboundMeta.value[tag] = meta
+  coreNotice.value = `已保存入站「${tag}」的订阅参数`
+}
+
 const coreErr = ref('')
 const controlToken = ref('')
 const tokenCopied = ref(false)
@@ -136,6 +144,7 @@ const applyDiffEntries = computed(() => {
 let nodeEpoch = 0
 watch(selectedNode, () => {
   nodeEpoch++
+  inboundMeta.value = {}
   clearInterval(mgrPoll)
   managed.value = undefined
   runningDoc.value = undefined
@@ -176,11 +185,13 @@ async function loadCoreNode() {
   const epoch = nodeEpoch
   if (!node) return
   await runCore(async () => {
-    const [manager, configs] = await Promise.allSettled([
+    const [manager, configs, meta] = await Promise.allSettled([
       api<ManagedState>(`nodes/${node}/manager`),
       api<{ versions: typeof versions.value }>(`nodes/${node}/configs`),
+      api<{ items: Record<string, InboundExportMeta> }>(`nodes/${node}/inbound-meta`),
     ])
     if (epoch !== nodeEpoch) return
+    if (meta.status === 'fulfilled') inboundMeta.value = meta.value.items || {}
     if (manager.status === 'rejected') throw manager.reason
     const m = manager.value
     managed.value = m
@@ -194,6 +205,7 @@ async function loadCoreNode() {
       const rev = m.applied && versions.value.some(v => v.revision === m.applied) ? m.applied : lastRev.value
       if (rev) await loadRevision(rev)
     }
+    if (meta.status === 'rejected') throw meta.reason
   })
 }
 
@@ -853,6 +865,11 @@ onBeforeUnmount(() => { nodeEpoch++; clearInterval(mgrPoll) })
       <!-- Editor View 0: Visual Drag-and-Drop Wiring Canvas -->
       <div v-if="editorMode === 'canvas'">
         <ConfigCanvas
+          :key="selectedNode"
+          :node-id="selectedNode"
+          :inbound-meta="inboundMeta"
+          @meta-saved="onMetaSaved"
+          @expired="emit('expired')"
           :document="doc?.document"
           :busy="coreBusy"
           @apply-edits="applyEditBatch"
