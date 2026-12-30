@@ -253,3 +253,7 @@ Clash Verge 2.6.0 在线导入 `.14` 的 7,386,315 字节订阅时报告 `length
 ## 2026-12-24 · 中央端 `0.2.0-preview.18` 双架构发布与节点 `v0.2.0-preview.7`
 
 [Docker Hub](https://hub.docker.com/r/zhousj6/xray-nexus/tags) 固定标签 `zhousj6/xray-nexus:0.2.0-preview.18` 的多平台清单摘要为 `sha256:8b4db08086c2f863b38e4fa51b43f30d59a27bcfd8b2e599173f81d69711bee6`（`linux/amd64`：`sha256:9315f364ce1008b80a40b49fd057dd86fd6cbe303c72818e1eb70613c6f3c98c`；`linux/arm64`：`sha256:260059e6fa2d672bf2895a08479774329b620e90b86fd0d70484f66c7e92ae51`），`latest` 未变动，迁移号仍为 18。发布前已通过全包与单机模式 Go 竞态测试、隔离 PostgreSQL 公网 IP 自动填充用例、前端构建与隐身静态资源双构建校验、`outboundLink` 7/7 单元测试、Docker 完整冒烟及 1366/390/320px 控制台回归。节点包标签 `v0.2.0-preview.7` 由 GitHub Actions `release-node.yml` 自动构建 AMD64/ARM64 并执行 `govulncheck` 后发布。
+
+## 2026-12-30 · 中央端 `0.2.0-preview.19` 双架构发布与节点 `v0.2.0-preview.8`
+
+[Docker Hub](https://hub.docker.com/r/zhousj6/xray-nexus/tags) 固定标签 `zhousj6/xray-nexus:0.2.0-preview.19` 的多平台清单摘要为 `sha256:9b57ab89e7a7430d93628cd6dbf81d21e17ac0ec48a6666a68567b067beba693`（`linux/amd64`：`sha256:be7cf35ea0ba7b3434d56d62bdd09a01dba3930b8fd33afb34011ed31d59549a`；`linux/arm64`：`sha256:cc3c7066f6b48e1eafd2362f139658835eef18d3f4bf6431cfac359e5a082c0f`），`latest` 未变动，迁移号仍为 18。覆盖 2× 业务流量双向折算（底层保留 1× 原始载荷）、VPS 套餐固定双向计费与期初基线防重叠、未配套餐卡片直接显示当月网卡双向累计、以及 `vnstat` v1/v2 + 开机网卡累计参考一键导入。发布前已通过全包与单机模式 Go 竞态测试、`go vet`、Linux AMD64 交叉编译、前端双构建隐身资产检查、`billingHints` / `outboundLink` 单元测试，及完整 Docker 冒烟与 1366/390/320px 控制台浏览器回归。节点包标签 `v0.2.0-preview.8` 由 GitHub Actions `release-node.yml` 自动构建 AMD64/ARM64 并执行 `govulncheck` 后发布。
