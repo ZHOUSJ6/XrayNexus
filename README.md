@@ -1,5 +1,7 @@
 # Xray Nexus
 
+> **Clash/Mihomo 订阅嗅探、国内直连 DNS 与防 DoH 逃逸 · 2027-01-02**　中央端 `0.2.0-preview.22`（迁移号保持 20，无新增数据库结构迁移）在生成的 Clash/Mihomo 订阅中默认开启 `sniffer`（HTTP/TLS/QUIC，`force-dns-mapping` / `parse-pure-ip` / `override-destination`，跳过 `Mijia Cloud` 与 `+.push.apple.com`），内置精简 Fake-IP 与国内直连 DNS 配置（不占用本地 `listen` 端口），并在广告规则后精确拦截 `chrome.cloudflare-dns.com` 以防止 Chromium/Electron 在 TUN 模式下自动升级 DoH 导致国内站点裸 IP 误走代理。本次仅更新中央端镜像，升级后刷新原订阅即可生效，无需升级节点包。
+
 > **节点软删除与历史留存 · 2027-01-02**　中央端 `0.2.0-preview.21`（迁移号 20）将节点管理页的「撤销节点」改为「删除节点」（已有「已撤销」节点亦直接提供删除入口）。删除后该节点立即从节点列表、配置与探测界面移除，令牌与节点订阅同步失效，关联的动态订阅自动清理该节点，同时完整保留历史流量、概览周期合计、多维分析归档筛选、已恢复告警及操作审计记录，且允许复用同名节点。本次仅更新中央端镜像，无需升级节点包。
 
 > **原生 Hysteria2 入站与端口跳跃订阅 · 2026-12-30**　[Linux 节点包 `v0.2.0-preview.9`](https://github.com/ZHOUSJ6/XrayNexus/releases/tag/v0.2.0-preview.9) 扩展内核观测点以支持 UDP 对端 IP 准入策略，支持 Hysteria2 客户端绑定上报（兼容 `clients` 与 `users`）及受控重启切换。中央端 `0.2.0-preview.20`（迁移号 19）与单机版同步支持 Xray 原生 Hysteria2 入站模板、统一用户同步、入站级订阅导出参数（端口跳跃、切换间隔、SNI、自签证书跳过校验与 SHA-256/SPKI 证书固定、速率提示），以及 Clash Verge (Mihomo) / Shadowrocket (URI/Base64) / sing-box 多格式订阅自动渲染。新节点通过面板一键安装，已有节点请按[节点升级说明](docs/node.md#已有节点升级)操作。
@@ -82,7 +84,7 @@
 
 ### 方式一：部署中央控制台（Docker Compose）
 
-需要 Docker 与 Docker Compose 2.23.1+。[Docker Hub 镜像](https://hub.docker.com/r/zhousj6/xray-nexus/tags) `zhousj6/xray-nexus:0.2.0-preview.21` 支持 `linux/amd64` 与 `linux/arm64`。本次未移动 `latest`，请使用固定版本或[清单摘要](docs/docker.md#配置与运维)。
+需要 Docker 与 Docker Compose 2.23.1+。[Docker Hub 镜像](https://hub.docker.com/r/zhousj6/xray-nexus/tags) `zhousj6/xray-nexus:0.2.0-preview.22` 支持 `linux/amd64` 与 `linux/arm64`。本次未移动 `latest`，请使用固定版本或[清单摘要](docs/docker.md#配置与运维)。
 
 #### 方式 A：一行命令自动初始化（推荐，自动生成 4 组强随机密钥）
 
@@ -92,7 +94,7 @@
   umask 077
   mkdir xray-nexus
   cd xray-nexus
-  image=zhousj6/xray-nexus:0.2.0-preview.21
+  image=zhousj6/xray-nexus:0.2.0-preview.22
   docker pull "$image"
   docker run --rm --network none "$image" compose > compose.yaml
   docker run --rm --network none "$image" init-env > .env
@@ -142,7 +144,7 @@ services:
       retries: 12
       start_period: 10s
   server:
-    image: ${NEXUS_IMAGE:-zhousj6/xray-nexus:0.2.0-preview.21}
+    image: ${NEXUS_IMAGE:-zhousj6/xray-nexus:0.2.0-preview.22}
     restart: unless-stopped
     depends_on:
       postgres:

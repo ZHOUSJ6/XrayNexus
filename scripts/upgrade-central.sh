@@ -1,8 +1,8 @@
 #!/bin/bash
-# Run in the deployment directory. Upgrades schema 18/19 to 20 (preview.21).
+# Run in the deployment directory. Upgrades schema 18/19/20 to 20 (preview.22).
 set -Eeuo pipefail
 umask 077
-digest=${1:?Pass the published sha256 digest of the preview.21 index}
+digest=${1:?Pass the published sha256 digest of the preview.22 index}
 [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]]
 image="zhousj6/xray-nexus@$digest"
 exec 9>.upgrade.lock
@@ -11,15 +11,15 @@ server=$(docker compose ps -q server)
 old=$(docker inspect -f '{{.Image}}' "$server")
 previous=$(docker image inspect "$old" -f '{{index .Config.Labels "org.opencontainers.image.version"}}')
 case "$previous" in
-  0.2.0-preview.9|0.2.0-preview.10|0.2.0-preview.11|0.2.0-preview.12|0.2.0-preview.13|0.2.0-preview.14|0.2.0-preview.15|0.2.0-preview.16|0.2.0-preview.17|0.2.0-preview.18|0.2.0-preview.19|0.2.0-preview.20) ;;
+  0.2.0-preview.9|0.2.0-preview.10|0.2.0-preview.11|0.2.0-preview.12|0.2.0-preview.13|0.2.0-preview.14|0.2.0-preview.15|0.2.0-preview.16|0.2.0-preview.17|0.2.0-preview.18|0.2.0-preview.19|0.2.0-preview.20|0.2.0-preview.21) ;;
   *) echo "Unexpected source version: $previous" >&2; exit 1 ;;
 esac
 schema=$(docker compose exec -T postgres psql -U postgres -d nexus -XAtqc 'select max(version) from control.nexus_migrations' </dev/null)
-[[ $schema = 18 || $schema = 19 ]]
+[[ $schema = 18 || $schema = 19 || $schema = 20 ]]
 docker pull -q "$image"
-[[ $(docker image inspect "$image" -f '{{index .Config.Labels "org.opencontainers.image.version"}}') = 0.2.0-preview.21 ]]
+[[ $(docker image inspect "$image" -f '{{index .Config.Labels "org.opencontainers.image.version"}}') = 0.2.0-preview.22 ]]
 mkdir -p backup
-dir=$(mktemp -d backup/preview21.XXXXXX)
+dir=$(mktemp -d backup/preview22.XXXXXX)
 cp .env compose.yaml "$dir/"
 tag="xray-nexus-rollback:${dir##*/}"
 docker tag "$old" "$tag"
@@ -65,4 +65,4 @@ schema_after=$(docker compose exec -T postgres psql -U postgres -d nexus -XAtqc 
 [[ $schema_after = 20 ]]
 docker exec "$current" /nexus healthcheck
 trap - ERR
-echo "Verified preview.21 (schema $schema_after)"
+echo "Verified preview.22 (schema $schema_after)"
