@@ -108,6 +108,8 @@ NEXUS_METER_SOCKET="$PWD/state/meter.sock" NEXUS_USER_KEY_FILE="$PWD/user.key" \
 
 首次导入需要支持 [GEOSITE 和 GEOIP](https://wiki.metacubex.one/config/rules/) 的 Mihomo 内核。无本地库时，内核需能访问下载地址。已有可用的旧库时，[初始化会先读本地文件](https://github.com/MetaCubeX/mihomo/blob/v1.19.35/component/geodata/init.go#L86-L112)，更换订阅不会立即强制替换。建议首次切换后手动更新一次 GeoSite 和 GeoIP。已通过本地文件导入的配置不会随远程订阅更新，需要重新导入原订阅链接。
 
+Clash/Mihomo 订阅默认开启域名嗅探（`sniffer`），内置精简的 Fake-IP 和国内直连 DNS 配置。在 Clash Verge 的 TUN 模式下，即使应用直接连接 IP，内核也能尝试从 HTTP、TLS 或 QUIC 流量中识别域名，减少国内站点误走代理的情况。广告规则之后紧接一条精确匹配规则，仅拦截 `chrome.cloudflare-dns.com`，防止 Chromium/Electron 自动启用 DoH 绕过 Fake-IP 分流。
+
 **sing-box 和 Xray JSON** 仍使用服务端已加载的规则快照，管理端的广告条数只反映此快照。中央端沿用「分类与保留」的更新设置，默认每 168 小时检查一次，下载或校验失败保留原库。单机端通过 `NEXUS_GEOSITE` 指定本地文件。导出时只取有效的域名后缀和精确域名，跳过关键词、正则、IP 和公共后缀。没有可用的 GeoSite 广告分类时，JSON 格式保留 6 条基础拦截规则。
 
 规则按下列顺序匹配，先命中即停止。测速只比较代理节点，不探测正在访问的网站。

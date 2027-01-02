@@ -121,6 +121,61 @@ func clashConfig(entries []NodeEntry, names []string, udp bool) string {
 	// databases independently, including on profiles with no server snapshot.
 	b.WriteString("mode: rule\ngeodata-mode: true\ngeo-auto-update: true\ngeo-update-interval: 24\ngeox-url:\n")
 	fmt.Fprintf(&b, "  geosite: %s\n  geoip: %s\n", yamlStr(DefaultGeoSiteURL), yamlStr(DefaultGeoIPURL))
+	b.WriteString(`sniffer:
+  enable: true
+  force-dns-mapping: true
+  parse-pure-ip: true
+  override-destination: true
+  sniff:
+    HTTP:
+      ports: [80, 8080-8880]
+      override-destination: true
+    TLS:
+      ports: [443, 8443]
+    QUIC:
+      ports: [443, 8443]
+  skip-domain:
+    - "Mijia Cloud"
+    - "+.push.apple.com"
+dns:
+  enable: true
+  ipv6: false
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.18.0.1/16
+  use-system-hosts: true
+  default-nameserver:
+    - 223.5.5.5
+    - 119.29.29.29
+  proxy-server-nameserver:
+    - https://223.5.5.5/dns-query
+    - https://doh.pub/dns-query
+  direct-nameserver:
+    - https://223.5.5.5/dns-query
+    - https://doh.pub/dns-query
+  nameserver:
+    - https://223.5.5.5/dns-query
+    - https://doh.pub/dns-query
+  nameserver-policy:
+    "+.lan": system
+    "+.local": system
+    "+.home.arpa": system
+  fake-ip-filter:
+    - "*.lan"
+    - "*.local"
+    - "*.arpa"
+    - "localhost.ptlogin2.qq.com"
+    - "+.srv.nintendo.net"
+    - "+.stun.playstation.net"
+    - "xbox.*.microsoft.com"
+    - "+.xboxlive.com"
+    - "time.*.com"
+    - "time.*.gov"
+    - "time.*.apple.com"
+    - "ntp.*.com"
+    - "*.msftncsi.com"
+    - "www.msftconnecttest.com"
+    - "+.market.xiaomi.com"
+`)
 	if len(entries) == 0 {
 		b.WriteString("proxies: []\nproxy-groups: []\n")
 	} else {
@@ -135,6 +190,7 @@ func clashConfig(entries []NodeEntry, names []string, udp bool) string {
 		fmt.Fprintf(&b, "    url: %s\n    interval: 300\n    tolerance: 50\n", yamlStr(testURL))
 	}
 	b.WriteString("rules:\n  - GEOSITE,category-ads-all,REJECT\n")
+	b.WriteString("  - DOMAIN,chrome.cloudflare-dns.com,REJECT\n")
 	suffixRules := func(list []string, action string) {
 		for _, d := range list {
 			fmt.Fprintf(&b, "  - DOMAIN-SUFFIX,%s,%s\n", d, action)

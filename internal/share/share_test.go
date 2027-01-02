@@ -311,6 +311,7 @@ func TestUnifiedConfig(t *testing.T) {
 	_, rules, _ := strings.Cut(groups, "rules:\n")
 	for want, domains := range map[string][]string{
 		"REJECT": {
+			"chrome.cloudflare-dns.com",
 			"doubleclick.net", "ad.doubleclick.net", "pagead2.googlesyndication.com", "www.googleadservices.com",
 			"app-measurement.com", "app.adjust.com", "adservice.google.com", "test.adservice.google.com",
 		},
@@ -325,6 +326,7 @@ func TestUnifiedConfig(t *testing.T) {
 			"steampipe.akamaized.net", "st.dl.eccdnx.com", "dl.delivery.mp.microsoft.com", "dl.playstation.net",
 		},
 		"PROXY": {
+			"cloudflare-dns.com", "sub.chrome.cloudflare-dns.com",
 			"restricted.example",
 			"unlisted.example", "panel.example.xyz", "gemini.google.com", "gemini.gstatic.com",
 			"notdoubleclick.net", "doubleclick.net.example", "adservice.google.com.example", "adjust.com.example",
@@ -340,6 +342,10 @@ func TestUnifiedConfig(t *testing.T) {
 				fields := strings.Split(strings.TrimSpace(strings.TrimPrefix(line, "  - ")), ",")
 				if fields[0] == "MATCH" {
 					got = fields[1]
+					break
+				}
+				if fields[0] == "DOMAIN" && host == fields[1] {
+					got = fields[2]
 					break
 				}
 				domains := geo[fields[1]]
@@ -612,7 +618,10 @@ func TestClashNativeGeoData(t *testing.T) {
 	plain := renderTest(t, nodes, opts)
 	checkContains(t, plain.Body, "geodata-mode: true\ngeo-auto-update: true\ngeo-update-interval: 24\n",
 		"geox-url:\n  geosite: \""+DefaultGeoSiteURL+"\"\n  geoip: \""+DefaultGeoIPURL+"\"\n")
-	checkAbsent(t, plain.Body, "rule-providers:", "RULE-SET,", "payload:", "steam@cn", "category-games@cn")
+	checkContains(t, plain.Body, "\nsniffer:\n  enable: true\n", "\n  parse-pure-ip: true\n",
+		"\n  override-destination: true\n", "\n    QUIC:\n", "\ndns:\n  enable: true\n",
+		"\n  enhanced-mode: fake-ip\n", "\n  direct-nameserver:\n", "\n  nameserver-policy:\n")
+	checkAbsent(t, plain.Body, "listen:", "rule-providers:", "RULE-SET,", "payload:", "steam@cn", "category-games@cn")
 	// The server snapshots can exceed Clash Verge's 4 MiB read limit by themselves.
 	opts.Ads.Suffix = slices.Repeat([]string{"advertising.service.example"}, 220_000)
 	opts.Mainland.Full = []string{"local-only.example"}
@@ -635,7 +644,7 @@ func TestGeoSiteAdRules(t *testing.T) {
 		checkAbsent(t, got.Body, "adservice.google.com")
 		switch target {
 		case "clash":
-			checkContains(t, got.Body, "rules:\n  - GEOSITE,category-ads-all,REJECT\n  - DOMAIN-SUFFIX,localhost,DIRECT")
+			checkContains(t, got.Body, "rules:\n  - GEOSITE,category-ads-all,REJECT\n  - DOMAIN,chrome.cloudflare-dns.com,REJECT\n  - DOMAIN-SUFFIX,localhost,DIRECT")
 			checkAbsent(t, got.Body, "ad.qq.com", "doubleclick.net", "ads.example.org", "rule-providers:")
 		case "singbox", "xray":
 			var c clientConfig
@@ -674,7 +683,8 @@ func TestSubscriptionProxyDefault(t *testing.T) {
 	out := renderTest(t, nodes, opts)
 	checkAbsent(t, out.Body, "domestic.example", "only.example", "2001:db8::/32", "MATCH,DIRECT", "DOMAIN-SUFFIX,qq.com,DIRECT")
 	remaining := out.Body
-	for _, rule := range []string{"GEOSITE,category-ads-all,REJECT", "DOMAIN-SUFFIX,steamcontent.com,DIRECT",
+	for _, rule := range []string{"GEOSITE,category-ads-all,REJECT", "DOMAIN,chrome.cloudflare-dns.com,REJECT",
+		"DOMAIN-SUFFIX,steamcontent.com,DIRECT",
 		"GEOSITE,apple-cn,DIRECT", "GEOSITE,google-cn,DIRECT", "GEOSITE,win-update,DIRECT", "GEOSITE,category-game-platforms-download,DIRECT",
 		"DOMAIN-SUFFIX,steampowered.com,PROXY", "DOMAIN-SUFFIX,steamserver.net,PROXY", "DOMAIN-SUFFIX,google.com,PROXY",
 		"GEOSITE,gfw,PROXY", "GEOSITE,cn,DIRECT", "GEOIP,CN,DIRECT,no-resolve", "MATCH,PROXY\n"} {
