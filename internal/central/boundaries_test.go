@@ -32,7 +32,7 @@ func TestManagementRoutesRequireSession(t *testing.T) {
 			}
 		}
 	}
-	for _, endpoint := range []string{"users", "subscriptions", "keygen", "logout", "nodes", "security", "enrollments", "alerts", "certificate", "classification", "geoip", "retention", node + "configs", node + "subscriptions", node + "manager", node + "access", node + "disconnect", node + "plan", node + "fleet", node + "rotate", node + "revoke"} {
+	for _, endpoint := range []string{"users", "subscriptions", "keygen", "logout", "nodes", "security", "enrollments", "alerts", "certificate", "classification", "geoip", "retention", node + "configs", node + "subscriptions", node + "manager", node + "access", node + "disconnect", node + "plan", node + "fleet", node + "rotate", node + "revoke", node + "delete"} {
 		for _, tc := range []struct {
 			origin, header, mime string
 			want                 int

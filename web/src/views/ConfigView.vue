@@ -75,7 +75,11 @@ const selectedNode = ref(props.initialNode || props.initialPolicy?.node || activ
 watch(
   () => props.nodes,
   (list) => {
-    if (!selectedNode.value && list.length) {
+    if (!list.length) {
+      selectedNode.value = ''
+      return
+    }
+    if (!selectedNode.value || !list.some((n) => n.id === selectedNode.value)) {
       selectedNode.value = list.find((n) => !n.revoked)?.id || list[0].id
     }
   },

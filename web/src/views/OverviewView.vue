@@ -44,9 +44,14 @@ const emit = defineEmits<{
   expired: []
 }>()
 
+const allNodes = computed(() => [
+  ...props.data.nodes,
+  ...(props.data.deleted_nodes || []).map((n) => ({ ...n, name: `${n.name}（已删除）` })),
+])
+
 const rankGroup = ref('category')
 const ranking = computed(() => {
-  if (!props.data.nodes.length) return ''
+  if (!props.data.nodes.length && !(props.data.deleted_nodes?.length)) return ''
   const group = rankingGroups(rankGroup.value).join(',')
   const q = new URLSearchParams({ group, period: props.period, limit: '5', tz: browserTimeZone() })
   if (props.selectedNode) q.set('f.node', props.selectedNode)
@@ -94,11 +99,16 @@ const sums = computed(() => {
   let relay = 0
   let active = 0
   let online = 0
-  for (const n of visibleNodes.value) {
+  const trafficSources = props.selectedNode
+    ? visibleNodes.value
+    : [...props.data.nodes, ...(props.data.deleted_nodes || [])]
+  for (const n of trafficSources) {
     up += n.uplink_bytes || 0
     down += n.downlink_bytes || 0
     entry += n.entry_bytes || 0
     relay += n.relay_bytes || 0
+  }
+  for (const n of visibleNodes.value) {
     active += n.active_connections || 0
     if (n.online) online++
   }
@@ -247,7 +257,7 @@ function onPickBucket(at: string) {
     </div>
   </section>
 
-  <section v-if="data.nodes.length" class="bento-2 dashboard-lists">
+  <section v-if="data.nodes.length || sums.all > 0" class="bento-2 dashboard-lists">
     <div class="card">
       <div class="card-head">
         <div class="segmented" role="group" aria-label="流量排行">
@@ -263,7 +273,7 @@ function onPickBucket(at: string) {
       </div>
       <div v-if="analysisErr" class="banner danger" role="alert">{{ analysisErr }}</div>
       <div v-if="report?.gaps" class="banner warn">上报缺口 {{ report.gaps }} 处</div>
-      <TrafficRanking v-if="report?.rows.length" :report="report" :nodes="data.nodes" @drill="openRanking" @expired="emit('expired')" />
+      <TrafficRanking v-if="report?.rows.length" :report="report" :nodes="allNodes" @drill="openRanking" @expired="emit('expired')" />
       <div v-else-if="!analysisErr" class="empty">{{ analysisBusy ? '正在汇总…' : '暂无流量记录' }}</div>
     </div>
 

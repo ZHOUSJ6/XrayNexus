@@ -14,6 +14,7 @@ export interface NodeInfo extends Usage {
   active_connections: number
   online: boolean
   revoked: boolean
+  deleted?: boolean
   role: NodeRole
   entry_bytes: number
   relay_bytes: number
@@ -76,6 +77,7 @@ export interface Overview {
   version: string
   mode?: string
   nodes: NodeInfo[]
+  deleted_nodes?: NodeInfo[]
   operations: OperationItem[]
   series: Point[]
 }
@@ -458,6 +460,7 @@ export const actionLabel: Record<string, string> = {
   enroll: '一键接入',
   rotate: '重置令牌',
   revoke: '撤销令牌',
+  delete: '删除节点',
   control_key: '托管令牌',
   config: '保存配置',
   subscribe: '签发订阅',

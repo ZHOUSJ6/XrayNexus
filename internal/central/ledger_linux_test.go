@@ -226,6 +226,7 @@ func TestDisposableLedger(t *testing.T) {
 		disable(totp(secret, time.Now().Unix()/30), 200)
 	})
 	t.Run("unified user accounting and delivery", func(t *testing.T) { testUserLedger(t, db) })
+	t.Run("node deletion and cleanup", func(t *testing.T) { testDeleteNode(t, db) })
 	t.Run("public host defaults", func(t *testing.T) {
 		server := &Server{db: db, rules: rules, limits: make(map[string]attempts)}
 		key := "ne_" + randomKey()

@@ -70,6 +70,7 @@ type Node struct {
 	Created    time.Time  `json:"created_at"`
 	LastSeen   *time.Time `json:"last_seen"`
 	Revoked    bool       `json:"revoked"`
+	Deleted    bool       `json:"deleted,omitempty"`
 	Online     bool       `json:"online"`
 	Role       string     `json:"role"`
 	Active     int        `json:"active_connections"`
@@ -93,10 +94,11 @@ type Operation struct {
 	Action   string    `json:"action"`
 }
 type Snapshot struct {
-	Now        time.Time   `json:"now"`
-	Nodes      []Node      `json:"nodes"`
-	Series     []Bucket    `json:"series"`
-	Operations []Operation `json:"operations"`
+	Now          time.Time   `json:"now"`
+	Nodes        []Node      `json:"nodes"`
+	DeletedNodes []Node      `json:"deleted_nodes,omitempty"`
+	Series       []Bucket    `json:"series"`
+	Operations   []Operation `json:"operations"`
 }
 
 var (
@@ -119,7 +121,7 @@ func (s *Server) changeNode(ctx context.Context, id uuid.UUID, name, action stri
 				return err
 			}
 		} else {
-			result, err := tx.Exec(ctx, "UPDATE control.nodes SET token_sha=$1, last_seen=NULL, connections=0 WHERE id=$2", key, id)
+			result, err := tx.Exec(ctx, "UPDATE control.nodes SET token_sha=$1, last_seen=NULL, connections=0 WHERE id=$2 AND deleted_at IS NULL", key, id)
 			if err != nil {
 				return err
 			}
@@ -145,6 +147,77 @@ func (s *Server) changeNode(ctx context.Context, id uuid.UUID, name, action stri
 		return "", err
 	}
 	return token, nil
+}
+
+// deleteNode removes a node (active or already revoked) from active node lists
+// while preserving its traffic history, audit operations, identities and closed
+// alert records. All node credentials and legacy subscriptions are revoked
+// immediately, user bindings on the node are removed, open alerts are closed,
+// and cross-node dynamic subscriptions drop explicit targets for this node (or
+// are revoked if this was their only explicit target so a user-scoped
+// subscription can never silently widen to other nodes).
+func (s *Server) deleteNode(ctx context.Context, id uuid.UUID) error {
+	nodeText := id.String()
+	return pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
+		// Follow the global lock order: lock the node row first so concurrent
+		// ingestion, control sync, user sync and config edits serialize here.
+		var locked uuid.UUID
+		if err := tx.QueryRow(ctx, "SELECT id FROM control.nodes WHERE id=$1 AND deleted_at IS NULL FOR UPDATE", id).Scan(&locked); err != nil {
+			return err
+		}
+		// Serialize alert incident closure with alerts.evaluate(), which never
+		// row-locks control.nodes.
+		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(791834113)"); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, "UPDATE control.nodes SET token_sha=NULL, last_seen=NULL, connections=0, deleted_at=now() WHERE id=$1", id); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, "UPDATE control.operations SET outcome='interrupted' WHERE node_id=$1 AND outcome IN ('pending','queued')", id); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, "UPDATE control.subscriptions SET token_sha=NULL WHERE node_id=$1", id); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, "UPDATE control.managed SET token_sha=NULL, last_seen=NULL WHERE node_id=$1", id); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, "DELETE FROM control.user_bindings WHERE node_id=$1", id); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `WITH affected AS (
+			SELECT d.id,
+				coalesce(
+					(SELECT jsonb_agg(elem ORDER BY ord)
+					 FROM jsonb_array_elements(d.targets) WITH ORDINALITY AS t(elem, ord)
+					 WHERE elem->>'node_id' IS DISTINCT FROM $1),
+					'[]'::jsonb
+				) AS remaining
+			FROM control.dynamic_subscriptions d
+			WHERE d.token_sha IS NOT NULL
+			  AND jsonb_array_length(d.targets) > 0
+			  AND EXISTS (
+				  SELECT 1 FROM jsonb_array_elements(d.targets) elem
+				  WHERE elem->>'node_id' = $1
+			  )
+		)
+		UPDATE control.dynamic_subscriptions d
+		SET targets = CASE WHEN jsonb_array_length(a.remaining) > 0 THEN a.remaining ELSE d.targets END,
+			token_sha = CASE WHEN jsonb_array_length(a.remaining) > 0 THEN d.token_sha ELSE NULL END,
+			updated_at = now()
+		FROM affected a
+		WHERE d.id = a.id`, nodeText); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, "UPDATE control.incidents SET closed=now() WHERE object=$1 AND closed IS NULL", nodeText); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, "DELETE FROM control.deliveries WHERE sent_at IS NULL AND incident IN (SELECT id FROM control.incidents WHERE object=$1)", nodeText); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, "INSERT INTO control.operations(node_id,action) VALUES ($1,'delete')", id)
+		return err
+	})
 }
 
 // Bytes are deltas for a reporting interval, never lifetime counters.
@@ -277,7 +350,7 @@ func (s *Server) snapshotIn(ctx context.Context, period string, filter *uuid.UUI
 		// A v2 node's connection count is only as fresh as its last batch.
 		// Apply the same five-second window as the live view so a stale
 		// snapshot never presents yesterday's snapshot as active.
-		nodes, err := tx.Query(ctx, `SELECT n.id,n.name,n.created_at,n.last_seen,n.token_sha IS NULL,
+		nodes, err := tx.Query(ctx, `SELECT n.id,n.name,n.created_at,n.last_seen,n.token_sha IS NULL,n.deleted_at IS NOT NULL,
             CASE WHEN c.node_id IS NOT NULL AND c.observed_at NOT BETWEEN now()-interval '5 seconds' AND now()+interval '2 seconds'
              THEN 0 ELSE n.connections END,
             coalesce(t.up,0)::bigint,coalesce(t.down,0)::bigint,coalesce(t.entry,0)::bigint,coalesce(t.relay,0)::bigint,
@@ -291,18 +364,22 @@ func (s *Server) snapshotIn(ctx context.Context, period string, filter *uuid.UUI
 		}
 		for nodes.Next() {
 			var n Node
-			if err = nodes.Scan(&n.ID, &n.Name, &n.Created, &n.LastSeen, &n.Revoked, &n.Active, &n.Up, &n.Down, &n.Entry, &n.Relay, &n.Role, &n.PublicHost); err != nil {
+			if err = nodes.Scan(&n.ID, &n.Name, &n.Created, &n.LastSeen, &n.Revoked, &n.Deleted, &n.Active, &n.Up, &n.Down, &n.Entry, &n.Relay, &n.Role, &n.PublicHost); err != nil {
 				return err
 			}
 			n.Up = bidirectional(n.Up)
 			n.Down = bidirectional(n.Down)
 			n.Entry = bidirectional(n.Entry)
 			n.Relay = bidirectional(n.Relay)
-			n.Online = !n.Revoked && n.LastSeen != nil && result.Now.Sub(*n.LastSeen) < 90*time.Second
+			n.Online = !n.Deleted && !n.Revoked && n.LastSeen != nil && result.Now.Sub(*n.LastSeen) < 90*time.Second
 			if !n.Online {
 				n.Active = 0
 			}
-			result.Nodes = append(result.Nodes, n)
+			if n.Deleted {
+				result.DeletedNodes = append(result.DeletedNodes, n)
+			} else {
+				result.Nodes = append(result.Nodes, n)
+			}
 		}
 		if err = nodes.Err(); err != nil {
 			return err

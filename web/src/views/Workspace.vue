@@ -57,7 +57,7 @@ const configNode = ref<string>()
 const configPolicyLink = ref<SubjectLink>()
 
 // Node token modal state
-const tokenModalMode = ref<'create' | 'rotate' | 'revoke' | null>(null)
+const tokenModalMode = ref<'create' | 'rotate' | 'delete' | null>(null)
 const tokenModalNode = ref<NodeInfo>()
 
 const standalone = computed(() => data.value?.mode === 'standalone')
@@ -83,6 +83,10 @@ async function loadOverview(showSpin = false) {
     if (selectedNode.value) q.set('node', selectedNode.value)
     const res = await api<Overview>('overview?' + q)
     if (seq !== overviewSeq) return
+    if (selectedNode.value && !res.nodes.some((n) => n.id === selectedNode.value)) {
+      selectedNode.value = ''
+      return
+    }
     data.value = res
     loadErr.value = ''
     if (res.mode !== 'standalone' && activeTab.value !== 'system') {
@@ -151,9 +155,21 @@ function openPolicy(link: SubjectLink) {
   selectTab('config')
 }
 
-function openNodeModal(mode: 'create' | 'rotate' | 'revoke', node?: NodeInfo) {
+function openNodeModal(mode: 'create' | 'rotate' | 'delete', node?: NodeInfo) {
   tokenModalMode.value = mode
   tokenModalNode.value = node
+}
+
+function onNodeModalDone() {
+  if (tokenModalMode.value === 'delete' && tokenModalNode.value) {
+    const deletedId = tokenModalNode.value.id
+    if (configNode.value === deletedId) configNode.value = undefined
+    if (selectedNode.value === deletedId) {
+      selectedNode.value = ''
+      return
+    }
+  }
+  loadOverview(true)
 }
 
 watch([period, selectedNode], () => loadOverview())
@@ -273,6 +289,7 @@ onBeforeUnmount(() => {
         <TrafficView
           v-else-if="activeTab === 'traffic'"
           :nodes="data.nodes"
+          :deleted-nodes="data.deleted_nodes || []"
           :standalone="standalone"
           :dark="props.dark"
           :initial-tab="trafficInitTab"
@@ -292,7 +309,7 @@ onBeforeUnmount(() => {
           @open-config="openConfig"
           @create-node="openNodeModal('create')"
           @rotate-node="openNodeModal('rotate', $event)"
-          @revoke-node="openNodeModal('revoke', $event)"
+          @delete-node="openNodeModal('delete', $event)"
           @open-traffic="openTraffic"
         />
 
@@ -311,6 +328,7 @@ onBeforeUnmount(() => {
         <SystemView
           v-else-if="activeTab === 'system'"
           :nodes="data.nodes"
+          :deleted-nodes="data.deleted_nodes || []"
           :operations="data.operations"
           :standalone="standalone"
           :tick="data.now"
@@ -335,13 +353,13 @@ onBeforeUnmount(() => {
       </button>
     </nav>
 
-    <!-- Node Create / Rotate / Revoke Modal -->
+    <!-- Node Create / Rotate / Delete Modal -->
     <NodeTokenModal
       v-if="tokenModalMode"
       :action="tokenModalMode"
       :node="tokenModalNode"
       @close="tokenModalMode = null"
-      @done="loadOverview(true)"
+      @done="onNodeModalDone"
       @expired="emit('signedOut')"
     />
   </div>

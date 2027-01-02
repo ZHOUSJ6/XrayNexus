@@ -185,7 +185,7 @@ func (s *Server) configs(w http.ResponseWriter, r *http.Request) {
 	}
 	err = pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
 		var exists uuid.UUID
-		if err := tx.QueryRow(ctx, "SELECT id FROM control.nodes WHERE id=$1 FOR UPDATE", id).Scan(&exists); err != nil {
+		if err := tx.QueryRow(ctx, "SELECT id FROM control.nodes WHERE id=$1 AND deleted_at IS NULL FOR UPDATE", id).Scan(&exists); err != nil {
 			return err
 		}
 		var last int64

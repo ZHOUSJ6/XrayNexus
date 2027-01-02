@@ -62,7 +62,7 @@ func (s *Server) inboundMeta(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	if r.Method == "GET" {
 		var exists bool
-		if err := s.db.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM control.nodes WHERE id=$1)", id).Scan(&exists); err != nil {
+		if err := s.db.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM control.nodes WHERE id=$1 AND deleted_at IS NULL)", id).Scan(&exists); err != nil {
 			fail(w, 503, "无法查询节点")
 			return
 		}
@@ -84,7 +84,7 @@ func (s *Server) inboundMeta(w http.ResponseWriter, r *http.Request) {
 	}
 	err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
 		var active bool
-		if err := tx.QueryRow(ctx, "SELECT token_sha IS NOT NULL FROM control.nodes WHERE id=$1 FOR UPDATE", id).Scan(&active); err != nil {
+		if err := tx.QueryRow(ctx, "SELECT token_sha IS NOT NULL FROM control.nodes WHERE id=$1 AND deleted_at IS NULL FOR UPDATE", id).Scan(&active); err != nil {
 			return err
 		}
 		if !active {

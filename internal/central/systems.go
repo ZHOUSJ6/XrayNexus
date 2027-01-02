@@ -100,7 +100,7 @@ func (s *Server) plan(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx := r.Context()
 	err = pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
-		res, err := tx.Exec(ctx, "UPDATE control.nodes SET plan=$2 WHERE id=$1", id, plan)
+		res, err := tx.Exec(ctx, "UPDATE control.nodes SET plan=$2 WHERE id=$1 AND deleted_at IS NULL", id, plan)
 		if err != nil {
 			return err
 		}
@@ -153,7 +153,7 @@ func (s *Server) readSystemsIn(ctx context.Context, now time.Time, loc *time.Loc
  COALESCE(t.today,0)::bigint,COALESCE(t.month,0)::bigint FROM control.nodes n
  LEFT JOIN control.systems s ON n.id=s.node_id
  LEFT JOIN (SELECT node_id,sum(uplink+downlink) FILTER(WHERE bucket >=$1) AS today,sum(uplink+downlink) AS month
- FROM traffic.node_hour WHERE bucket >=$2 AND bucket <= $3 GROUP BY node_id)t ON n.id=t.node_id ORDER BY n.name`, day, month, now)
+ FROM traffic.node_hour WHERE bucket >=$2 AND bucket <= $3 GROUP BY node_id)t ON n.id=t.node_id WHERE n.deleted_at IS NULL ORDER BY n.name`, day, month, now)
 		if err != nil {
 			return err
 		}

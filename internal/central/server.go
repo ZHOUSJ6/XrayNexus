@@ -348,10 +348,22 @@ func (s *Server) edit(w http.ResponseWriter, r *http.Request) {
 	} else {
 		var err error
 		id, err = uuid.Parse(r.PathValue("id"))
-		if err != nil || (action != "rotate" && action != "revoke") {
+		if err != nil || (action != "rotate" && action != "revoke" && action != "delete") {
 			fail(w, 404, "操作不存在")
 			return
 		}
+	}
+	if action == "delete" {
+		err := s.deleteNode(r.Context(), id)
+		switch {
+		case errors.Is(err, pgx.ErrNoRows):
+			fail(w, 404, "找不到节点")
+		case err != nil:
+			fail(w, 503, "暂时无法删除，请检查数据库")
+		default:
+			reply(w, 200, map[string]any{"id": id, "deleted": true})
+		}
+		return
 	}
 	token, err := s.changeNode(r.Context(), id, input.Name, action)
 	var pgErr *pgconn.PgError

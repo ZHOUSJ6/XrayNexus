@@ -457,6 +457,82 @@ try {
     assert.equal(browserReports, 0)
     await page.getByRole('button', { name: '完成' }).click()
 
+    // Delete an active node from 详情与管理 -> 删除节点 (removes from node UI while keeping history)
+    const activeDelName = 'delete-active-' + width
+    const activeCreate = await page.request.post(origin + '/api/v1/nodes', {
+      headers: { 'X-Nexus-Request': 'console' },
+      data: { name: activeDelName },
+    })
+    assert.equal(activeCreate.status(), 200)
+    const activeDel = await activeCreate.json()
+    const activeDelBatch = await page.request.post(origin + '/api/v2/batches', {
+      headers: { Authorization: 'Bearer ' + activeDel.token },
+      data: {
+        epoch: randomBytes(16).toString('hex'),
+        seq: 1,
+        skipped: 0,
+        observed_ms: Date.now(),
+        flows: [{
+          id: 1,
+          started_ms: Date.now() - 2000,
+          ended_ms: Date.now(),
+          network: 'tcp',
+          source_ip: '203.0.113.88',
+          source_port: 54321,
+          domain: 'archive-keep.example',
+          target_port: 443,
+          inbound: 'vless',
+          outbound: 'direct',
+          uplink: 1200,
+          downlink: 3400,
+        }],
+      },
+    })
+    assert.equal(activeDelBatch.status(), 200)
+    await page.getByRole('button', { name: '刷新数据' }).click()
+    const activeCard = page.locator('article.node-card').filter({ hasText: activeDelName })
+    await activeCard.waitFor()
+    await activeCard.locator('summary').filter({ hasText: '详情与管理' }).click()
+    assert.equal(await activeCard.getByRole('button', { name: '撤销节点' }).count(), 0)
+    await activeCard.getByRole('button', { name: '删除节点' }).click()
+    const delDialog = page.getByRole('dialog', { name: '删除节点' })
+    await delDialog.getByText(/历史流量与审计记录完整保留/).waitFor()
+    await delDialog.getByRole('button', { name: '确认删除' }).click()
+    await activeCard.waitFor({ state: 'detached' })
+    const deletedReport = await page.request.post(origin + '/api/v1/reports', {
+      headers: { Authorization: 'Bearer ' + activeDel.token },
+      data: { report_id: randomUUID(), uplink_bytes: 1, downlink_bytes: 1, active_connections: 1 },
+    })
+    assert.equal(deletedReport.status(), 401)
+    // Historical traffic of the deleted node remains queryable in Traffic Analysis.
+    await nav('流量')
+    await page.getByLabel('选择节点').selectOption(activeDel.id)
+    await page.getByRole('button', { name: '目标域名' }).click()
+    await page.locator('.breakdown-list').getByText('archive-keep.example').waitFor()
+    await page.getByLabel('选择节点').selectOption('')
+    await nav('节点')
+
+    // Already-revoked legacy node exposes a direct 删除节点 button on its card
+    const legacyName = 'legacy-revoked-' + width
+    const legacyCreate = await page.request.post(origin + '/api/v1/nodes', {
+      headers: { 'X-Nexus-Request': 'console' },
+      data: { name: legacyName },
+    })
+    assert.equal(legacyCreate.status(), 200)
+    const legacyNode = await legacyCreate.json()
+    const legacyRevoke = await page.request.post(origin + '/api/v1/nodes/' + legacyNode.id + '/revoke', {
+      headers: { 'X-Nexus-Request': 'console' },
+      data: {},
+    })
+    assert.equal(legacyRevoke.status(), 200)
+    await page.getByRole('button', { name: '刷新数据' }).click()
+    const legacyCard = page.locator('article.node-card').filter({ hasText: legacyName })
+    await legacyCard.waitFor()
+    await legacyCard.locator('.tag.danger').filter({ hasText: '已撤销' }).waitFor()
+    await legacyCard.getByRole('button', { name: '删除节点' }).click()
+    await page.getByRole('dialog', { name: '删除节点' }).getByRole('button', { name: '确认删除' }).click()
+    await legacyCard.waitFor({ state: 'detached' })
+
     // 3b. One-click GitHub installer modal, one-click command copy & live auto-discovery
     const autoName = '自动发现-' + width + '-' + randomBytes(2).toString('hex')
     await page.getByRole('button', { name: '添加节点' }).click()
@@ -980,7 +1056,10 @@ try {
       assert.equal(await page.locator('.list-row').count(), 10)
       await allRecords.click()
       assert.ok(await page.locator('.list-row').count() > 10)
+      await page.getByText('删除节点', { exact: true }).first().waitFor()
       await page.getByRole('button', { name: '收起' }).click()
+    } else {
+      await page.getByText('删除节点', { exact: true }).first().waitFor()
     }
     await fits('audit')
 

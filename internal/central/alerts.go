@@ -102,7 +102,7 @@ func (s *Server) conditions(ctx context.Context, t thresholds) (map[condition]bo
  coalesce(c.live,'[]'::jsonb),
  EXISTS(SELECT 1 FROM traffic.gaps g WHERE g.node_id=n.id AND g.reason<>'write_error' AND g.observed_at>=now()-interval '5 minutes')
  FROM control.nodes n LEFT JOIN control.managed m ON m.node_id=n.id LEFT JOIN traffic.cursors c ON c.node_id=n.id
- WHERE n.token_sha IS NOT NULL`, float64(t.Offline))
+ WHERE n.token_sha IS NOT NULL AND n.deleted_at IS NULL`, float64(t.Offline))
 	if err != nil {
 		return nil, err
 	}
@@ -192,7 +192,23 @@ func (s *Server) evaluate(ctx context.Context) error {
 		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(791834113)"); err != nil {
 			return err
 		}
-		rows, err := tx.Query(ctx, "SELECT id,object,kind FROM control.incidents WHERE closed IS NULL")
+		rows, err := tx.Query(ctx, "SELECT id::text FROM control.nodes WHERE deleted_at IS NULL")
+		if err != nil {
+			return err
+		}
+		knownNodes := map[string]bool{}
+		for rows.Next() {
+			var nodeID string
+			if err = rows.Scan(&nodeID); err != nil {
+				rows.Close()
+				return err
+			}
+			knownNodes[nodeID] = true
+		}
+		if err = rows.Err(); err != nil {
+			return err
+		}
+		rows, err = tx.Query(ctx, "SELECT id,object,kind FROM control.incidents WHERE closed IS NULL")
 		if err != nil {
 			return err
 		}
@@ -209,7 +225,21 @@ func (s *Server) evaluate(ctx context.Context) error {
 		if err = rows.Err(); err != nil {
 			return err
 		}
+		for key, id := range active {
+			if key.node != "central" && !knownNodes[key.node] {
+				if _, err = tx.Exec(ctx, "UPDATE control.incidents SET closed=now() WHERE id=$1 AND closed IS NULL", id); err != nil {
+					return err
+				}
+				if _, err = tx.Exec(ctx, "DELETE FROM control.deliveries WHERE incident=$1 AND sent_at IS NULL", id); err != nil {
+					return err
+				}
+				delete(active, key)
+			}
+		}
 		for key, on := range current {
+			if key.node != "central" && !knownNodes[key.node] {
+				continue
+			}
 			id, known := active[key]
 			if on == known {
 				continue
@@ -279,7 +309,7 @@ func (s *Server) alerts(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	probes := []probeView{}
-	rows, err = s.db.Query(ctx, `SELECT n.name,s.sample FROM control.nodes n JOIN control.systems s ON s.node_id=n.id ORDER BY n.name`)
+	rows, err = s.db.Query(ctx, `SELECT n.name,s.sample FROM control.nodes n JOIN control.systems s ON s.node_id=n.id WHERE n.deleted_at IS NULL ORDER BY n.name`)
 	if err != nil {
 		fail(w, 503, "告警不可用")
 		return

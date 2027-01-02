@@ -42,7 +42,7 @@ func (s *Server) manager(w http.ResponseWriter, r *http.Request) {
  CASE WHEN o.outcome='queued' AND o.expires_at<=now() THEN 'expired' ELSE o.outcome END,o.action FROM control.nodes n
  LEFT JOIN control.managed m ON n.id=m.node_id LEFT JOIN LATERAL (
  SELECT action,outcome,expires_at FROM control.operations WHERE node_id=n.id AND action IN ('apply','start','stop','restart')
- ORDER BY id DESC LIMIT 1) o ON true WHERE n.id=$1`, id).Scan(&m.Enrolled, &m.State, &m.Version, &m.Revision, &m.Seen, &m.Pending, &m.Result, &m.Action)
+ ORDER BY id DESC LIMIT 1) o ON true WHERE n.id=$1 AND n.deleted_at IS NULL`, id).Scan(&m.Enrolled, &m.State, &m.Version, &m.Revision, &m.Seen, &m.Pending, &m.Result, &m.Action)
 		if err != nil {
 			fail(w, 404, "找不到节点托管状态")
 			return

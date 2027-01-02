@@ -13,7 +13,7 @@ import {
 } from '../lib/api'
 
 const props = defineProps<{
-  action: 'create' | 'rotate' | 'revoke'
+  action: 'create' | 'rotate' | 'delete'
   node?: NodeInfo
 }>()
 
@@ -30,7 +30,7 @@ const error = ref('')
 const titleMap = {
   create: '添加节点',
   rotate: '重置上报令牌',
-  revoke: '撤销节点令牌',
+  delete: '删除节点',
 }
 
 async function submit() {
@@ -339,7 +339,7 @@ onBeforeUnmount(stopWatching)
 
 <template>
   <ModalDrawer :title="titleMap[action]" :subtitle="node?.name" @close="emit('close')">
-    <!-- 令牌结果：rotate / revoke / create-手动模式 -->
+    <!-- 令牌结果：rotate / create-手动模式 -->
     <template v-if="token && (action !== 'create' || createMode === 'manual')">
       <div class="banner warn">此令牌仅展示一次，请妥善保存到节点的私密凭据文件；复制后请及时清空剪贴板。</div>
       <div class="token-box mono">{{ token }}</div>
@@ -539,14 +539,19 @@ onBeforeUnmount(stopWatching)
       <p v-if="action === 'rotate'" class="row-meta" style="margin: 0; font-size: 13px">
         重置后旧上报令牌立即失效，需在节点更新凭据文件；已入账的历史流量完整保留。
       </p>
-      <p v-else class="row-meta" style="margin: 0; font-size: 13px">
-        撤销后将拒绝该节点的新上报与托管同步，并吊销关联订阅；正在运行的代理转发不会被强制中断。
-      </p>
+      <template v-else>
+        <div class="banner warn">
+          删除后该节点将从节点列表中移除，上报与托管令牌立即失效，节点订阅同步吊销；历史流量与审计记录完整保留，节点名称可重新使用。
+        </div>
+        <p class="row-meta" style="margin: 0; font-size: 13px">
+          关联的跨节点动态订阅会自动移除此节点（若仅包含此节点则会吊销）；节点上正在运行的代理转发不会被强制中断。
+        </p>
+      </template>
       <div v-if="error" class="banner danger">{{ error }}</div>
       <div class="dialog-foot">
         <button type="button" class="btn" @click="emit('close')">取消</button>
-        <button :class="action === 'revoke' ? 'btn-danger' : 'btn-primary'" :disabled="busy">
-          {{ busy ? '处理中…' : action === 'rotate' ? '确认重置' : '确认撤销' }}
+        <button :class="action === 'delete' ? 'btn-danger' : 'btn-primary'" :disabled="busy">
+          {{ busy ? '处理中…' : action === 'rotate' ? '确认重置' : '确认删除' }}
         </button>
       </div>
     </form>

@@ -29,6 +29,7 @@ import {
 
 const props = defineProps<{
   nodes: NodeInfo[]
+  deletedNodes?: NodeInfo[]
   operations: OperationItem[]
   standalone?: boolean
   tick: string
@@ -41,7 +42,11 @@ const emit = defineEmits<{
 
 const tab = ref<'alerts' | 'security' | 'audit'>(props.standalone ? 'audit' : 'alerts')
 
-const nodeNames = computed(() => new Map(props.nodes.map((n) => [n.id, n.name])))
+const nodeNames = computed(() => {
+  const m = new Map(props.nodes.map((n) => [n.id, n.name]))
+  for (const n of props.deletedNodes || []) m.set(n.id, `${n.name}（已删除）`)
+  return m
+})
 
 function objectLabel(obj: string): string {
   if (obj === 'central') return '中央管理端'

@@ -375,6 +375,244 @@ func testUserLedger(t *testing.T, db *pgxpool.Pool) {
 	metaCall(second, `{"inbound_tag":"hy","meta":{}}`, 409)
 }
 
+func testDeleteNode(t *testing.T, db *pgxpool.Pool) {
+	ctx := t.Context()
+	vault, err := openCipher(strings.Repeat("02", 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rules, err := LoadRules(ctx, db, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{db: db, vault: vault, rules: rules}
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if _, err := db.Exec(ctx, query, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	call := func(fn http.HandlerFunc, method, path, body string, want int) *httptest.ResponseRecorder {
+		t.Helper()
+		r := httptest.NewRequest(method, path, strings.NewReader(body)).WithContext(ctx)
+		if token, ok := strings.CutPrefix(r.URL.Path, "/sub/"); ok {
+			r.SetPathValue("token", token)
+		}
+		if rest, ok := strings.CutPrefix(r.URL.Path, "/api/v1/nodes/"); ok {
+			if nodeID, act, ok := strings.Cut(rest, "/"); ok {
+				r.SetPathValue("id", nodeID)
+				r.SetPathValue("action", act)
+			}
+		}
+		w := httptest.NewRecorder()
+		fn(w, r)
+		if w.Code != want {
+			t.Fatalf("%s %s got %d want %d: %s", method, path, w.Code, want, w.Body.String())
+		}
+		return w
+	}
+
+	victim, survivor, revoked := uuid.New(), uuid.New(), uuid.New()
+	victimName := "del-victim-" + victim.String()[:8]
+	victimTok, err := s.changeNode(ctx, victim, victimName, "create")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.changeNode(ctx, survivor, "del-survivor-"+survivor.String()[:8], "create"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.changeNode(ctx, revoked, "del-revoked-"+revoked.String()[:8], "create"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.changeNode(ctx, revoked, "", "revoke"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Populate every node-owned table on victim to verify complete FK deletion.
+	ctrlTok := "nc_" + randomKey()
+	ctrlSum := sha256.Sum256([]byte(ctrlTok))
+	subject := strings.Repeat("d", 32)
+	epoch := strings.Repeat("e", 32)
+	rawCfg := []byte(`{"inbounds":[{"tag":"in","protocol":"trojan","port":443,"settings":{"clients":[{"password":"pw-del","email":"bob"}]},"streamSettings":{"security":"tls"}}]}`)
+	for _, id := range []uuid.UUID{victim, survivor} {
+		exec("UPDATE control.nodes SET public_host='edge.test' WHERE id=$1", id)
+		exec("INSERT INTO control.configs(node_id,revision,ciphertext) VALUES($1,1,$2)", id, vault.Seal(nil, nil, rawCfg, associated(id, 1)))
+		exec("INSERT INTO control.inbound_export_meta(node_id,inbound_tag,meta) VALUES($1,'in','{\"sni\":\"edge.test\"}')", id)
+	}
+	exec("INSERT INTO control.managed(node_id,token_sha,applied,last_seen,state) VALUES($1,$2,1,now(),'running')", victim, ctrlSum[:])
+	exec("INSERT INTO control.managed(node_id,applied,last_seen,state) VALUES($1,1,now(),'running')", survivor)
+	legacySubTok := sha256.Sum256([]byte("ns_legacy_del"))
+	exec(`INSERT INTO control.subscriptions(id,node_id,revision,name,selections,host,expires_at,token_sha)
+ VALUES($1,$2,1,'legacy','[{"inbound":0,"client":0}]','edge.test',now()+interval '1 day',$3)`, uuid.New(), victim, legacySubTok[:])
+	exec(`INSERT INTO control.systems(node_id,sample,diff,first_at) VALUES($1,'{"at_ms":1000,"device":"eth0","memory_total":100,"memory_available":50,"disk_total":100,"disk_available":50}','{}',now())`, victim)
+	exec(`INSERT INTO control.access(node_id,kind,subject,note,tags,mode,quota,expiry,max_ips,max_connections) VALUES($1,'user',$2,'','','normal',0,0,0,0)`, victim, subject)
+	exec(`INSERT INTO control.roles(node_id,role) VALUES($1,'entry')`, victim)
+	exec(`INSERT INTO control.identities(node_id,user_id,alias) VALUES($1,$2,'bob')`, victim, subject)
+	enrollID := uuid.New()
+	exec(`INSERT INTO control.enrollments(id,label,role,max_uses,used,expires_at) VALUES($1,'k','entry',1,1,now()+interval '1 hour')`, enrollID)
+	exec(`INSERT INTO control.enrollment_nodes(enrollment_id,node_id) VALUES($1,$2)`, enrollID, victim)
+	exec(`INSERT INTO control.node_clients(node_id,inbound_tag,client_index,protocol,label,user_id) VALUES($1,'in',0,'trojan','bob',$2)`, victim, subject)
+	exec(`INSERT INTO traffic.receipts(node_id,report_id,digest) VALUES($1,$2,$3)`, victim, uuid.New(), ctrlSum[:])
+	exec(`INSERT INTO traffic.node_hour(node_id,bucket,uplink,downlink) VALUES($1,date_trunc('hour',now()),100,200)`, victim)
+	exec(`INSERT INTO traffic.epochs(node_id,epoch) VALUES($1,$2)`, victim, epoch)
+	exec(`INSERT INTO traffic.cursors(node_id,epoch,seq,last_id,observed_at,skipped,live) VALUES($1,$2,1,1,now(),0,'[]')`, victim, epoch)
+	exec(`INSERT INTO traffic.batch_receipts(node_id,epoch,seq,digest) VALUES($1,$2,1,$3)`, victim, epoch, ctrlSum[:])
+	exec(`INSERT INTO traffic.gaps(node_id,observed_at,reason,affected) VALUES($1,now(),'test',1)`, victim)
+	exec(`INSERT INTO traffic.minute(node_id,bucket,source_ip,user_id,domain,target_ip,inbound,outbound,network,category,service,rule_version,partial,uplink,downlink,starts,first_at,last_at)
+ VALUES($1,date_trunc('minute',now()),'203.0.113.1',$2,'example.com','','in','direct','tcp','','','',false,10,20,1,now(),now())`, victim, subject)
+	exec(`INSERT INTO traffic.interface_minute(node_id,bucket,device,rx,tx,partial) VALUES($1,date_trunc('minute',now()),'eth0',50,60,false)`, victim)
+	exec(`INSERT INTO traffic.subjects(node_id,kind,subject,usage,first_at,last_at,uplink,downlink) VALUES($1,'user',$2,30,now(),now(),10,20)`, victim, subject)
+	var incidentID int64
+	if err := db.QueryRow(ctx, "INSERT INTO control.incidents(object,kind) VALUES($1,'offline') RETURNING id", victim.String()).Scan(&incidentID); err != nil {
+		t.Fatal(err)
+	}
+	exec("INSERT INTO control.deliveries(incident,phase,channel) VALUES($1,'active','webhook')", incidentID)
+
+	// Unified user bound to both victim and survivor.
+	var userRes struct{ ID uuid.UUID }
+	if err := json.Unmarshal(call(s.users, "POST", "/users", `{"action":"create","name":"bob-del-`+victim.String()[:6]+`","password":"pw-del","targets":[{"node_id":"`+victim.String()+`","inbound_tag":"in"},{"node_id":"`+survivor.String()+`","inbound_tag":"in"}]}`, 200).Body.Bytes(), &userRes); err != nil {
+		t.Fatal(err)
+	}
+	// Three dynamic subscriptions:
+	// 1) user-bound with empty targets (follows all bindings -> survives on survivor)
+	// 2) user-bound with explicit target restricted to victim only (-> MUST revoke, never widen to survivor)
+	// 3) explicit multi-node targets [victim, survivor] (-> trims victim, keeps survivor)
+	var subAll, subOnlyVictim, subBoth struct {
+		ID    uuid.UUID
+		Token string
+	}
+	json.Unmarshal(call(s.dynamicSubscriptions, "POST", "/subscriptions", `{"action":"create","name":"sub-all","user_id":"`+userRes.ID.String()+`","targets":[]}`, 200).Body.Bytes(), &subAll)
+	json.Unmarshal(call(s.dynamicSubscriptions, "POST", "/subscriptions", `{"action":"create","name":"sub-only-victim","user_id":"`+userRes.ID.String()+`","targets":[{"node_id":"`+victim.String()+`","inbound_tag":"in"}]}`, 200).Body.Bytes(), &subOnlyVictim)
+	json.Unmarshal(call(s.dynamicSubscriptions, "POST", "/subscriptions", `{"action":"create","name":"sub-both","user_id":"`+userRes.ID.String()+`","targets":[{"node_id":"`+victim.String()+`","inbound_tag":"in"},{"node_id":"`+survivor.String()+`","inbound_tag":"in"}]}`, 200).Body.Bytes(), &subBoth)
+
+	// Deleting a missing node returns 404.
+	call(s.edit, "POST", "/api/v1/nodes/"+uuid.NewString()+"/delete", `{}`, 404)
+
+	// Delete the active victim node via HTTP handler.
+	call(s.edit, "POST", "/api/v1/nodes/"+victim.String()+"/delete", `{}`, 200)
+	// Second delete returns 404.
+	call(s.edit, "POST", "/api/v1/nodes/"+victim.String()+"/delete", `{}`, 404)
+
+	// Reporter and controller tokens are immediately rejected with 401.
+	repReq := httptest.NewRequest("POST", "/api/v1/reports", strings.NewReader(`{"report_id":"`+uuid.NewString()+`","uplink_bytes":1,"downlink_bytes":1,"active_connections":1}`)).WithContext(ctx)
+	repReq.Header.Set("Authorization", "Bearer "+victimTok)
+	repW := httptest.NewRecorder()
+	s.report(repW, repReq)
+	if repW.Code != 401 {
+		t.Fatalf("deleted node report got %d want 401", repW.Code)
+	}
+	ctrlReq := httptest.NewRequest("POST", "/api/v2/control", strings.NewReader(`{"state":"running"}`)).WithContext(ctx)
+	ctrlReq.Header.Set("Authorization", "Bearer "+ctrlTok)
+	ctrlW := httptest.NewRecorder()
+	s.control(ctrlW, ctrlReq)
+	if ctrlW.Code != 401 {
+		t.Fatalf("deleted node control got %d want 401", ctrlW.Code)
+	}
+
+	// Deleted node is removed from active nodes & systems, while history is preserved.
+	snap, err := s.snapshot(ctx, "24h", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range snap.Nodes {
+		if n.ID == victim {
+			t.Fatal("deleted node still present in active snapshot nodes")
+		}
+	}
+	var archived *Node
+	for i := range snap.DeletedNodes {
+		if snap.DeletedNodes[i].ID == victim {
+			archived = &snap.DeletedNodes[i]
+			break
+		}
+	}
+	if archived == nil || !archived.Deleted || archived.Up != 200 || archived.Down != 400 {
+		t.Fatalf("expected deleted node history in DeletedNodes, got %+v", archived)
+	}
+	sysNodes, err := s.readSystems(ctx, snap.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, sn := range sysNodes {
+		if sn.ID == victim {
+			t.Fatal("deleted node still present in systems")
+		}
+	}
+	// Historical traffic, operations (including 'delete') and closed alerts remain intact.
+	var hourRows, minRows, openInc, closedInc, pendingDel, delOp int
+	if err := db.QueryRow(ctx, "SELECT count(*) FROM traffic.node_hour WHERE node_id=$1", victim).Scan(&hourRows); err != nil || hourRows != 1 {
+		t.Fatalf("node_hour history lost: %d %v", hourRows, err)
+	}
+	if err := db.QueryRow(ctx, "SELECT count(*) FROM traffic.minute WHERE node_id=$1", victim).Scan(&minRows); err != nil || minRows != 1 {
+		t.Fatalf("minute history lost: %d %v", minRows, err)
+	}
+	if err := db.QueryRow(ctx, "SELECT count(*) FILTER(WHERE closed IS NULL), count(*) FILTER(WHERE closed IS NOT NULL) FROM control.incidents WHERE object=$1", victim.String()).Scan(&openInc, &closedInc); err != nil || openInc != 0 || closedInc != 1 {
+		t.Fatalf("expected 0 open and 1 closed incident, got open=%d closed=%d err=%v", openInc, closedInc, err)
+	}
+	if err := db.QueryRow(ctx, "SELECT count(*) FROM control.deliveries WHERE sent_at IS NULL AND incident=$1", incidentID).Scan(&pendingDel); err != nil || pendingDel != 0 {
+		t.Fatalf("unsent delivery remained pending: %d %v", pendingDel, err)
+	}
+	if err := db.QueryRow(ctx, "SELECT count(*) FROM control.operations WHERE node_id=$1 AND action='delete'", victim).Scan(&delOp); err != nil || delOp != 1 {
+		t.Fatalf("missing delete operation record: %d %v", delOp, err)
+	}
+	// Historical analysis still returns the deleted node's traffic.
+	analysisW := call(s.analysis, "GET", "/api/v1/analysis?group=node&period=24h", "", 200)
+	if !strings.Contains(analysisW.Body.String(), victim.String()) {
+		t.Fatalf("analysis dropped deleted node history: %s", analysisW.Body.String())
+	}
+	// Legacy node subscription is revoked.
+	call(s.consume, "GET", "/sub/ns_legacy_del", "", 404)
+	// Cannot rotate/revoke/edit plan/save config on deleted node.
+	call(s.edit, "POST", "/api/v1/nodes/"+victim.String()+"/rotate", `{}`, 404)
+	call(s.edit, "POST", "/api/v1/nodes/"+victim.String()+"/revoke", `{}`, 404)
+
+	// Dynamic subscription behavior:
+	// subAll -> 200 (still delivers survivor)
+	// subOnlyVictim -> 404 (revoked; never widened to survivor!)
+	// subBoth -> 200 (trimmed to survivor only)
+	call(s.consume, "GET", "/sub/"+subAll.Token+"?target=links", "", 200)
+	call(s.consume, "GET", "/sub/"+subOnlyVictim.Token+"?target=links", "", 404)
+	bothBody := call(s.consume, "GET", "/sub/"+subBoth.Token+"?target=links", "", 200).Body.String()
+	if !strings.Contains(bothBody, "trojan://") {
+		t.Fatalf("subBoth lost surviving node: %q", bothBody)
+	}
+	var remLen int
+	if err := db.QueryRow(ctx, "SELECT jsonb_array_length(targets) FROM control.dynamic_subscriptions WHERE id=$1", subBoth.ID).Scan(&remLen); err != nil || remLen != 1 {
+		t.Fatalf("subBoth targets not trimmed: %d %v", remLen, err)
+	}
+
+	// Already-revoked node can also be deleted cleanly.
+	call(s.edit, "POST", "/api/v1/nodes/"+revoked.String()+"/delete", `{}`, 200)
+
+	// Deleted node's name can be immediately reused both manually and via enroll.
+	reused := uuid.New()
+	if _, err := s.changeNode(ctx, reused, victimName, "create"); err != nil {
+		t.Fatalf("could not reuse deleted node name: %v", err)
+	}
+	if err := s.deleteNode(ctx, reused); err != nil {
+		t.Fatalf("delete reused node: %v", err)
+	}
+	s.limits = make(map[string]attempts)
+	enrollKey := "ne_" + randomKey()
+	enrollHash := sha256.Sum256([]byte(enrollKey))
+	exec("INSERT INTO control.enrollments(id,expires_at,token_sha) VALUES ($1,clock_timestamp()+interval '1 minute',$2)", uuid.New(), enrollHash[:])
+	enReq := httptest.NewRequest("POST", "/api/v2/enroll", strings.NewReader(`{"name":"`+victimName+`"}`)).WithContext(ctx)
+	enReq.Header.Set("Authorization", "Bearer "+enrollKey)
+	enW := httptest.NewRecorder()
+	s.enroll(enW, enReq)
+	if enW.Code != 200 || !strings.Contains(enW.Body.String(), `"`+victimName+`"`) {
+		t.Fatalf("enroll failed to reuse deleted node name: %d %s", enW.Code, enW.Body.String())
+	}
+
+	// Alert evaluation does not reopen or resurrect incidents for deleted nodes.
+	if err := s.evaluate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRow(ctx, "SELECT count(*) FROM control.incidents WHERE object=$1 AND closed IS NULL", victim.String()).Scan(&openInc); err != nil || openInc != 0 {
+		t.Fatalf("evaluate reopened incident for deleted node: %d %v", openInc, err)
+	}
+}
+
 func TestSubscriptionIdentity(t *testing.T) {
 	vault, err := openCipher(strings.Repeat("ba", 32))
 	if err != nil {

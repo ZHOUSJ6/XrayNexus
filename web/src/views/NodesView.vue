@@ -49,7 +49,7 @@ const emit = defineEmits<{
   expired: []
   createNode: []
   rotateNode: [node: NodeInfo]
-  revokeNode: [node: NodeInfo]
+  deleteNode: [node: NodeInfo]
   openConfig: [node: string]
   openTraffic: [handoff: RangeHandoff]
 }>()
@@ -423,6 +423,9 @@ async function saveSettings() {
           <button v-if="!n.revoked" class="btn btn-sm" :disabled="!hostMap.has(n.id)" @click="openSettings(n)">
             <Sliders :size="13" />节点设置
           </button>
+          <button v-if="!standalone && n.revoked" class="btn-danger btn-sm" @click="emit('deleteNode', n)" title="删除节点">
+            <Trash2 :size="13" />删除节点
+          </button>
         </div>
         <details v-if="!n.revoked || total(n) || n.public_host || hostMap.get(n.id)?.sample || hostMap.get(n.id)?.forecast" class="disclosure">
           <summary>{{ n.revoked ? '详情' : '详情与管理' }}</summary>
@@ -512,8 +515,8 @@ async function saveSettings() {
               <button class="btn-ghost btn-sm" @click="emit('rotateNode', n)" title="重置上报令牌">
                 <KeyRound :size="13" />重置上报令牌
               </button>
-              <button class="btn-ghost btn-sm" style="color: var(--danger)" @click="emit('revokeNode', n)" title="撤销节点">
-                <Trash2 :size="13" />撤销节点
+              <button class="btn-ghost btn-sm" style="color: var(--danger)" @click="emit('deleteNode', n)" title="删除节点">
+                <Trash2 :size="13" />删除节点
               </button>
             </div>
           </div>

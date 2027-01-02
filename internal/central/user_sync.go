@@ -35,7 +35,7 @@ func (s *Server) configNodes(ctx context.Context) ([]configNode, error) {
 	rows, err := s.db.Query(ctx, `SELECT n.id,n.name,n.public_host,m.applied,
  coalesce((SELECT max(revision) FROM control.configs WHERE node_id=n.id),0)
  FROM control.nodes n LEFT JOIN control.managed m ON m.node_id=n.id
- WHERE n.token_sha IS NOT NULL ORDER BY n.name`)
+ WHERE n.token_sha IS NOT NULL AND n.deleted_at IS NULL ORDER BY n.name`)
 	if err != nil {
 		return nil, err
 	}

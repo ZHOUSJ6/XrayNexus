@@ -32,7 +32,7 @@ func (s *Server) live(w http.ResponseWriter, r *http.Request) {
 	rows, err := s.db.Query(r.Context(), `SELECT n.id,n.name,c.observed_at,c.epoch,
  c.observed_at BETWEEN now()-interval '5 seconds' AND now()+interval '2 seconds' AND n.last_seen IS NOT NULL,c.live
  FROM traffic.cursors c JOIN control.nodes n ON n.id=c.node_id
- WHERE n.token_sha IS NOT NULL AND ($1='' OR n.id::text=$1) ORDER BY n.name`, id)
+ WHERE n.token_sha IS NOT NULL AND n.deleted_at IS NULL AND ($1='' OR n.id::text=$1) ORDER BY n.name`, id)
 	if err != nil {
 		fail(w, 503, "暂时无法获取连接")
 		return

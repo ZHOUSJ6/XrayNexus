@@ -53,12 +53,18 @@ import {
 
 const props = defineProps<{
   nodes: NodeInfo[]
+  deletedNodes?: NodeInfo[]
   standalone?: boolean
   dark: boolean
   initialTab?: 'analysis' | 'live' | 'rules'
   handoff?: RangeHandoff
   tick: string
 }>()
+
+const allNodes = computed(() => [
+  ...props.nodes,
+  ...(props.deletedNodes || []).map((n) => ({ ...n, name: `${n.name}（已删除）` })),
+])
 
 const emit = defineEmits<{
   expired: []
@@ -297,6 +303,7 @@ function chipLabel(key: string, val: string): string {
     if (badge) return `${dim}: ${val} (${badge})`
   }
   if ((key === 'country' || key === 'target_country') && val) return `${dim}: ${countryName(val) || val}`
+  if (key === 'node' && val) return `${dim}: ${allNodes.value.find((n) => n.id === val)?.name || val}`
   if (key === 'user_id') return `用户: ${displayUser(val, report.value?.user_labels?.[val])}`
   return `${dim}: ${val || '未知'}`
 }
@@ -306,6 +313,13 @@ type FlatFlow = LiveFlow & { nodeId: string; nodeName: string; epoch: string }
 const liveNodes = ref<LiveNode[]>([])
 const livePaused = ref(false)
 const liveNodeFilter = ref(props.handoff?.node || '')
+watch(
+  [() => props.nodes, () => props.deletedNodes],
+  ([active]) => {
+    if (nodeFilter.value && !allNodes.value.some((n) => n.id === nodeFilter.value)) nodeFilter.value = ''
+    if (liveNodeFilter.value && !active.some((n) => n.id === liveNodeFilter.value)) liveNodeFilter.value = ''
+  },
+)
 const liveSearch = ref('')
 const liveSort = ref<'rate' | 'bytes' | 'age'>('rate')
 const liveErr = ref('')
@@ -750,6 +764,9 @@ onBeforeUnmount(() => {
           <select v-if="!standalone" class="select" aria-label="选择节点" v-model="nodeFilter">
             <option value="">全部节点</option>
             <option v-for="n in nodes" :key="n.id" :value="n.id">{{ n.name }}</option>
+            <optgroup v-if="deletedNodes?.length" label="已删除节点（仅历史）">
+              <option v-for="n in deletedNodes" :key="n.id" :value="n.id">{{ n.name }}（已删除）</option>
+            </optgroup>
           </select>
         </div>
         <div class="search-box">
@@ -865,7 +882,7 @@ onBeforeUnmount(() => {
         <h3>{{ analysisBusy ? '正在汇总…' : '暂无匹配流量记录' }}</h3>
       </div>
 
-      <TrafficRanking v-if="report?.rows.length" :report="report" :nodes="nodes" :show-details="showDetails" @drill="drillRow" @expired="emit('expired')" />
+      <TrafficRanking v-if="report?.rows.length" :report="report" :nodes="allNodes" :show-details="showDetails" @drill="drillRow" @expired="emit('expired')" />
     </section>
   </template>
 
